@@ -26,6 +26,10 @@ Standalone cross-computer communication hub (`aim-server`) and client/MCP bridge
 
 This builds `aim-server` and `aim`, initializes `/etc/aim/ca.crt` (keeping the CA root key isolated in `/etc/aim/ca-private/ca.key` as `root:root 0600`), signs `/etc/aim/server.crt`, generates per-host `0600` keys under `/etc/aim/client-keys/<host>.key`, and starts `aim-server.service` on port `11460`.
 
+The server configuration is `root:aim 0640` on Linux. It stores client-key hashes rather than bearer tokens and is readable by the service account, while root retains ownership for key administration. To add a host key later, run `sudo /usr/local/bin/aim-server keygen --config /etc/aim/server.toml --host <host> --out-key /etc/aim/client-keys/<host>.key`, then apply it with `sudo systemctl reload aim-server`.
+
+Before upgrading an installation created by an earlier release, have an administrator review the key entries in `/etc/aim/server.toml`. Earlier releases let the service account modify that file, and the installer preserves its contents while transferring key administration to root.
+
 ### 2. Configure each client computer
 
 Copy `/etc/aim/ca.crt` and that computer's `/etc/aim/client-keys/<host>.key` to the target computer, then run:
@@ -61,6 +65,8 @@ aim --agent agy:session1 send \
 # Wait up to 25s for a reply without polling spam, then advance hub read_position
 aim --agent agy:session1 inbox --wait 25 --ack
 ```
+
+An inbox read prints `read_position` as the cursor at the time of that read and `next_after` as the cursor to acknowledge. With `--ack`, the CLI writes and flushes the complete response before advancing the cursor. The MCP `aim_inbox` tool never acknowledges automatically. Process its returned messages, then call `aim_ack` with `next_after`. Do not acknowledge filtered reads as the default inbox cursor.
 
 ## Build and Test
 

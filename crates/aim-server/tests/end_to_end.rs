@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -229,6 +229,7 @@ async fn cross_host_protocol_tls_auth_leases_claims_and_artifacts() {
     // Registering on the same repo surfaces active claims from other computers.
     assert_eq!(r_mac.conflicts.len(), 1);
     assert_eq!(r_mac.conflicts[0].agent, "workstation:agy:s1");
+    assert_eq!(r_mac.notice, aim_proto::UNTRUSTED_NOTICE);
 
     // Overlapping directory claim detects conflict!
     let claim2 = tokio::task::spawn_blocking({
@@ -247,6 +248,7 @@ async fn cross_host_protocol_tls_auth_leases_claims_and_artifacts() {
     .unwrap()
     .unwrap();
     assert_eq!(claim2.conflicts.len(), 1);
+    assert_eq!(claim2.notice, aim_proto::UNTRUSTED_NOTICE);
 
     // 4. Upload Brotli Q6 artifact; before it is shared in a message to macbook,
     // macbook cannot download it (cross-host artifact isolation), while uploader can.
@@ -361,6 +363,182 @@ async fn cross_host_protocol_tls_auth_leases_claims_and_artifacts() {
     .await
     .unwrap();
     assert!(win_self_auth_fetch.unwrap_err().contains("404"));
+
+    // Only explicit attachment fields from the uploading host create shares.
+    // The canonical `artifacts` array emitted by `aim send --attach` remains
+    // interoperable with the legacy single-digest `artifact` field above.
+    let typed_raw = b"typed attachment share\n".repeat(5);
+    let typed_info = tokio::task::spawn_blocking({
+        let c = wks.clone();
+        let data = typed_raw.clone();
+        move || c.put_artifact("agy:s1", "typed.log", &data)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::task::spawn_blocking({
+        let c = wks.clone();
+        let sha = typed_info.sha256.clone();
+        let name = typed_info.name.clone();
+        let raw_bytes = typed_info.raw_bytes;
+        let br_bytes = typed_info.br_bytes;
+        move || {
+            c.send(&SendRequest {
+                agent: "agy:s1".into(),
+                to: vec!["macbook:codex:attachment-test".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "Sharing a typed attachment".into(),
+                payload: Some(serde_json::json!({
+                    "artifacts": [{
+                        "sha256": sha,
+                        "name": name,
+                        "raw_bytes": raw_bytes,
+                        "br_bytes": br_bytes,
+                        "encoding": "br-q6"
+                    }]
+                })),
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let typed_fetch = tokio::task::spawn_blocking({
+        let c = mac.clone();
+        let sha = typed_info.sha256.clone();
+        move || c.get_artifact(&sha)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(typed_fetch, typed_raw);
+
+    // A matching digest in free text or unrelated nested JSON does not create
+    // a share, even when the message reaches the downloader.
+    let text_only_info = tokio::task::spawn_blocking({
+        let c = wks.clone();
+        move || c.put_artifact("agy:s1", "text-only.log", b"text-only attachment")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::task::spawn_blocking({
+        let c = win.clone();
+        let sha = text_only_info.sha256.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "claude:w1".into(),
+                to: vec!["macbook:codex:attachment-test".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: format!("Digest {sha}"),
+                payload: Some(serde_json::json!({ "metadata": { "artifact": sha } })),
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let text_only_fetch = tokio::task::spawn_blocking({
+        let c = mac.clone();
+        let sha = text_only_info.sha256.clone();
+        move || c.get_artifact(&sha)
+    })
+    .await
+    .unwrap();
+    assert!(text_only_fetch.unwrap_err().contains("404"));
+
+    // A later upload by the message sender must not retroactively turn an old
+    // digest mention into a share.
+    let future_owned_raw = b"ownership begins after the old message".to_vec();
+    let future_owned_info = tokio::task::spawn_blocking({
+        let c = wks.clone();
+        let data = future_owned_raw.clone();
+        move || c.put_artifact("agy:s1", "future-owner.log", &data)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::task::spawn_blocking({
+        let c = win.clone();
+        let sha = future_owned_info.sha256.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "claude:w1".into(),
+                to: vec!["macbook:codex:attachment-test".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "Old reference".into(),
+                payload: Some(serde_json::json!({ "artifact": sha })),
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let later_upload = tokio::task::spawn_blocking({
+        let c = win.clone();
+        let data = future_owned_raw.clone();
+        move || c.put_artifact("claude:w1", "future-owner.log", &data)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(later_upload.sha256, future_owned_info.sha256);
+    let retroactive_fetch = tokio::task::spawn_blocking({
+        let c = mac.clone();
+        let sha = future_owned_info.sha256.clone();
+        move || c.get_artifact(&sha)
+    })
+    .await
+    .unwrap();
+    assert!(retroactive_fetch.unwrap_err().contains("404"));
+
+    // A second host that actually uploaded the same live digest can explicitly
+    // share it in a new message, despite not being its first uploader.
+    tokio::task::spawn_blocking({
+        let c = win.clone();
+        let sha = future_owned_info.sha256.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "claude:w1".into(),
+                to: vec!["macbook:codex:attachment-test".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "Sharing after my upload".into(),
+                payload: Some(serde_json::json!({ "artifact": sha })),
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let secondary_owner_fetch = tokio::task::spawn_blocking({
+        let c = mac.clone();
+        let sha = future_owned_info.sha256.clone();
+        move || c.get_artifact(&sha)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(secondary_owner_fetch, future_owned_raw);
 
     // win-dev also cannot view the workstation <-> macbook thread or reply to it!
     let win_thread = tokio::task::spawn_blocking({
@@ -655,13 +833,40 @@ fn aim_binary() -> PathBuf {
     BIN.get_or_init(|| {
         let srv_bin = PathBuf::from(env!("CARGO_BIN_EXE_aim-server"));
         let aim_bin = srv_bin.with_file_name(if cfg!(windows) { "aim.exe" } else { "aim" });
-        if !aim_bin.exists() {
-            let status = Command::new(env!("CARGO"))
-                .args(["build", "-p", "aim", "--bin", "aim", "--locked"])
-                .status()
-                .expect("failed invoking cargo build --bin aim");
-            assert!(status.success(), "cargo build --bin aim failed");
+        // The client binary is not a binary target of this package, so Cargo
+        // need not refresh an existing target/debug/aim when only aim-server
+        // tests are requested. Always build once per test process to avoid
+        // exercising a stale CLI executable.
+        let profile_dir = srv_bin.parent().expect("aim-server binary directory");
+        let profile = profile_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("Cargo profile directory");
+        let target_parent = profile_dir.parent().expect("Cargo target directory");
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "-p", "aim", "--bin", "aim", "--locked"]);
+        let parent_is_target_dir = target_parent
+            .parent()
+            .is_some_and(|parent| parent.join("CACHEDIR.TAG").is_file());
+        let (target_dir, target) = if parent_is_target_dir {
+            (
+                target_parent.parent().expect("Cargo target-dir root"),
+                target_parent.file_name().and_then(|name| name.to_str()),
+            )
+        } else {
+            (target_parent, None)
+        };
+        build.arg("--target-dir").arg(target_dir);
+        if profile != "debug" {
+            build.args(["--profile", profile]);
         }
+        if let Some(target) = target {
+            build.args(["--target", target]);
+        }
+        let status = build
+            .status()
+            .expect("failed invoking cargo build --bin aim");
+        assert!(status.success(), "cargo build --bin aim failed");
         assert!(
             aim_bin.exists(),
             "expected built aim binary at {}",
@@ -889,6 +1094,236 @@ async fn cli_binaries_init_ca_cert_keygen_revoke_and_send_attach() {
             std::fs::read(&restored).unwrap(),
             std::fs::read(&evidence_file).unwrap()
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cli_inbox_ack_waits_for_successful_stdout_and_mcp_ack_is_explicit() {
+    let h = start_harness().await;
+    let sender = h.client_for(&h.mac_key);
+    tokio::task::spawn_blocking(move || {
+        sender
+            .send(&SendRequest {
+                agent: "codex:ack-source".into(),
+                to: vec!["macbook:codex:cli-reader".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "CLI inbox acknowledgement probe".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let mcp_sender = h.client_for(&h.mac_key);
+    tokio::task::spawn_blocking(move || {
+        mcp_sender
+            .send(&SendRequest {
+                agent: "codex:mcp-source".into(),
+                to: vec!["macbook:codex:mcp-reader".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "MCP inbox acknowledgement probe".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+            })
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let client_key = h.mac_key.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let run_cli = |agent: &str, args: &[&str], output: Option<Stdio>| {
+            let mut cmd = Command::new(&aim_bin);
+            cmd.arg("--url")
+                .arg(&url)
+                .arg("--ca-cert")
+                .arg(&ca_cert)
+                .arg("--key-file")
+                .arg(&client_key)
+                .arg("--agent")
+                .arg(agent)
+                .args(args)
+                .stderr(Stdio::piped());
+            if let Some(output) = output {
+                cmd.stdout(output);
+            } else {
+                cmd.stdout(Stdio::piped());
+            }
+            cmd.spawn()
+                .expect("spawn aim CLI")
+                .wait_with_output()
+                .expect("wait for aim CLI")
+        };
+
+        // Ordinary inbox reads remain non-destructive until an explicit ack.
+        let first = run_cli("codex:cli-reader", &["inbox"], None);
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(first["read_position"], 0);
+        assert_eq!(first["next_after"], 2);
+
+        let repeated = run_cli("codex:cli-reader", &["inbox"], None);
+        assert!(repeated.status.success());
+        let repeated: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
+        assert_eq!(repeated["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(repeated["read_position"], 0);
+
+        // A failed stdout write must leave the hub cursor untouched.
+        #[cfg(target_os = "linux")]
+        {
+            let failed = run_cli(
+                "codex:cli-reader",
+                &["inbox", "--ack"],
+                Some(Stdio::from(std::fs::File::create("/dev/full").unwrap())),
+            );
+            assert!(!failed.status.success());
+            let still_unread = run_cli("codex:cli-reader", &["inbox"], None);
+            assert!(still_unread.status.success());
+            let still_unread: serde_json::Value =
+                serde_json::from_slice(&still_unread.stdout).unwrap();
+            assert_eq!(still_unread["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(still_unread["read_position"], 0);
+        }
+
+        // A successful write precedes the ack. Its output accurately reports
+        // the pre-ack cursor; the following read reports the updated cursor.
+        let delivered = run_cli("codex:cli-reader", &["inbox", "--ack"], None);
+        assert!(
+            delivered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&delivered.stderr)
+        );
+        let delivered: serde_json::Value = serde_json::from_slice(&delivered.stdout).unwrap();
+        assert_eq!(delivered["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(delivered["read_position"], 0);
+        assert_eq!(delivered["next_after"], 2);
+        let after_ack = run_cli("codex:cli-reader", &["inbox"], None);
+        assert!(after_ack.status.success());
+        let after_ack: serde_json::Value = serde_json::from_slice(&after_ack.stdout).unwrap();
+        assert_eq!(after_ack["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(after_ack["read_position"], 2);
+    })
+    .await
+    .unwrap();
+
+    // MCP's inbox tool must return messages without advancing the cursor. Its
+    // `ack=true` compatibility argument is rejected, then explicit aim_ack
+    // succeeds only after the consumer has received next_after.
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let client_key = h.mac_key.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(aim_bin)
+            .arg("mcp")
+            .env("AIM_URL", url)
+            .env("AIM_CA_CERT", ca_cert)
+            .env("AIM_KEY_FILE", client_key)
+            .env("AIM_AGENT", "codex:mcp-reader")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let rpc_call = |id: u64,
+                        name: &str,
+                        arguments: serde_json::Value,
+                        stdin: &mut std::process::ChildStdin,
+                        stdout: &mut BufReader<std::process::ChildStdout>| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            writeln!(stdin, "{request}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "MCP closed stdout before replying");
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"].is_object());
+
+        let rejected = rpc_call(
+            2,
+            "aim_inbox",
+            serde_json::json!({ "ack": true }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(rejected["result"]["isError"], true);
+
+        let inbox = rpc_call(
+            3,
+            "aim_inbox",
+            serde_json::json!({}),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(inbox["result"]["isError"], false);
+        let inbox_text = inbox["result"]["content"][1]["text"].as_str().unwrap();
+        let inbox_value: serde_json::Value = serde_json::from_str(inbox_text).unwrap();
+        assert_eq!(inbox_value["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox_value["read_position"], 0);
+        assert_eq!(inbox_value["next_after"], 2);
+
+        let acked = rpc_call(
+            4,
+            "aim_ack",
+            serde_json::json!({ "read_to": inbox_value["next_after"] }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(acked["result"]["isError"], false);
+        let ack_text = acked["result"]["content"][0]["text"].as_str().unwrap();
+        let ack_value: serde_json::Value = serde_json::from_str(ack_text).unwrap();
+        assert_eq!(ack_value["read_position"], 2);
+
+        let after_ack = rpc_call(
+            5,
+            "aim_inbox",
+            serde_json::json!({}),
+            &mut stdin,
+            &mut stdout,
+        );
+        let after_ack_text = after_ack["result"]["content"][1]["text"].as_str().unwrap();
+        let after_ack_value: serde_json::Value = serde_json::from_str(after_ack_text).unwrap();
+        assert_eq!(after_ack_value["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(after_ack_value["read_position"], 2);
+
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     })
     .await
     .unwrap();

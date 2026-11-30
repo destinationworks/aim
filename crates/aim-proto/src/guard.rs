@@ -85,6 +85,34 @@ pub fn find_secret_bytes(raw: &[u8]) -> Option<&'static str> {
     find_secret(&text)
 }
 
+/// Checks binary artifacts for credential patterns and terminal/display
+/// controls without treating ordinary binary data as malformed text.
+pub fn artifact_content_issue(raw: &[u8]) -> Option<&'static str> {
+    if let Some(rule) = find_secret_bytes(raw) {
+        return Some(rule);
+    }
+
+    if raw
+        .windows(2)
+        .any(|pair| pair[0] == 0x1b && matches!(pair[1], b'[' | b']' | b'P' | b'^' | b'_'))
+    {
+        return Some("ANSI escape sequence");
+    }
+
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return None;
+    };
+    for ch in text.chars() {
+        if is_forbidden_unicode(ch) {
+            return Some("invisible or BiDi Unicode character");
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            return Some("control character");
+        }
+    }
+    None
+}
+
 /// Checks every field of a message. `Err` names the field and the rule.
 pub fn check_fields<'a>(
     fields: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -195,6 +223,30 @@ mod tests {
         for sample in samples {
             assert_eq!(find_secret(sample), None, "false positive: {sample}");
         }
+    }
+
+    #[test]
+    fn artifact_guard_checks_text_controls_and_known_ansi_without_rejecting_binary() {
+        assert_eq!(
+            artifact_content_issue(b"ordinary log\nline two\tcolumn"),
+            None
+        );
+        assert_eq!(
+            artifact_content_issue("hidden\u{202e}text".as_bytes()),
+            Some("invisible or BiDi Unicode character")
+        );
+        assert_eq!(
+            artifact_content_issue(b"\x1b[31mred\x1b[0m"),
+            Some("ANSI escape sequence")
+        );
+        assert_eq!(
+            artifact_content_issue("text\u{009b}control".as_bytes()),
+            Some("control character")
+        );
+        assert_eq!(
+            artifact_content_issue(&[0x89, b'P', b'N', b'G', 0x00, 0xfe, 0x90, 0x9b]),
+            None
+        );
     }
 
     #[test]

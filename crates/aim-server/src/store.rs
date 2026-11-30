@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aim_proto::address::{deliverable, AgentId, Recipient, Selector};
 use aim_proto::artifact::decompress_verified;
-use aim_proto::guard::find_secret_bytes;
+use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::check_name;
 use aim_proto::wire::{
     check_artifact_name, check_sha256, paths_overlap, AckRequest, AckResponse, AgentInfo,
@@ -16,6 +17,8 @@ use aim_proto::{Performative, MAX_ARTIFACT_BR_BYTES, MAX_INBOX_LIMIT, UNTRUSTED_
 use rand::RngCore;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
+
+const VISIBLE_MESSAGE_LIMIT: usize = 200;
 
 #[derive(Clone, Debug)]
 pub enum StoreError {
@@ -70,43 +73,76 @@ impl Default for StoreConfig {
 
 struct ReadPool {
     db_path: PathBuf,
-    conns: Mutex<Vec<Connection>>,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
     max_size: usize,
+}
+
+struct ReadPoolState {
+    conns: Vec<Connection>,
+    active: usize,
 }
 
 impl ReadPool {
     fn new(db_path: PathBuf, max_size: usize) -> Self {
         Self {
             db_path,
-            conns: Mutex::new(Vec::new()),
-            max_size,
+            state: Mutex::new(ReadPoolState {
+                conns: Vec::new(),
+                active: 0,
+            }),
+            available: Condvar::new(),
+            max_size: max_size.max(1),
         }
     }
 
     fn acquire(&self) -> Result<PooledConn<'_>, StoreError> {
-        let mut list = self
-            .conns
-            .lock()
-            .map_err(|_| StoreError::Internal("read pool lock poisoned".into()))?;
-        if let Some(conn) = list.pop() {
-            return Ok(PooledConn {
-                conn: Some(conn),
-                pool: self,
-            });
-        }
-        drop(list);
+        let conn = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| StoreError::Internal("read pool lock poisoned".into()))?;
+            while state.active >= self.max_size {
+                state = self
+                    .available
+                    .wait(state)
+                    .map_err(|_| StoreError::Internal("read pool lock poisoned".into()))?;
+            }
+            state.active += 1;
+            state.conns.pop()
+        };
 
-        let conn = Connection::open_with_flags(
-            &self.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map_err(|e| StoreError::Internal(format!("sqlite read open failed: {e}")))?;
-        let _ = conn.busy_timeout(Duration::from_secs(5));
-        let _ = conn.execute_batch("PRAGMA query_only=ON;");
-        Ok(PooledConn {
-            conn: Some(conn),
-            pool: self,
-        })
+        // The lease owns the admission slot before connection creation. Its
+        // Drop implementation releases the slot if opening the connection
+        // returns an error or unwinds.
+        let mut lease = PooledConn { conn, pool: self };
+        if lease.conn.is_none() {
+            let conn = Connection::open_with_flags(
+                &self.db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(|e| StoreError::Internal(format!("sqlite read open failed: {e}")))?;
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            let _ = conn.execute_batch("PRAGMA query_only=ON;");
+            lease.conn = Some(conn);
+        }
+
+        Ok(lease)
+    }
+
+    fn release(&self, conn: Option<Connection>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(conn) = conn {
+            if state.conns.len() < self.max_size {
+                state.conns.push(conn);
+            }
+        }
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.available.notify_one();
     }
 }
 
@@ -124,13 +160,7 @@ impl<'a> std::ops::Deref for PooledConn<'a> {
 
 impl<'a> Drop for PooledConn<'a> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            if let Ok(mut list) = self.pool.conns.lock() {
-                if list.len() < self.pool.max_size {
-                    list.push(conn);
-                }
-            }
-        }
+        self.pool.release(self.conn.take());
     }
 }
 
@@ -147,6 +177,131 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Reads only attachment fields with an explicit digest shape. Free-text
+/// occurrences and unrelated nested JSON values are never treated as shares.
+fn explicit_artifact_refs(payload: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(object) = payload.and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+
+    let mut refs = Vec::new();
+    if let Some(Value::String(sha256)) = object.get("artifact") {
+        if check_sha256(sha256).is_ok() {
+            refs.push(sha256.clone());
+        }
+    }
+
+    if let Some(artifacts) = object.get("artifacts") {
+        let Some(artifacts) = artifacts.as_array() else {
+            return Err("payload.artifacts must be an array of attachment references".into());
+        };
+        for artifact in artifacts {
+            let sha256 = if let Some(sha256) = artifact.as_str() {
+                sha256
+            } else if let Some(sha256) = artifact.get("sha256").and_then(Value::as_str) {
+                sha256
+            } else {
+                return Err(
+                    "each payload.artifacts entry must be a SHA-256 string or an object with a sha256 string".into(),
+                );
+            };
+            check_sha256(sha256).map_err(|_| {
+                "payload attachment sha256 must be 64 lowercase hex characters".to_string()
+            })?;
+            if !refs.iter().any(|existing| existing == sha256) {
+                refs.push(sha256.to_string());
+            }
+        }
+    }
+
+    Ok(refs)
+}
+
+/// Existing rows can be migrated only if their structured payload explicitly
+/// names the artifact and its recorded first upload predates the message from
+/// that same host. This avoids granting access retroactively based on a later
+/// upload of the same digest.
+fn migrate_artifact_shares(conn: &Connection, now: i64) -> Result<(), rusqlite::Error> {
+    const BATCH_SIZE: i64 = 128;
+    let tx = conn.unchecked_transaction()?;
+    let migrated: bool = tx
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE name='artifact_shares_v1'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if migrated {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    let mut after_seq = 0_i64;
+    loop {
+        let messages = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, sender, created_ms, payload_json FROM messages
+                 WHERE seq > ?1 AND expires_ms > ?2 AND payload_json IS NOT NULL
+                 ORDER BY seq LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![after_seq, now, BATCH_SIZE], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if messages.is_empty() {
+            break;
+        }
+
+        for (seq, sender, message_created_ms, payload_json) in messages {
+            after_seq = seq;
+            let Some((sender_host, _)) = sender.split_once(':') else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+                continue;
+            };
+            let Ok(refs) = explicit_artifact_refs(Some(&payload)) else {
+                continue;
+            };
+            for sha256 in refs {
+                let artifact: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT host, created_ms FROM artifacts
+                         WHERE sha256=?1 AND expires_ms > ?2",
+                        params![sha256, now],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((first_owner_host, artifact_created_ms)) = artifact else {
+                    continue;
+                };
+                // Legacy rows do not timestamp secondary owners. Only the
+                // first owner can be proven to own the blob at message time.
+                if first_owner_host == sender_host && artifact_created_ms < message_created_ms {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO artifact_shares(sha256, message_seq, shared_by_host)
+                         VALUES(?1, ?2, ?3)",
+                        params![sha256, seq, sender_host],
+                    )?;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations(name, completed_ms)
+         VALUES('artifact_shares_v1', ?1)",
+        [now],
+    )?;
+    tx.commit()
 }
 
 fn new_msg_id(now: i64) -> String {
@@ -276,9 +431,28 @@ impl Store {
             );
             INSERT OR IGNORE INTO artifact_owners(sha256, host, expires_ms)
                 SELECT sha256, host, expires_ms FROM artifacts;
+
+            CREATE TABLE IF NOT EXISTS artifact_shares (
+                sha256 TEXT NOT NULL,
+                message_seq INTEGER NOT NULL,
+                shared_by_host TEXT NOT NULL,
+                PRIMARY KEY (sha256, message_seq),
+                FOREIGN KEY (sha256) REFERENCES artifacts(sha256) ON DELETE CASCADE,
+                FOREIGN KEY (message_seq) REFERENCES messages(seq) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_artifact_shares_message
+                ON artifact_shares(message_seq);
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                name TEXT PRIMARY KEY,
+                completed_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("failed initializing schema: {e}"))?;
+
+        migrate_artifact_shares(&conn, now_ms())
+            .map_err(|e| format!("failed migrating artifact shares: {e}"))?;
 
         let read_pool = Arc::new(ReadPool::new(db_path, 4));
         Ok(Self {
@@ -404,6 +578,7 @@ impl Store {
 
         tx.commit()?;
         Ok(RegisterResponse {
+            notice: UNTRUSTED_NOTICE.to_string(),
             agent: agent_str,
             host: host.to_string(),
             seq_head: seq_head.max(0) as u64,
@@ -421,7 +596,6 @@ impl Store {
         req.validate().map_err(StoreError::BadRequest)?;
         let sender_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
         let sender_str = sender_id.to_string();
-        let now = now_ms();
 
         let mut db = self
             .conn
@@ -429,14 +603,7 @@ impl Store {
             .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // Message count quota check
-        let msg_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-        if msg_count as usize >= self.cfg.max_messages {
-            return Err(StoreError::StorageFull(format!(
-                "message storage full (max {} messages)",
-                self.cfg.max_messages
-            )));
-        }
+        let now = now_ms();
 
         // Keep sender's last-seen fresh without overwriting registered metadata.
         tx.execute(
@@ -461,19 +628,51 @@ impl Store {
                 )
                 .optional()?;
             if let Some((seq, msg_id, thread, expires_ms)) = existing {
-                if expires_ms > now {
-                    tx.commit()?;
-                    return Ok((
-                        SendResponse {
-                            seq: seq as u64,
-                            msg_id,
-                            thread,
-                            duplicate: true,
-                        },
-                        None,
+                if expires_ms <= now {
+                    return Err(StoreError::Conflict(
+                        "idempotency key belongs to an expired retained message".into(),
                     ));
                 }
+                tx.commit()?;
+                return Ok((
+                    SendResponse {
+                        seq: seq as u64,
+                        msg_id,
+                        thread,
+                        duplicate: true,
+                    },
+                    None,
+                ));
             }
+        }
+
+        let artifact_refs =
+            explicit_artifact_refs(req.payload.as_ref()).map_err(StoreError::BadRequest)?;
+        let mut shareable_artifact_refs = Vec::new();
+        for sha256 in &artifact_refs {
+            let owned_and_live: bool = tx
+                .query_row(
+                    "SELECT 1 FROM artifacts a
+                     JOIN artifact_owners o ON o.sha256 = a.sha256
+                     WHERE a.sha256=?1 AND a.expires_ms > ?2 AND o.host=?3 AND o.expires_ms > ?2",
+                    params![sha256, now, host],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            // Keep an arbitrary non-owner reference as message data, but never
+            // let it grant access to the referenced artifact.
+            if owned_and_live {
+                shareable_artifact_refs.push(sha256.clone());
+            }
+        }
+
+        let msg_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        if msg_count as usize >= self.cfg.max_messages {
+            return Err(StoreError::StorageFull(format!(
+                "message storage full (max {} messages)",
+                self.cfg.max_messages
+            )));
         }
 
         let msg_id = new_msg_id(now);
@@ -682,6 +881,13 @@ impl Store {
             ],
         )?;
         let seq = tx.last_insert_rowid() as u64;
+        for sha256 in shareable_artifact_refs {
+            tx.execute(
+                "INSERT INTO artifact_shares(sha256, message_seq, shared_by_host)
+                 VALUES(?1, ?2, ?3)",
+                params![sha256, seq as i64, host],
+            )?;
+        }
         tx.commit()?;
 
         Ok((
@@ -856,12 +1062,10 @@ impl Store {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
         let agent_str = agent_id.to_string();
-        let now = now_ms();
         let ttl_ms = req
             .ttl_secs
             .map(|s| (s as i64).saturating_mul(1000))
             .unwrap_or(self.cfg.default_claim_ttl_ms);
-        let expires_ms = now.saturating_add(ttl_ms);
 
         // Normalize and deduplicate paths
         let mut unique_paths = Vec::with_capacity(req.paths.len());
@@ -878,22 +1082,21 @@ impl Store {
             .lock()
             .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let expires_ms = now.saturating_add(ttl_ms);
         tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
 
-        // Enforce max_claims_per_host quota (exact prefix match without SQL LIKE '_' wildcard)
+        // Match the host literally, including any underscores in its name.
         let host_prefix = format!("{host}:");
         let current_claims: i64 = tx.query_row(
             "SELECT COUNT(*) FROM claims WHERE SUBSTR(agent, 1, ?1) = ?2 AND expires_ms > ?3",
             params![host_prefix.len() as i64, host_prefix, now],
             |r| r.get(0),
         )?;
-        if (current_claims as usize).saturating_add(req.paths.len()) > self.cfg.max_claims_per_host
-        {
-            return Err(StoreError::QuotaExceeded(format!(
-                "claim quota exceeded for host '{host}' (max {})",
-                self.cfg.max_claims_per_host
-            )));
-        }
+        let mut available_slots = self
+            .cfg
+            .max_claims_per_host
+            .saturating_sub(current_claims as usize);
 
         // Keep agent last-seen fresh
         tx.execute(
@@ -952,6 +1155,13 @@ impl Store {
                 )?;
                 id
             } else {
+                if available_slots == 0 {
+                    return Err(StoreError::QuotaExceeded(format!(
+                        "claim quota exceeded for host '{host}' (max {})",
+                        self.cfg.max_claims_per_host
+                    )));
+                }
+                available_slots -= 1;
                 tx.execute(
                     "INSERT INTO claims(agent, repo, path, note, created_ms, expires_ms)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -969,7 +1179,11 @@ impl Store {
             });
         }
         tx.commit()?;
-        Ok(ClaimResponse { claims, conflicts })
+        Ok(ClaimResponse {
+            notice: UNTRUSTED_NOTICE.to_string(),
+            claims,
+            conflicts,
+        })
     }
 
     pub fn release(&self, host: &str, req: ReleaseRequest) -> Result<usize, StoreError> {
@@ -1060,17 +1274,18 @@ impl Store {
 
         let mut open_requests = Vec::new();
         {
+            let mut visibility = HostVisibility::new(&db, caller_host);
             let mut stmt = db.prepare(
                 "SELECT seq, thread, sender, to_json, performative, body, accepted_by, accept_expires_ms, created_ms
                  FROM messages
                  WHERE performative IN ('REQUEST', 'REQUEST_VERIFY') AND closed = 0 AND expires_ms > ?1
-                 ORDER BY seq ASC LIMIT 200",
+                 ORDER BY seq ASC",
             )?;
             let mut rows = stmt.query([now])?;
             while let Some(row) = rows.next()? {
                 let sender: String = row.get(2)?;
                 let to_json: String = row.get(3)?;
-                if !host_can_view_message(&db, caller_host, &sender, &to_json)? {
+                if !visibility.can_view(&sender, &to_json)? {
                     continue;
                 }
                 let to: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
@@ -1101,6 +1316,9 @@ impl Store {
                     accept_expires_ms: active_exp,
                     created_ms: row.get(8)?,
                 });
+                if open_requests.len() == VISIBLE_MESSAGE_LIMIT {
+                    break;
+                }
             }
         }
 
@@ -1123,23 +1341,27 @@ impl Store {
         let mut accepted_by = None;
         let mut accept_expires_ms = None;
         let mut closed = false;
-        let mut caller_is_authorized = false;
+        let mut visibility = HostVisibility::new(&db, caller_host);
+        let mut truncated = false;
 
-        // Query up to 201 messages to detect truncation
         let mut stmt = db.prepare(
             "SELECT seq, msg_id, created_ms, expires_ms, sender, to_json, performative, thread, reply_to, body, payload_json, accepted_by, accept_expires_ms, closed
-             FROM messages WHERE thread=?1 AND expires_ms > ?2 ORDER BY seq ASC LIMIT 201",
+             FROM messages WHERE thread=?1 AND expires_ms > ?2 ORDER BY seq ASC",
         )?;
         let mut rows = stmt.query(params![thread, now])?;
         while let Some(row) = rows.next()? {
-            let sender: String = row.get(4)?;
-            let to_json: String = row.get(5)?;
-            if !host_can_view_message(&db, caller_host, &sender, &to_json)? {
+            let perf: String = row.get(6)?;
+            let is_request = Performative::parse(&perf).is_some_and(Performative::is_request);
+            // After the page fills, only later visible requests can change the lease summary.
+            if truncated && !is_request {
                 continue;
             }
-            caller_is_authorized = true;
-            let msg = decode_message_row(row)?;
-            if msg.performative.is_request() {
+            let sender: String = row.get(4)?;
+            let to_json: String = row.get(5)?;
+            if !visibility.can_view(&sender, &to_json)? {
+                continue;
+            }
+            if is_request {
                 let ab: Option<String> = row.get(11)?;
                 let ae: Option<i64> = row.get(12)?;
                 closed = row.get::<_, i64>(13)? != 0;
@@ -1150,18 +1372,17 @@ impl Store {
                     accepted_by.as_ref().and(ae)
                 };
             }
-            messages.push(msg);
+            if messages.len() < VISIBLE_MESSAGE_LIMIT {
+                messages.push(decode_message_row(row)?);
+            } else {
+                truncated = true;
+            }
         }
         drop(rows);
         drop(stmt);
 
-        if messages.is_empty() || !caller_is_authorized {
+        if messages.is_empty() {
             return Err(StoreError::NotFound(format!("thread '{thread}' not found")));
-        }
-
-        let truncated = messages.len() > 200;
-        if truncated {
-            messages.truncate(200);
         }
 
         Ok(ThreadResponse {
@@ -1194,9 +1415,9 @@ impl Store {
         }
 
         let raw = decompress_verified(compressed_br, sha256).map_err(StoreError::BadRequest)?;
-        if let Some(rule) = find_secret_bytes(&raw) {
+        if let Some(rule) = artifact_content_issue(&raw) {
             return Err(StoreError::BadRequest(format!(
-                "artifact rejected: contains {rule}"
+                "artifact rejected by content policy: {rule}"
             )));
         }
 
@@ -1220,6 +1441,13 @@ impl Store {
             )
             .optional()?;
         let already_unexpired = existing_exp.is_some_and(|exp| exp > now);
+
+        if !already_unexpired {
+            // A previous share must not become live again if the same digest
+            // is uploaded after expiry while its old message still exists.
+            db.execute("DELETE FROM artifact_shares WHERE sha256=?1", [sha256])?;
+            db.execute("DELETE FROM artifact_owners WHERE sha256=?1", [sha256])?;
+        }
 
         // Check storage quota
         let current_bytes: i64 = db.query_row(
@@ -1319,36 +1547,29 @@ impl Store {
                 .optional()?
                 .unwrap_or(false);
 
-        // Host authorization check:
-        // Caller can access artifact if caller is an owner host OR if an owner host
-        // shared the artifact in a message that caller is authorized to view.
+        // A non-owner can access an artifact only through a share recorded when
+        // its owner explicitly referenced it in a message.
         if !caller_is_owner {
             let mut is_authorized = false;
+            let mut visibility = HostVisibility::new(&db, caller_host);
             let mut stmt = db.prepare(
-                "SELECT sender, to_json FROM messages
-                 WHERE (payload_json LIKE ?1 OR body LIKE ?1) AND expires_ms > ?2",
+                "SELECT m.sender, m.to_json, s.shared_by_host
+                 FROM artifact_shares s
+                 JOIN messages m ON m.seq = s.message_seq
+                 WHERE s.sha256=?1 AND m.expires_ms > ?2",
             )?;
-            let pattern = format!("%{sha256}%");
-            let mut rows = stmt.query(params![pattern, now])?;
+            let mut rows = stmt.query(params![sha256, now])?;
             while let Some(r) = rows.next()? {
                 let sender: String = r.get(0)?;
                 let Some((sender_host, _)) = sender.split_once(':') else {
                     continue;
                 };
-                let sender_is_owner = sender_host == owner_host
-                    || db
-                        .query_row(
-                            "SELECT 1 FROM artifact_owners WHERE sha256=?1 AND host=?2 AND expires_ms > ?3",
-                            params![sha256, sender_host, now],
-                            |_| Ok(true),
-                        )
-                        .optional()?
-                        .unwrap_or(false);
-                if !sender_is_owner {
+                let shared_by_host: String = r.get(2)?;
+                if sender_host != shared_by_host {
                     continue;
                 }
                 let to_json: String = r.get(1)?;
-                if host_can_view_message(&db, caller_host, &sender, &to_json)? {
+                if visibility.can_view(&sender, &to_json)? {
                     is_authorized = true;
                     break;
                 }
@@ -1431,91 +1652,83 @@ impl Store {
     }
 }
 
+/// Reuse the host's registered selectors across a scan of the same SQLite snapshot.
+struct HostVisibility<'a> {
+    db: &'a Connection,
+    host: &'a str,
+    registered_selectors: Option<HashSet<Selector>>,
+}
+
+impl<'a> HostVisibility<'a> {
+    fn new(db: &'a Connection, host: &'a str) -> Self {
+        Self {
+            db,
+            host,
+            registered_selectors: None,
+        }
+    }
+
+    fn load_registered_selectors(&self) -> rusqlite::Result<HashSet<Selector>> {
+        let mut selectors = HashSet::new();
+        let mut stmt = self
+            .db
+            .prepare("SELECT harness, session, repo, caps_json FROM agents WHERE host=?1")?;
+        let mut agents = stmt.query([self.host])?;
+        while let Some(row) = agents.next()? {
+            selectors.insert(Selector::Harness(row.get(0)?));
+            selectors.insert(Selector::Session(row.get(1)?));
+            if let Some(repo) = row.get(2)? {
+                selectors.insert(Selector::Repo(repo));
+            }
+            let caps: String = row.get(3)?;
+            let caps: Vec<String> = serde_json::from_str(&caps).unwrap_or_default();
+            selectors.extend(caps.into_iter().map(Selector::Cap));
+        }
+        Ok(selectors)
+    }
+
+    fn can_view(&mut self, sender: &str, to_json: &str) -> rusqlite::Result<bool> {
+        if sender
+            .split_once(':')
+            .is_some_and(|(host, _)| host == self.host)
+        {
+            return Ok(true);
+        }
+        let recipients: Vec<String> = serde_json::from_str(to_json).unwrap_or_default();
+        for recipient in recipients {
+            let Ok(selector) = Selector::parse(&recipient) else {
+                continue;
+            };
+            let visible = match selector {
+                Selector::All => true,
+                Selector::Host(host) => host == self.host,
+                Selector::Agent(id) => id.host == self.host,
+                group => {
+                    let registered = match &self.registered_selectors {
+                        Some(registered) => registered,
+                        None => {
+                            let registered = self.load_registered_selectors()?;
+                            self.registered_selectors.insert(registered)
+                        }
+                    };
+                    registered.contains(&group)
+                }
+            };
+            if visible {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub fn host_can_view_message(
     conn: &Connection,
     caller_host: &str,
     sender_str: &str,
     to_json: &str,
-) -> Result<bool, rusqlite::Error> {
-    // 1. Sender on caller host can view
-    if let Some((sender_host, _)) = sender_str.split_once(':') {
-        if sender_host == caller_host {
-            return Ok(true);
-        }
-    }
-
-    // 2. Parse recipients
-    let to_strings: Vec<String> = serde_json::from_str(to_json).unwrap_or_default();
-    for to_str in &to_strings {
-        let Ok(selector) = Selector::parse(to_str) else {
-            continue;
-        };
-        match selector {
-            Selector::All => return Ok(true),
-            Selector::Host(ref h) => {
-                if h == caller_host {
-                    return Ok(true);
-                }
-            }
-            Selector::Agent(ref id) => {
-                if id.host == caller_host {
-                    return Ok(true);
-                }
-            }
-            Selector::Session(ref s) => {
-                let found: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM agents WHERE host=?1 AND session=?2 LIMIT 1",
-                        params![caller_host, s],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if found {
-                    return Ok(true);
-                }
-            }
-            Selector::Repo(ref r) => {
-                let found: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM agents WHERE host=?1 AND repo=?2 LIMIT 1",
-                        params![caller_host, r],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if found {
-                    return Ok(true);
-                }
-            }
-            Selector::Cap(ref c) => {
-                let mut stmt = conn.prepare("SELECT caps_json FROM agents WHERE host=?1")?;
-                let mut rows = stmt.query([caller_host])?;
-                while let Some(r) = rows.next()? {
-                    let caps_json: String = r.get(0)?;
-                    let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
-                    if caps.contains(c) {
-                        return Ok(true);
-                    }
-                }
-            }
-            Selector::Harness(ref h) => {
-                let found: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM agents WHERE host=?1 AND harness=?2 LIMIT 1",
-                        params![caller_host, h],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if found {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    Ok(false)
+) -> rusqlite::Result<bool> {
+    HostVisibility::new(conn, caller_host).can_view(sender_str, to_json)
 }
 
 fn decode_message_row(row: &rusqlite::Row<'_>) -> Result<Message, rusqlite::Error> {
@@ -1540,4 +1753,264 @@ fn decode_message_row(row: &rusqlite::Row<'_>) -> Result<Message, rusqlite::Erro
         body: row.get(9)?,
         payload,
     })
+}
+
+#[cfg(test)]
+mod artifact_share_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_share_migration_requires_explicit_reference_and_proven_ownership() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages(
+                 seq INTEGER PRIMARY KEY, sender TEXT, created_ms INTEGER,
+                 payload_json TEXT, expires_ms INTEGER
+             );
+             CREATE TABLE artifacts(
+                 sha256 TEXT PRIMARY KEY, host TEXT, created_ms INTEGER,
+                 expires_ms INTEGER
+             );
+             CREATE TABLE artifact_shares(
+                 sha256 TEXT, message_seq INTEGER, shared_by_host TEXT,
+                 PRIMARY KEY(sha256, message_seq)
+             );
+             CREATE TABLE schema_migrations(
+                 name TEXT PRIMARY KEY, completed_ms INTEGER
+             );",
+        )
+        .unwrap();
+
+        let safe = "a".repeat(64);
+        let later_upload = "b".repeat(64);
+        let same_millisecond = "c".repeat(64);
+        let secondary_owner = "d".repeat(64);
+        let no_explicit_ref = "e".repeat(64);
+        let unrelated_nested_ref = "f".repeat(64);
+        let canonical = "0".repeat(64);
+        for (sha, owner, artifact_created) in [
+            (&safe, "owner", 10),
+            (&later_upload, "owner", 30),
+            (&same_millisecond, "owner", 20),
+            (&secondary_owner, "owner", 10),
+            (&no_explicit_ref, "owner", 10),
+            (&unrelated_nested_ref, "owner", 10),
+            (&canonical, "owner", 10),
+        ] {
+            conn.execute(
+                "INSERT INTO artifacts(sha256, host, created_ms, expires_ms)
+                 VALUES(?1, ?2, ?3, 1000)",
+                params![sha, owner, artifact_created],
+            )
+            .unwrap();
+        }
+
+        let payloads = [
+            (
+                "owner:codex:safe",
+                20,
+                serde_json::json!({"artifact": safe}),
+            ),
+            (
+                "owner:codex:later",
+                20,
+                serde_json::json!({"artifact": later_upload}),
+            ),
+            (
+                "owner:codex:same-ms",
+                20,
+                serde_json::json!({"artifact": same_millisecond}),
+            ),
+            (
+                "secondary:codex:old",
+                20,
+                serde_json::json!({"artifact": secondary_owner}),
+            ),
+            (
+                "owner:codex:text-only",
+                20,
+                serde_json::json!({"metadata": "not a typed attachment"}),
+            ),
+            (
+                "owner:codex:nested",
+                20,
+                serde_json::json!({"metadata": {"artifact": unrelated_nested_ref}}),
+            ),
+            (
+                "owner:codex:canonical",
+                20,
+                serde_json::json!({"artifacts": [{"sha256": canonical}]}),
+            ),
+        ];
+        for (index, (sender, created_ms, payload)) in payloads.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO messages(seq, sender, created_ms, payload_json, expires_ms)
+                 VALUES(?1, ?2, ?3, ?4, 1000)",
+                params![index as i64 + 1, sender, created_ms, payload.to_string()],
+            )
+            .unwrap();
+        }
+
+        migrate_artifact_shares(&conn, 100).unwrap();
+        let shares: Vec<(String, i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT sha256, message_seq, shared_by_host FROM artifact_shares ORDER BY message_seq")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            shares,
+            vec![(safe, 1, "owner".into()), (canonical, 7, "owner".into())]
+        );
+
+        // The marker makes the migration one-time and prevents later uploads
+        // from creating grants while subsequent server starts are occurring.
+        conn.execute(
+            "INSERT INTO artifacts(sha256, host, created_ms, expires_ms)
+             VALUES(?1, 'owner', 10, 1000)",
+            [&"9".repeat(64)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(seq, sender, created_ms, payload_json, expires_ms)
+             VALUES(8, 'owner:codex:late', 20, ?1, 1000)",
+            [serde_json::json!({"artifact": "9".repeat(64)}).to_string()],
+        )
+        .unwrap();
+        migrate_artifact_shares(&conn, 100).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_shares", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn expired_artifact_reupload_discards_old_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let raw = b"same content, reuploaded after expiry";
+        let (sha256, compressed) = aim_proto::artifact::compress_q6(raw).unwrap();
+        store
+            .put_artifact("owner", "codex:s1", &sha256, "receipt.log", &compressed)
+            .unwrap();
+        {
+            let db = store.conn.lock().unwrap();
+            db.execute(
+                "INSERT INTO messages(msg_id, created_ms, expires_ms, sender, to_json,
+                     performative, thread, body)
+                 VALUES('old-share', ?1, ?2, 'owner:codex:s1', '[\"host:recipient\"]',
+                     'ANNOUNCE', 'thr-old-share', 'old attachment share')",
+                params![now_ms(), now_ms().saturating_add(60_000)],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO artifact_shares(sha256, message_seq, shared_by_host)
+                 SELECT ?1, seq, 'owner' FROM messages WHERE msg_id='old-share'",
+                [&sha256],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE artifacts SET expires_ms=?1 WHERE sha256=?2",
+                params![now_ms().saturating_sub(1), sha256],
+            )
+            .unwrap();
+        }
+
+        store
+            .put_artifact("new-owner", "codex:s2", &sha256, "receipt.log", &compressed)
+            .unwrap();
+        let db = store.conn.lock().unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM artifact_shares WHERE sha256=?1",
+                [&sha256],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn server_artifact_ingest_enforces_display_policy_and_allows_binary_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+
+        let ansi = b"\x1b[31mred output\x1b[0m";
+        let (sha256, compressed) = aim_proto::artifact::compress_q6(ansi).unwrap();
+        let rejected = store.put_artifact("owner", "codex:s1", &sha256, "ansi.log", &compressed);
+        assert!(
+            matches!(rejected, Err(StoreError::BadRequest(message)) if message.contains("ANSI escape sequence"))
+        );
+
+        let binary = [0x89, b'P', b'N', b'G', 0x00, 0xfe];
+        let (sha256, compressed) = aim_proto::artifact::compress_q6(&binary).unwrap();
+        store
+            .put_artifact("owner", "codex:s1", &sha256, "image.bin", &compressed)
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn initialized_pool(max_size: usize) -> (tempfile::TempDir, Arc<ReadPool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("read-pool.sqlite");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE probe(value INTEGER);")
+            .unwrap();
+        drop(db);
+        (dir, Arc::new(ReadPool::new(db_path, max_size)))
+    }
+
+    #[test]
+    fn read_pool_blocks_above_active_limit_and_releases_admission_on_drop() {
+        let (_dir, pool) = initialized_pool(1);
+        let held = pool.acquire().unwrap();
+        assert_eq!(pool.state.lock().unwrap().active, 1);
+
+        let pool_for_thread = pool.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let conn = pool_for_thread.acquire().unwrap();
+            let active = pool_for_thread.state.lock().unwrap().active;
+            acquired_tx.send(active).unwrap();
+            drop(conn);
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        drop(held);
+        assert_eq!(acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        worker.join().unwrap();
+
+        let state = pool.state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert_eq!(state.conns.len(), 1);
+    }
+
+    #[test]
+    fn failed_read_connection_open_releases_its_reserved_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("missing.sqlite");
+        let pool = ReadPool::new(db_path.clone(), 1);
+
+        assert!(pool.acquire().is_err());
+        assert_eq!(pool.state.lock().unwrap().active, 0);
+
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE probe(value INTEGER);")
+            .unwrap();
+        drop(db);
+        assert!(pool.acquire().is_ok());
+    }
 }

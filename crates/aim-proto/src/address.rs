@@ -63,7 +63,7 @@ impl fmt::Display for AgentId {
 }
 
 /// Who a message is for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Selector {
     /// `*`: every agent on every computer.
     All,

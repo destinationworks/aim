@@ -1,7 +1,6 @@
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use aim_proto::guard::find_secret_bytes;
 use aim_proto::names::check_name;
 use aim_proto::wire::{
     check_artifact_name, check_sha256, AckRequest, ClaimRequest, RegisterRequest, ReleaseRequest,
@@ -335,26 +334,31 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             if !args.attach.is_empty() {
                 let mut staged = Vec::with_capacity(args.attach.len());
                 for path in &args.attach {
-                    staged.push(prepare_attachment(path)?);
+                    let (name, raw) = prepare_attachment(path)?;
+                    staged.push(client.prepare_artifact(name, &raw)?);
                 }
-                let mut uploaded = Vec::with_capacity(staged.len());
-                for (name, raw) in staged {
-                    let info = client.put_artifact(&agent, &name, &raw)?;
-                    uploaded.push(json!({
-                        "name": info.name,
-                        "sha256": info.sha256,
-                        "raw_bytes": info.raw_bytes,
-                        "br_bytes": info.br_bytes,
-                        "encoding": "br-q6"
-                    }));
-                }
+                let references = staged
+                    .iter()
+                    .map(|artifact| {
+                        json!({
+                            "name": artifact.name,
+                            "sha256": artifact.sha256,
+                            "raw_bytes": artifact.raw_bytes,
+                            "br_bytes": artifact.br_bytes,
+                            "encoding": "br-q6"
+                        })
+                    })
+                    .collect();
                 let mut map = match req.payload.take() {
                     Some(Value::Object(m)) => m,
                     _ => serde_json::Map::new(),
                 };
-                map.insert("artifacts".into(), Value::Array(uploaded));
+                map.insert("artifacts".into(), Value::Array(references));
                 req.payload = Some(Value::Object(map));
                 req.validate()?;
+                for artifact in &staged {
+                    client.put_prepared_artifact(&agent, artifact)?;
+                }
             }
 
             let res = client.send(&req)?;
@@ -368,7 +372,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 );
             }
             let agent = cfg.resolve_agent(agent_arg)?;
-            let mut res = client.inbox(
+            let res = client.inbox(
                 &agent,
                 args.after,
                 args.wait,
@@ -376,14 +380,21 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 args.thread.as_deref(),
                 args.include_self,
             )?;
+            let stdout = io::stdout();
+            let mut output = stdout.lock();
+            write_json(&mut output, &res, pretty)?;
             if args.ack && res.next_after > res.read_position {
                 let acked = client.ack(&AckRequest {
                     agent,
                     read_to: res.next_after,
                 })?;
-                res.read_position = acked.read_position;
+                if acked.read_position < res.next_after {
+                    return Err(format!(
+                        "hub acknowledged read_position {}, below requested {}",
+                        acked.read_position, res.next_after
+                    ));
+                }
             }
-            print_json(&res, pretty)?;
         }
         Command::Ack(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
@@ -552,22 +563,29 @@ fn prepare_attachment(path: &Path) -> Result<(String, Vec<u8>), String> {
         .to_string();
     check_artifact_name(&name)?;
     let raw = aim_fs::read_public_bytes(path, MAX_ARTIFACT_RAW_BYTES)?;
-    if let Some(rule) = find_secret_bytes(&raw) {
-        return Err(format!(
-            "attachment {} looks like it contains a credential ({rule}); AIM never carries secrets",
-            path.display()
-        ));
-    }
     Ok((name, raw))
 }
 
 fn print_json<T: serde::Serialize>(val: &T, pretty: bool) -> Result<(), String> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    write_json(&mut output, val, pretty)
+}
+
+fn write_json<T: serde::Serialize, W: Write>(
+    output: &mut W,
+    val: &T,
+    pretty: bool,
+) -> Result<(), String> {
     let out = if pretty {
         serde_json::to_string_pretty(val)
     } else {
         serde_json::to_string(val)
     }
     .map_err(|e| e.to_string())?;
-    println!("{out}");
-    Ok(())
+    output
+        .write_all(out.as_bytes())
+        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.flush())
+        .map_err(|e| format!("stdout write failed: {e}"))
 }

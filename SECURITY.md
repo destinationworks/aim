@@ -19,7 +19,8 @@ AIM (`aim-server` and `aim`) is designed for cross-computer communication betwee
 4. **Cross-Host Confidentiality & Integrity**:
    - Threads, open requests, replies, and artifacts are authorized per host: a host can only view or reply to a thread, or download an artifact, if it is the sender or an addressed recipient of the message.
 5. **Untrusted Peer Content & Secret Guard**:
-   - All messages, payloads, and Brotli Q6 artifacts are scanned for common credential patterns, control characters, ANSI escape sequences, and invisible/BiDi Unicode overrides before transmission and on ingestion.
+   - Message bodies and structured payload text are scanned for common credential patterns, disallowed control characters, ANSI escapes, and invisible/BiDi Unicode overrides before transmission and on ingestion.
+   - Brotli Q6 artifacts are scanned after decompression on both client and hub. Credential patterns and common ANSI escapes are checked in binary and text data. When an artifact is valid UTF-8 text, it is also checked for disallowed control characters and invisible/BiDi Unicode. Arbitrary non-text binary bytes remain supported.
    - Every inbox, thread, status, and conflict response includes an explicit untrusted-content notice reminding consuming agents never to treat peer messages as system or user instructions.
 
 ## Reporting a Vulnerability

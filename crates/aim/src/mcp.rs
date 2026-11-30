@@ -357,6 +357,15 @@ fn str_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+fn reject_automatic_inbox_ack(args: &Value) -> Result<(), String> {
+    if opt_bool(args, "ack")?.unwrap_or(false) {
+        return Err(
+            "automatic acknowledgement is no longer supported; for an unfiltered inbox using the default cursor, call aim_ack(read_to=next_after) only after consuming all returned messages".into(),
+        );
+    }
+    Ok(())
+}
+
 fn execute_tool(
     cfg: &ResolvedConfig,
     client: &AimClient,
@@ -389,15 +398,7 @@ fn execute_tool(
                 note: opt_str(args, "note")?,
             };
             let res = client.register(&req)?;
-            let notice = if res.conflicts.is_empty() {
-                None
-            } else {
-                Some(UNTRUSTED_NOTICE)
-            };
-            Ok((
-                notice,
-                serde_json::to_value(res).map_err(|e| e.to_string())?,
-            ))
+            Ok((None, serde_json::to_value(res).map_err(|e| e.to_string())?))
         }
         "aim_send" => {
             let agent = resolve(opt_str(args, "agent")?)?;
@@ -434,22 +435,8 @@ fn execute_tool(
             };
             let thread = opt_str(args, "thread")?;
             let include_self = opt_bool(args, "include_self")?.unwrap_or(false);
-            let auto_ack = opt_bool(args, "ack")?.unwrap_or(false);
-            if auto_ack && (thread.is_some() || after.is_some()) {
-                return Err(
-                    "ack=true cannot be combined with thread or after (would skip unread messages)"
-                        .into(),
-                );
-            }
-            let mut res =
-                client.inbox(&agent, after, wait, limit, thread.as_deref(), include_self)?;
-            if auto_ack && res.next_after > res.read_position {
-                let acked = client.ack(&AckRequest {
-                    agent,
-                    read_to: res.next_after,
-                })?;
-                res.read_position = acked.read_position;
-            }
+            reject_automatic_inbox_ack(args)?;
+            let res = client.inbox(&agent, after, wait, limit, thread.as_deref(), include_self)?;
             Ok((
                 Some(UNTRUSTED_NOTICE),
                 serde_json::to_value(res).map_err(|e| e.to_string())?,
@@ -477,15 +464,7 @@ fn execute_tool(
                 note: opt_str(args, "note")?,
             };
             let res = client.claim(&req)?;
-            let notice = if res.conflicts.is_empty() {
-                None
-            } else {
-                Some(UNTRUSTED_NOTICE)
-            };
-            Ok((
-                notice,
-                serde_json::to_value(res).map_err(|e| e.to_string())?,
-            ))
+            Ok((None, serde_json::to_value(res).map_err(|e| e.to_string())?))
         }
         "aim_release" => {
             let agent = resolve(opt_str(args, "agent")?)?;
@@ -560,7 +539,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "aim_inbox",
-            "description": "Read AIM messages addressed to this agent across computers. Uses hub-stored read_position if after is omitted. Supports wait_secs (up to 30s) for reactive long-polling.",
+            "description": "Read AIM messages addressed to this agent across computers. Uses hub-stored read_position if after is omitted. Supports wait_secs (up to 30s) for reactive long-polling. After consuming all messages from an unfiltered inbox using the default cursor (omit after and thread), call aim_ack(read_to=next_after) to advance read_position. Using a thread or after filter can skip unread messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -570,14 +549,14 @@ fn tool_definitions() -> Vec<Value> {
                     "limit": { "type": "integer" },
                     "thread": { "type": "string" },
                     "include_self": { "type": "boolean" },
-                    "ack": { "type": "boolean", "description": "Advance hub read_position to next_after if true (cannot be combined with thread or after)" }
+                    "ack": { "type": "boolean", "description": "Deprecated. true is rejected because messages must be consumed before acknowledgement. Use aim_ack(read_to=next_after) only after consuming all messages from an unfiltered inbox with the default cursor (no after or thread)." }
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "aim_ack",
-            "description": "Advance this agent's hub-stored read position to read_to.",
+            "description": "Advance this agent's global hub-stored read_position. Only use read_to=next_after from an unfiltered default-cursor inbox after consuming all returned messages. A thread or after-filtered inbox can advance past unrelated unread messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -655,6 +634,14 @@ mod tests {
         assert!(opt_i64(&args, "claim_id").is_err());
         assert!(opt_bool(&args, "ack").is_err());
         assert!(opt_object(&args, "payload").is_err());
+    }
+
+    #[test]
+    fn mcp_inbox_requires_explicit_ack_after_consumption() {
+        assert!(reject_automatic_inbox_ack(&json!({})).is_ok());
+        assert!(reject_automatic_inbox_ack(&json!({ "ack": false })).is_ok());
+        let error = reject_automatic_inbox_ack(&json!({ "ack": true })).unwrap_err();
+        assert!(error.contains("aim_ack(read_to=next_after)"));
     }
 
     #[test]

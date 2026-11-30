@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aim_proto::artifact::{compress_q6, decompress_verified};
-use aim_proto::guard::find_secret_bytes;
+use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::{check_name, sanitize_display};
 use aim_proto::wire::{
     check_artifact_name, check_sha256, AckRequest, AckResponse, ArtifactInfo, ClaimRequest,
@@ -28,6 +28,14 @@ pub struct AimClient {
     base_url: Url,
     key: SecretKey,
     timeout: Duration,
+}
+
+pub(crate) struct PreparedArtifact {
+    pub name: String,
+    pub sha256: String,
+    pub raw_bytes: u64,
+    pub br_bytes: u64,
+    compressed_br: Vec<u8>,
 }
 
 impl AimClient {
@@ -174,15 +182,36 @@ impl AimClient {
         name: &str,
         raw: &[u8],
     ) -> Result<ArtifactInfo, String> {
-        aim_proto::AgentId::parse_local(agent)?;
-        check_artifact_name(name)?;
-        if let Some(rule) = find_secret_bytes(raw) {
-            return Err(format!(
-                "artifact looks like it contains a credential ({rule}); AIM never carries secrets"
-            ));
+        let prepared = self.prepare_artifact(name.to_string(), raw)?;
+        self.put_prepared_artifact(agent, &prepared)
+    }
+
+    pub(crate) fn prepare_artifact(
+        &self,
+        name: String,
+        raw: &[u8],
+    ) -> Result<PreparedArtifact, String> {
+        check_artifact_name(&name)?;
+        if let Some(rule) = artifact_content_issue(raw) {
+            return Err(format!("artifact contains disallowed content ({rule})"));
         }
-        let (sha256, br) = compress_q6(raw)?;
-        let url = self.endpoint(&format!("/v1/artifacts/{sha256}"))?;
+        let (sha256, compressed_br) = compress_q6(raw)?;
+        Ok(PreparedArtifact {
+            name,
+            sha256,
+            raw_bytes: raw.len() as u64,
+            br_bytes: compressed_br.len() as u64,
+            compressed_br,
+        })
+    }
+
+    pub(crate) fn put_prepared_artifact(
+        &self,
+        agent: &str,
+        artifact: &PreparedArtifact,
+    ) -> Result<ArtifactInfo, String> {
+        aim_proto::AgentId::parse_local(agent)?;
+        let url = self.endpoint(&format!("/v1/artifacts/{}", artifact.sha256))?;
         let auth = self.key.bearer_header();
         let resp = self
             .agent
@@ -190,9 +219,9 @@ impl AimClient {
             .header("Authorization", auth.as_str())
             .header("Content-Type", "application/octet-stream")
             .header("X-Aim-Agent", agent)
-            .header("X-Aim-Name", name)
+            .header("X-Aim-Name", artifact.name.as_str())
             .header("X-Aim-Encoding", "br-q6")
-            .send(&br[..])
+            .send(&artifact.compressed_br[..])
             .map_err(|e| format!("HTTPS artifact upload failed: {e}"))?;
         parse_json_response(resp)
     }

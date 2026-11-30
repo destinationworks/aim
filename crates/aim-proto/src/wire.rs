@@ -15,6 +15,10 @@ pub const MAX_EXPIRY_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_CLAIM_TTL_SECS: u64 = 24 * 3600;
 pub const MAX_LEASE_SECS: u64 = 24 * 3600;
 
+fn default_untrusted_notice() -> String {
+    crate::UNTRUSTED_NOTICE.to_string()
+}
+
 fn check_opt_text(field: &str, value: &Option<String>, max: usize) -> Result<(), String> {
     value
         .as_deref()
@@ -103,6 +107,8 @@ impl RegisterRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisterResponse {
+    #[serde(default = "default_untrusted_notice")]
+    pub notice: String,
     pub agent: String,
     pub host: String,
     pub seq_head: u64,
@@ -361,6 +367,8 @@ pub struct ClaimInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClaimResponse {
+    #[serde(default = "default_untrusted_notice")]
+    pub notice: String,
     pub claims: Vec<ClaimInfo>,
     /// Live claims by other agents that overlap the new ones. The claim is
     /// still recorded: overlapping work is a warning, not a lock.
@@ -495,6 +503,35 @@ mod tests {
             expires_in_secs: None,
             lease_secs: None,
         }
+    }
+
+    #[test]
+    fn conflict_responses_default_to_the_untrusted_content_notice() {
+        let register: RegisterResponse = serde_json::from_value(serde_json::json!({
+            "agent": "host:agy:s1",
+            "host": "host",
+            "seq_head": 0,
+            "read_position": 0,
+            "live_agents": 1,
+            "conflicts": []
+        }))
+        .unwrap();
+        let claim: ClaimResponse = serde_json::from_value(serde_json::json!({
+            "claims": [],
+            "conflicts": []
+        }))
+        .unwrap();
+
+        assert_eq!(register.notice, crate::UNTRUSTED_NOTICE);
+        assert_eq!(claim.notice, crate::UNTRUSTED_NOTICE);
+        assert_eq!(
+            serde_json::to_value(register).unwrap()["notice"],
+            crate::UNTRUSTED_NOTICE
+        );
+        assert_eq!(
+            serde_json::to_value(claim).unwrap()["notice"],
+            crate::UNTRUSTED_NOTICE
+        );
     }
 
     #[test]

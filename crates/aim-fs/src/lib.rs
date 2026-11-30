@@ -128,34 +128,55 @@ fn read_bounded(file: &mut File, max_bytes: usize) -> io::Result<Vec<u8>> {
 /// Writes `bytes` atomically to `path` with private permissions (`0600` /
 /// protected Windows DACL). If `overwrite` is false, fails if `path` exists.
 pub fn write_private_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    write_atomic_inner(path, bytes, overwrite, true)
+    write_atomic_inner(path, bytes, overwrite, AtomicFileAccess::Private)
 }
 
 /// Writes `bytes` atomically to `path` with ordinary permissions (for public
 /// certificates such as `ca.crt`).
 pub fn write_public_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
-    write_atomic_inner(path, bytes, overwrite, false)
+    write_atomic_inner(path, bytes, overwrite, AtomicFileAccess::Public)
+}
+
+/// Writes a non-secret trusted configuration atomically with read access for
+/// its parent directory's group and no access for other users. A setgid parent
+/// directory selects the group inherited by the file.
+#[cfg(unix)]
+pub fn write_group_readable_atomic(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
+    write_atomic_inner(path, bytes, overwrite, AtomicFileAccess::GroupReadable)
+}
+
+#[derive(Clone, Copy)]
+enum AtomicFileAccess {
+    Private,
+    Public,
+    #[cfg(unix)]
+    GroupReadable,
 }
 
 fn write_atomic_inner(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
-    private: bool,
+    access: AtomicFileAccess,
 ) -> Result<(), String> {
+    let trusted = !matches!(access, AtomicFileAccess::Public);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
-        if private {
+        if trusted {
             ensure_private_dir(parent)
                 .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
         } else {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
         }
-    } else if private {
+    } else if trusted {
         verify_dir_not_writable_by_others(parent).map_err(|e| {
             format!(
                 "parent directory {} is not safely protected ({e})",
@@ -190,12 +211,17 @@ fn write_atomic_inner(
     let tmp_path = parent.join(tmp_name);
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = if private {
-            create_private_file(&tmp_path)?
-        } else {
-            native::create_public_file(&tmp_path)?
+        let mut file = match access {
+            AtomicFileAccess::Private => create_private_file(&tmp_path)?,
+            AtomicFileAccess::Public => native::create_public_file(&tmp_path)?,
+            #[cfg(unix)]
+            AtomicFileAccess::GroupReadable => native::create_group_readable_file(&tmp_path)?,
         };
         file.write_all(bytes)?;
+        #[cfg(unix)]
+        if matches!(access, AtomicFileAccess::GroupReadable) {
+            native::set_group_readable_permissions(&file)?;
+        }
         file.sync_all()?;
         drop(file);
         native::place_file(&tmp_path, path, overwrite)?;
@@ -234,6 +260,37 @@ mod tests {
         // Allows overwrite when overwrite=true.
         write_private_atomic(&path, b"aim1_rotated", true).unwrap();
         assert_eq!(read_private_string(&path, 128).unwrap(), "aim1_rotated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_atomic_files_are_trusted_but_not_publicly_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        write_group_readable_atomic(&path, b"keys = []\n", false).unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            read_trusted_config_bytes(&path, 1024).unwrap(),
+            b"keys = []\n"
+        );
+        assert!(read_private_bytes(&path, 1024).is_err());
+        assert!(write_group_readable_atomic(&path, b"keys = [1]\n", false).is_err());
+
+        write_group_readable_atomic(&path, b"keys = [1]\n", true).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            read_trusted_config_bytes(&path, 1024).unwrap(),
+            b"keys = [1]\n"
+        );
     }
 
     #[cfg(unix)]

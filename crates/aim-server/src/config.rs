@@ -145,6 +145,17 @@ impl ServerConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        let text = {
+            if is_service_readable_config(path) {
+                let bytes = aim_fs::read_trusted_config_bytes(path, 256 * 1024)?;
+                String::from_utf8(bytes)
+                    .map_err(|_| format!("{} is not valid UTF-8", path.display()))?
+            } else {
+                aim_fs::read_private_string(path, 256 * 1024)?
+            }
+        };
+        #[cfg(windows)]
         let text = aim_fs::read_private_string(path, 256 * 1024)?;
         let mut cfg: Self = toml::from_str(&text)
             .map_err(|e| format!("invalid server config {}: {e}", path.display()))?;
@@ -160,7 +171,19 @@ impl ServerConfig {
     pub fn save_atomic(&self, path: &Path, overwrite: bool) -> Result<(), String> {
         self.validate()?;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        aim_fs::write_private_atomic(path, text.as_bytes(), overwrite)
+        #[cfg(unix)]
+        {
+            let preserve_service_read = is_service_readable_config(path);
+            if preserve_service_read {
+                aim_fs::write_group_readable_atomic(path, text.as_bytes(), overwrite)
+            } else {
+                aim_fs::write_private_atomic(path, text.as_bytes(), overwrite)
+            }
+        }
+        #[cfg(windows)]
+        {
+            aim_fs::write_private_atomic(path, text.as_bytes(), overwrite)
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -230,6 +253,29 @@ impl ServerConfig {
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid listen address '{}': {e}", self.listen))
     }
+}
+
+#[cfg(unix)]
+fn is_service_readable_config(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(file) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let parent_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(parent) = std::fs::metadata(parent_path) else {
+        return false;
+    };
+
+    file.is_file()
+        && file.mode() & 0o777 == 0o640
+        && parent.is_dir()
+        && parent.mode() & 0o2000 != 0
+        && parent.mode() & 0o022 == 0
+        && file.gid() == parent.gid()
 }
 
 fn resolve_rel(base: Option<&Path>, p: PathBuf) -> PathBuf {

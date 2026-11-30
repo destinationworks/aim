@@ -38,6 +38,21 @@ pub fn create_public_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+pub fn create_group_readable_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+pub fn set_group_readable_permissions(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(fs::Permissions::from_mode(0o640))
+}
+
 pub fn open_private_rw(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)

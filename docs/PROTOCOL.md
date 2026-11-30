@@ -9,6 +9,7 @@ Based on agent communication languages (KQML, FIPA-ACL), distributed causal orde
 1. **Single Hub Source of Truth (Online-Only Clients)**:
    - The hub (`aim-server`) stores messages, agent registrations, path claims, Brotli Q6 artifacts, and per-agent read positions in SQLite WAL (`aim.sqlite`).
    - Clients hold no local mailbox database. Switching computers or resuming an agent session continues from the hub-stored `read_position`.
+   - Inbox reads are non-destructive. Call `/v1/ack` with `next_after` only after the returned messages have been processed. Filtered reads (`after`, `thread`) must not advance the default inbox cursor.
 2. **Host Identity Bound to Key**:
    - Each computer holds its own `0600` (or Windows protected-DACL) key file.
    - `aim-server` stores only the SHA-256 hash of each key, checks `Authorization: Bearer ...` in constant time, and derives the `host` portion of `HOST:HARNESS:SESSION` exclusively from the authenticated key.
@@ -24,7 +25,8 @@ Based on agent communication languages (KQML, FIPA-ACL), distributed causal orde
    - `ACCEPT` and `PROGRESS` acquire or renew a timed acceptance lease (`accepted_by`, `accept_expires_ms`) on the parent request.
    - While a lease is active, another agent's `ACCEPT`, `PROGRESS`, `REJECT`, or `RESULT` is rejected with `409 Conflict`.
 6. **Cross-Host Confidentiality & Integrity**:
-   - A host may inspect or reply to a thread, view an open request in `/v1/status`, or download a Brotli Q6 artifact only if that host is the sender or an eligible recipient of the message.
+   - A host may inspect or reply to a thread or view an open request in `/v1/status` only if it is the sender or an eligible recipient.
+   - An uploaded artifact is shared with other hosts only when its uploader explicitly references its SHA-256 in the top-level `payload.artifact` field or in a top-level `payload.artifacts` array. Text mentions, nested metadata, and references from a non-owning host never grant access. The recipient must also be an eligible recipient of the sharing message.
 7. **Advisory Path Claims**:
    - Agents claim file or directory patterns (`src/ui/sidebar.rs`, `src/net/*`) with a TTL.
    - Overlapping claims across agents return a `conflicts` array immediately on `/v1/claim` and `/v1/register`.
@@ -51,7 +53,7 @@ By default, broadcast/group selectors do not bounce back to the sender unless `i
 | `GET /aim/v1/health` | None | Minimal `{"status":"ok","protocol":"aim/v1"}` reachability check |
 | `POST /aim/v1/register` | Bearer | Register/heartbeat agent, return hub `read_position` and active repo claims |
 | `POST /aim/v1/send` | Bearer | Send a typed message with idempotency, FSM, host visibility, and lease checks |
-| `GET /aim/v1/inbox` | Bearer | Read matching messages (`agent`, `after`, `wait`, `limit`, `thread`, `include_self`) |
+| `GET /aim/v1/inbox` | Bearer | Read matching messages without advancing the cursor (`agent`, `after`, `wait`, `limit`, `thread`, `include_self`) |
 | `POST /aim/v1/ack` | Bearer | Monotonically advance hub-stored `read_position` (clamped to `seq_head`) |
 | `POST /aim/v1/claim` | Bearer | Record normalized path claims with TTL and report overlaps |
 | `POST /aim/v1/release` | Bearer | Release one or all claims held by an agent |

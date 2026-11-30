@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,8 +25,13 @@ use crate::store::{Store, StoreError};
 pub struct WaiterTracker {
     max_concurrent: usize,
     max_per_host: usize,
-    active_global: AtomicUsize,
-    active_per_host: Mutex<HashMap<String, usize>>,
+    state: Mutex<WaiterState>,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    active_global: usize,
+    active_per_host: HashMap<String, usize>,
 }
 
 impl WaiterTracker {
@@ -35,22 +39,20 @@ impl WaiterTracker {
         Self {
             max_concurrent,
             max_per_host,
-            active_global: AtomicUsize::new(0),
-            active_per_host: Mutex::new(HashMap::new()),
+            state: Mutex::new(WaiterState::default()),
         }
     }
 
     pub fn try_acquire(self: &Arc<Self>, host: &str) -> Result<WaiterGuard, String> {
-        let current_global = self.active_global.load(Ordering::Relaxed);
-        if current_global >= self.max_concurrent {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "waiter tracker lock poisoned".to_string())?;
+        if state.active_global >= self.max_concurrent {
             return Err("too many concurrent long-poll connections".into());
         }
 
-        let mut per_host = self
-            .active_per_host
-            .lock()
-            .map_err(|_| "waiter tracker lock poisoned".to_string())?;
-        let host_count = per_host.entry(host.to_string()).or_insert(0);
+        let host_count = state.active_per_host.entry(host.to_string()).or_insert(0);
         if *host_count >= self.max_per_host {
             return Err(format!(
                 "too many concurrent long-poll connections for host '{host}'"
@@ -58,7 +60,8 @@ impl WaiterTracker {
         }
 
         *host_count += 1;
-        self.active_global.fetch_add(1, Ordering::Relaxed);
+        state.active_global += 1;
+        drop(state);
 
         Ok(WaiterGuard {
             tracker: self.clone(),
@@ -74,14 +77,17 @@ pub struct WaiterGuard {
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        self.tracker.active_global.fetch_sub(1, Ordering::Relaxed);
-        if let Ok(mut per_host) = self.tracker.active_per_host.lock() {
-            if let Some(count) = per_host.get_mut(&self.host) {
-                if *count > 1 {
-                    *count -= 1;
-                } else {
-                    per_host.remove(&self.host);
-                }
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_global = state.active_global.saturating_sub(1);
+        if let Some(count) = state.active_per_host.get_mut(&self.host) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                state.active_per_host.remove(&self.host);
             }
         }
     }
@@ -426,4 +432,56 @@ async fn get_artifact_handler(
         resp.headers_mut().insert(CONTENT_DISPOSITION, val);
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod waiter_tracker_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+
+    #[test]
+    fn simultaneous_admissions_respect_global_limit() {
+        let tracker = Arc::new(WaiterTracker::new(2, 16));
+        let barrier = Arc::new(Barrier::new(16));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let tracker = tracker.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    tracker.try_acquire("workstation")
+                })
+            })
+            .collect();
+
+        let guards: Vec<_> = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().unwrap().ok())
+            .collect();
+        assert_eq!(guards.len(), 2);
+        {
+            let state = tracker.state.lock().unwrap();
+            assert_eq!(state.active_global, 2);
+            assert_eq!(state.active_per_host.get("workstation"), Some(&2));
+        }
+
+        drop(guards);
+        let state = tracker.state.lock().unwrap();
+        assert_eq!(state.active_global, 0);
+        assert!(state.active_per_host.is_empty());
+    }
+
+    #[test]
+    fn per_host_limit_is_enforced_and_released() {
+        let tracker = Arc::new(WaiterTracker::new(2, 1));
+        let first = tracker.try_acquire("workstation").unwrap();
+        assert!(tracker.try_acquire("workstation").is_err());
+        let other_host = tracker.try_acquire("macbook").unwrap();
+
+        drop(first);
+        let replacement = tracker.try_acquire("workstation").unwrap();
+        drop((other_host, replacement));
+        assert_eq!(tracker.state.lock().unwrap().active_global, 0);
+    }
 }
