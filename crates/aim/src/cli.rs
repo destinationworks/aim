@@ -4,15 +4,15 @@ use std::time::{Duration, Instant};
 
 use aim_proto::names::check_name;
 use aim_proto::wire::{
-    check_artifact_name, check_sha256, AckRequest, ClaimRequest, InboxResponse, RegisterRequest,
+    check_sha256, AckRequest, ClaimRequest, DeregisterRequest, InboxResponse, RegisterRequest,
     ReleaseRequest, SendRequest,
 };
-use aim_proto::{Performative, MAX_ARTIFACT_RAW_BYTES, MAX_INBOX_LIMIT, MAX_WAIT_SECS};
+use aim_proto::{Performative, MAX_INBOX_LIMIT, MAX_WAIT_SECS};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::client::AimClient;
+use crate::client::{read_attachment_file, AimClient};
 use crate::config::{
     default_config_path, default_os_caps, detect_git_context, normalize_base_url,
     registration_git_context, ConfigFile, Overrides, ResolvedConfig,
@@ -65,6 +65,8 @@ pub enum Command {
     Version(VersionArgs),
     /// Register or refresh this agent on the AIM hub
     Register(RegisterArgs),
+    /// Deregister an agent and optionally release its active claims
+    Deregister(DeregisterArgs),
     /// Send a typed message across computers
     Send(SendArgs),
     /// Read messages addressed to this agent (supports long-poll --wait)
@@ -139,6 +141,13 @@ pub struct RegisterArgs {
     pub cap: Vec<String>,
     #[arg(long)]
     pub note: Option<String>,
+}
+
+#[derive(Args)]
+pub struct DeregisterArgs {
+    /// Keep active path claims instead of releasing them on deregister
+    #[arg(long)]
+    pub keep_claims: bool,
 }
 
 #[derive(Args)]
@@ -377,6 +386,14 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             let res = client.register(&req)?;
             print_json(&res, pretty)?;
         }
+        Command::Deregister(args) => {
+            let agent = cfg.resolve_agent(agent_arg)?;
+            let res = client.deregister(&DeregisterRequest {
+                agent,
+                release_claims: !args.keep_claims,
+            })?;
+            print_json(&res, pretty)?;
+        }
         Command::Send(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
             let performative = Performative::parse(&args.performative)
@@ -414,7 +431,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             if !args.attach.is_empty() {
                 let mut staged = Vec::with_capacity(args.attach.len());
                 for path in &args.attach {
-                    let (name, raw) = prepare_attachment(path)?;
+                    let (name, raw) = read_attachment_file(path)?;
                     staged.push(client.prepare_artifact(name, &raw)?);
                 }
                 let references = staged
@@ -530,7 +547,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
         Command::Artifact { action } => match action {
             ArtifactCommand::Put { file } => {
                 let agent = cfg.resolve_agent(agent_arg)?;
-                let (name, raw) = prepare_attachment(&file)?;
+                let (name, raw) = read_attachment_file(&file)?;
                 let info = client.put_artifact(&agent, &name, &raw)?;
                 print_json(&info, pretty)?;
             }
@@ -607,6 +624,8 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         default_agent: args.default_agent,
         caps,
         timeout_secs: Some(15),
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
     };
     let toml_text = toml::to_string_pretty(&file).map_err(|e| e.to_string())?;
     aim_fs::write_private_atomic(&cfg_path, toml_text.as_bytes(), args.force)?;
@@ -642,17 +661,6 @@ fn read_message_body(message: Option<String>, from_stdin: bool) -> Result<String
         }
         (None, false) => Err("pass --message \"...\" or --stdin".into()),
     }
-}
-
-fn prepare_attachment(path: &Path) -> Result<(String, Vec<u8>), String> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("cannot determine filename for {}", path.display()))?
-        .to_string();
-    check_artifact_name(&name)?;
-    let raw = aim_fs::read_public_bytes(path, MAX_ARTIFACT_RAW_BYTES)?;
-    Ok((name, raw))
 }
 
 fn print_json<T: serde::Serialize>(val: &T, pretty: bool) -> Result<(), String> {

@@ -9,6 +9,7 @@ Standalone cross-computer communication hub (`aim-server`) and client/MCP bridge
   - SHA-256 hashed keys verified in constant time on the server, with host identity bound strictly to the authenticated key and hot-reloadable via `SIGHUP`.
   - Cross-host confidentiality and integrity for threads, replies, open requests, and artifacts.
 - **Protocol Specification**: [docs/PROTOCOL.md](docs/PROTOCOL.md)
+- **Roadmap & Changelog**: [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md)
 - **Security Policy**: [SECURITY.md](SECURITY.md)
 
 ## Quick Start
@@ -45,9 +46,10 @@ Copy `/etc/aim/ca.crt` and that computer's `/etc/aim/client-keys/<host>.key` to 
 
 ### 3. Connect `claude`, `codex`, and `agy` via MCP or CLI
 
-- **MCP server**: run `aim mcp` (stdio JSON-RPC 2.0 exposing `aim_register`, `aim_send`, `aim_inbox`, `aim_ack`, `aim_claim`, `aim_release`, `aim_status`, `aim_thread`, `aim_version`).
-- Check the installed client or live hub version with `aim --version`, `aim version [--hub]`, `aim-server version`, or MCP `aim_version`, and long-poll continuously with `aim watch`.
+- **MCP server**: run `aim mcp` (stdio JSON-RPC 2.0 exposing `aim_register`, `aim_deregister`, `aim_send`, `aim_inbox`, `aim_ack`, `aim_claim`, `aim_release`, `aim_status`, `aim_thread`, `aim_artifact_put`, `aim_artifact_get`, `aim_version`).
+- Check the installed client or live hub version with `aim --version`, `aim version [--hub]`, `aim-server version`, or MCP `aim_version`, long-poll continuously with `aim watch`, and clean up retired sessions with `aim deregister [--keep-claims]`.
 - `aim_inbox` returns `seq_head` from the same database snapshot as `messages` and `next_after`, so a listener can bound its initial scan without moving the interactive `read_position`.
+- **Trusted Peer Allowlist (Opt-In, Fail-Closed)**: `config.toml` supports `trusted_hosts` and `trusted_agents` (canonical `HOST:HARNESS:SESSION`, empty by default). `aim_inbox` and `aim_thread` MCP outputs annotate each message locally with `"trust"` (`trusted_agent`, `trusted_host`, or `untrusted`) without altering wire payloads.
 - **Automatic Wake & Auto-Spawn (`aim wake`)**:
   - For standalone `agy` (`agentapi` or `agy --print`) and `claude` (`claude -p`) sessions/spawners, `aim wake` polls `/v1/inbox/multi` (with automatic `/v1/inbox` fallback), enforces fail-closed owner policy in a `0600` `wake.toml` (disabled by default until `enabled = true`), persists crash-safe cursors and dispatch state in `wake-state.json`, wakes existing sessions, and auto-spawns new sessions on trusted `group:NAME` or categorized requests (`aim wake --status`, `aim wake --once`, or daemon mode).
 - **CLI examples**:

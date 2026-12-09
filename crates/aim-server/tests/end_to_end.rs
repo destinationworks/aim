@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use aim::client::AimClient;
 use aim::config::ResolvedConfig;
-use aim_proto::wire::{AckRequest, ClaimRequest, RegisterRequest, ReleaseRequest, SendRequest};
+use aim_proto::wire::{
+    AckRequest, ClaimRequest, DeregisterRequest, RegisterRequest, ReleaseRequest, SendRequest,
+};
 use aim_proto::{Performative, PROTOCOL};
 use aim_server::auth::{generate_token, hash_token_hex};
 use aim_server::certs::{init_ca, init_server_cert};
@@ -45,6 +47,8 @@ impl Harness {
             default_agent: None,
             caps: vec!["test".into()],
             timeout_secs: 10,
+            trusted_hosts: Vec::new(),
+            trusted_agents: Vec::new(),
         };
         AimClient::from_config(&cfg).unwrap()
     }
@@ -76,6 +80,13 @@ async fn start_harness() -> Harness {
 }
 
 async fn start_harness_with_groups(groups: Vec<GroupConfig>) -> Harness {
+    start_harness_with(groups, |_| {}).await
+}
+
+async fn start_harness_with(
+    groups: Vec<GroupConfig>,
+    tweak: impl FnOnce(&mut ServerConfig),
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -139,6 +150,7 @@ async fn start_harness_with_groups(groups: Vec<GroupConfig>) -> Harness {
         },
     ];
     cfg.groups = groups;
+    tweak(&mut cfg);
 
     let handle = Handle::new();
     let srv_handle = handle.clone();
@@ -2805,6 +2817,465 @@ max_schedule_delay_secs = 60
                 && args[2] == "claude-sonnet-4-5"
                 && args[3].as_str().unwrap().contains("Deferred Claude task")
         }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn deregister_cli_mcp_and_cross_host_guard_work_end_to_end() {
+    let h = start_harness().await;
+    let mac = h.client_for(&h.mac_key);
+    let wks = h.client_for(&h.wks_key);
+
+    tokio::task::spawn_blocking({
+        let mac = mac.clone();
+        let wks = wks.clone();
+        move || {
+            for agent in ["codex:keep", "codex:drop", "claude:mcp-drop"] {
+                mac.register(&RegisterRequest {
+                    agent: agent.into(),
+                    ..RegisterRequest::default()
+                })
+                .unwrap();
+            }
+            mac.claim(&ClaimRequest {
+                agent: "codex:keep".into(),
+                repo: "aim".into(),
+                paths: vec!["src/keep.rs".into()],
+                ttl_secs: Some(600),
+                note: None,
+            })
+            .unwrap();
+            mac.claim(&ClaimRequest {
+                agent: "codex:drop".into(),
+                repo: "aim".into(),
+                paths: vec!["src/drop.rs".into()],
+                ttl_secs: Some(600),
+                note: None,
+            })
+            .unwrap();
+
+            // Cross-host deregister must be rejected (403 Forbidden -> client Err).
+            let cross = wks.deregister(&DeregisterRequest {
+                agent: "macbook:codex:keep".into(),
+                release_claims: true,
+            });
+            assert!(
+                cross.unwrap_err().contains("403"),
+                "expected 403 for cross-host deregister"
+            );
+
+            // Preserve claims when release_claims=false.
+            let kept = mac
+                .deregister(&DeregisterRequest {
+                    agent: "codex:keep".into(),
+                    release_claims: false,
+                })
+                .unwrap();
+            assert!(kept.removed);
+            assert_eq!(kept.released_claims, 0);
+
+            // Idempotent repeat returns removed=false, released_claims=0.
+            let repeat = mac
+                .deregister(&DeregisterRequest {
+                    agent: "codex:keep".into(),
+                    release_claims: false,
+                })
+                .unwrap();
+            assert!(!repeat.removed);
+            assert_eq!(repeat.released_claims, 0);
+        }
+    })
+    .await
+    .unwrap();
+
+    // CLI deregister removes agent & releases its claims by default.
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let mac_key = h.mac_key.clone();
+    tokio::task::spawn_blocking(move || {
+        let out = Command::new(&aim_bin)
+            .env("AIM_URL", &url)
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .args(["--agent", "codex:drop", "deregister"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["removed"], true);
+        assert_eq!(parsed["released_claims"], 1);
+    })
+    .await
+    .unwrap();
+
+    // MCP aim_deregister removes claude:mcp-drop cleanly.
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let mac_key = h.mac_key.clone();
+    let mcp_out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&aim_bin)
+            .arg("mcp")
+            .env("AIM_URL", &url)
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_AGENT", "claude:mcp-drop")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#).unwrap();
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"aim_deregister","arguments":{{}}}}}}"#).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    })
+    .await
+    .unwrap();
+    let dereg_line = mcp_out
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["id"] == 2)
+        .unwrap();
+    let dereg_payload: serde_json::Value =
+        serde_json::from_str(dereg_line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dereg_payload["removed"], true);
+
+    let status = tokio::task::spawn_blocking(move || mac.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.agents.is_empty());
+    assert_eq!(status.claims.len(), 1);
+    assert_eq!(status.claims[0].agent, "macbook:codex:keep");
+}
+
+#[tokio::test]
+async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
+    let h = start_harness().await;
+    let dir = tempfile::tempdir().unwrap();
+    let standalone_path = dir.path().join("standalone.txt");
+    let text_attach_path = dir.path().join("summary.txt");
+    let bin_attach_path = dir.path().join("blob.bin");
+    let large_text_path = dir.path().join("large.txt");
+    let download_bin_path = dir.path().join("downloaded.bin");
+    let download_large_path = dir.path().join("downloaded-large.txt");
+
+    std::fs::write(&standalone_path, b"standalone artifact check").unwrap();
+    std::fs::write(&text_attach_path, b"short attached utf8 report").unwrap();
+    let binary_bytes: Vec<u8> = (0..128)
+        .map(|i| (i as u8).wrapping_mul(3).wrapping_add(129))
+        .collect();
+    std::fs::write(&bin_attach_path, &binary_bytes).unwrap();
+    let large_text = "x".repeat(40 * 1024);
+    std::fs::write(&large_text_path, large_text.as_bytes()).unwrap();
+
+    // Sender (workstation) tests aim_artifact_put and aim_send with attach_paths.
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let wks_key = h.wks_key.clone();
+    let s_path = standalone_path.display().to_string();
+    let t_path = text_attach_path.display().to_string();
+    let b_path = bin_attach_path.display().to_string();
+    let l_path = large_text_path.display().to_string();
+
+    let sender_stdout = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&aim_bin)
+            .arg("mcp")
+            .env("AIM_URL", &url)
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &wks_key)
+            .env("AIM_AGENT", "agy:art-sender")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#).unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "aim_artifact_put",
+                        "arguments": { "path": s_path, "name": "renamed.txt" }
+                    }
+                })
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "aim_send",
+                        "arguments": {
+                            "to": ["macbook:codex:art-reader"],
+                            "message": "Artifacts attached",
+                            "attach_paths": [t_path, b_path, l_path]
+                        }
+                    }
+                })
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let mut sender_lines: Vec<serde_json::Value> = sender_stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    sender_lines.sort_by_key(|v| v["id"].as_i64().unwrap_or(0));
+    assert_eq!(sender_lines[1]["result"]["isError"], false);
+    let put_info: serde_json::Value = serde_json::from_str(
+        sender_lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(put_info["name"], "renamed.txt");
+    assert_eq!(sender_lines[2]["result"]["isError"], false);
+
+    // Recipient (macbook) reads inbox and tests inline/file artifact downloads via MCP.
+    let aim_bin = aim_binary();
+    let url = h.base_url.to_string();
+    let ca_cert = h.ca_cert.clone();
+    let mac_key = h.mac_key.clone();
+    let dl_bin = download_bin_path.display().to_string();
+    let dl_large = download_large_path.display().to_string();
+
+    let (text_sha, bin_sha, large_sha) = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&aim_bin)
+            .arg("mcp")
+            .env("AIM_URL", &url)
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_AGENT", "codex:art-reader")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let call = |id: u64,
+                    name: &str,
+                    arguments: serde_json::Value,
+                    stdin: &mut std::process::ChildStdin,
+                    stdout: &mut BufReader<std::process::ChildStdout>| {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+
+        let inbox = call(2, "aim_inbox", serde_json::json!({}), &mut stdin, &mut stdout);
+        let inbox_val: serde_json::Value = serde_json::from_str(
+            inbox["result"]["content"][1]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        let artifacts = inbox_val["messages"][0]["payload"]["artifacts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(artifacts.len(), 3);
+        let text_sha = artifacts[0]["sha256"].as_str().unwrap().to_string();
+        let bin_sha = artifacts[1]["sha256"].as_str().unwrap().to_string();
+        let large_sha = artifacts[2]["sha256"].as_str().unwrap().to_string();
+
+        // Small UTF-8 text returns inline with UNTRUSTED_NOTICE.
+        let inline_ok = call(
+            3,
+            "aim_artifact_get",
+            serde_json::json!({ "sha256": text_sha }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(inline_ok["result"]["isError"], false);
+        assert_eq!(inline_ok["result"]["content"].as_array().unwrap().len(), 2);
+        assert!(inline_ok["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not verified"));
+        let inline_val: serde_json::Value = serde_json::from_str(
+            inline_ok["result"]["content"][1]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inline_val["text"], "short attached utf8 report");
+
+        // Binary and >32 KiB artifacts are refused without output_path.
+        let inline_bin_err = call(
+            4,
+            "aim_artifact_get",
+            serde_json::json!({ "sha256": bin_sha }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(inline_bin_err["result"]["isError"], true);
+
+        let inline_large_err = call(
+            5,
+            "aim_artifact_get",
+            serde_json::json!({ "sha256": large_sha }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(inline_large_err["result"]["isError"], true);
+
+        // Saving to output_path writes exact bytes privately.
+        let save_bin = call(
+            6,
+            "aim_artifact_get",
+            serde_json::json!({ "sha256": bin_sha, "output_path": dl_bin }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(save_bin["result"]["isError"], false);
+        let save_large = call(
+            7,
+            "aim_artifact_get",
+            serde_json::json!({ "sha256": large_sha, "output_path": dl_large }),
+            &mut stdin,
+            &mut stdout,
+        );
+        assert_eq!(save_large["result"]["isError"], false);
+
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        (text_sha, bin_sha, large_sha)
+    })
+    .await
+    .unwrap();
+
+    assert_ne!(text_sha, bin_sha);
+    assert_ne!(bin_sha, large_sha);
+    assert_eq!(std::fs::read(&download_bin_path).unwrap(), binary_bytes);
+    assert_eq!(
+        std::fs::read_to_string(&download_large_path).unwrap(),
+        large_text
+    );
+}
+
+#[tokio::test]
+async fn write_rate_limiter_enforces_per_host_429_without_blocking_reads_or_other_hosts() {
+    let h = start_harness_with(Vec::new(), |cfg| {
+        cfg.writes_per_minute_per_host = 3;
+    })
+    .await;
+    let mac = h.client_for(&h.mac_key);
+    let wks = h.client_for(&h.wks_key);
+
+    tokio::task::spawn_blocking(move || {
+        // 3 writes from macbook succeed.
+        mac.register(&RegisterRequest {
+            agent: "codex:rl1".into(),
+            ..RegisterRequest::default()
+        })
+        .unwrap();
+        mac.send(&SendRequest {
+            agent: "codex:rl1".into(),
+            to: vec!["workstation:agy:target".into()],
+            performative: Performative::Announce,
+            thread: None,
+            reply_to: None,
+            body: "Write #2".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: None,
+            lease_secs: None,
+            task_category: None,
+            not_before_ms: None,
+        })
+        .unwrap();
+        mac.claim(&ClaimRequest {
+            agent: "codex:rl1".into(),
+            repo: "aim".into(),
+            paths: vec!["src/rl.rs".into()],
+            ttl_secs: Some(300),
+            note: None,
+        })
+        .unwrap();
+
+        // 4th write from macbook within 60s fails with 429.
+        let err = mac
+            .send(&SendRequest {
+                agent: "codex:rl1".into(),
+                to: vec!["workstation:agy:target".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "Write #4".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("429"),
+            "expected 429 rate limit error, got: {err}"
+        );
+
+        // Reads and ack/release remain available for macbook even while write-throttled.
+        assert!(mac.status().is_ok());
+        assert!(mac
+            .inbox("codex:rl1", None, None, None, None, false)
+            .is_ok());
+        assert!(mac
+            .release(&ReleaseRequest {
+                agent: "codex:rl1".into(),
+                claim_id: None,
+                repo: None,
+            })
+            .is_ok());
+
+        // Independent host (workstation) writes remain unaffected.
+        assert!(wks
+            .register(&RegisterRequest {
+                agent: "agy:target".into(),
+                ..RegisterRequest::default()
+            })
+            .is_ok());
     })
     .await
     .unwrap();

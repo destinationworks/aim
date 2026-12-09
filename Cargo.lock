@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aim-fs",
  "aim-proto",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "aim-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rand",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "aim-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brotli",
  "regex",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "aim-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aim",
  "aim-fs",

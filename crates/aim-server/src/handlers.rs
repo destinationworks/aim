@@ -1,15 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aim_proto::wire::{
-    AckRequest, BuildInfo, ClaimRequest, HealthResponse, MultiInboxRequest, MultiInboxResponse,
-    RegisterRequest, ReleaseRequest, SendRequest,
+    AckRequest, BuildInfo, ClaimRequest, DeregisterRequest, HealthResponse, MultiInboxRequest,
+    MultiInboxResponse, RegisterRequest, ReleaseRequest, SendRequest,
 };
 use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_WAIT_SECS, PROTOCOL};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -160,6 +160,72 @@ pub struct HubState {
     pub auth: AuthState,
     pub notifier: Arc<SeqNotifier>,
     pub waiter_tracker: Arc<WaiterTracker>,
+    pub write_limiter: Arc<WriteRateLimiter>,
+}
+
+pub struct WriteRateLimiter {
+    max_per_minute: u32,
+    hits: Mutex<HashMap<String, VecDeque<std::time::Instant>>>,
+}
+
+impl WriteRateLimiter {
+    pub fn new(max_per_minute: u32) -> Self {
+        Self {
+            max_per_minute,
+            hits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn check_and_record(&self, host: &str) -> Result<(), u64> {
+        self.check_and_record_at(host, std::time::Instant::now())
+    }
+
+    fn check_and_record_at(&self, host: &str, now: std::time::Instant) -> Result<(), u64> {
+        let cutoff = now - Duration::from_secs(60);
+        let mut guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 64 {
+            guard.retain(|_, q| {
+                while q.front().is_some_and(|t| *t <= cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let entries = guard.entry(host.to_string()).or_default();
+        while entries.front().is_some_and(|t| *t <= cutoff) {
+            entries.pop_front();
+        }
+        if entries.len() >= self.max_per_minute as usize {
+            let oldest = entries.front().copied().unwrap_or(now);
+            let remaining = Duration::from_secs(60)
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Err(remaining);
+        }
+        entries.push_back(now);
+        Ok(())
+    }
+}
+
+async fn enforce_write_rate_limit(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Err(retry_after) = state.write_limiter.check_and_record(&host) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "write rate limit exceeded for host" })),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        return resp;
+    }
+    next.run(req).await
 }
 
 async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
@@ -179,23 +245,31 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 pub fn build_router(base_path: &str, state: HubState) -> Router {
-    let authed = Router::new()
+    let write_limited = Router::new()
         .route("/v1/register", post(register_handler))
+        .route("/v1/deregister", post(deregister_handler))
         .route("/v1/send", post(send_handler))
+        .route("/v1/claim", post(claim_handler))
+        .route(
+            "/v1/artifacts/{sha256}",
+            put(put_artifact_handler)
+                .layer(DefaultBodyLimit::max(MAX_ARTIFACT_BR_BYTES + 16 * 1024)),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_write_rate_limit,
+        ));
+
+    let authed = Router::new()
+        .merge(write_limited)
         .route("/v1/inbox", get(inbox_handler))
         .route("/v1/inbox/multi", post(inbox_multi_handler))
         .route("/v1/ack", post(ack_handler))
-        .route("/v1/claim", post(claim_handler))
         .route("/v1/release", post(release_handler))
         .route("/v1/status", get(status_handler))
         .route("/v1/version", get(version_handler))
         .route("/v1/thread/{thread}", get(thread_handler))
-        .route(
-            "/v1/artifacts/{sha256}",
-            put(put_artifact_handler)
-                .layer(DefaultBodyLimit::max(MAX_ARTIFACT_BR_BYTES + 16 * 1024))
-                .get(get_artifact_handler),
-        )
+        .route("/v1/artifacts/{sha256}", get(get_artifact_handler))
         .layer(middleware::from_fn_with_state(
             state.auth.clone(),
             require_bearer,
@@ -227,6 +301,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, msg) = match self.0 {
             StoreError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            StoreError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             StoreError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             StoreError::Conflict(m) => (StatusCode::CONFLICT, m),
             StoreError::QuotaExceeded(m) => (StatusCode::TOO_MANY_REQUESTS, m),
@@ -272,6 +347,16 @@ async fn register_handler(
 ) -> Result<Json<aim_proto::wire::RegisterResponse>, ApiError> {
     let store = state.store.clone();
     let res = blocking(move || store.register(&host, req)).await?;
+    Ok(Json(res))
+}
+
+async fn deregister_handler(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    Json(req): Json<DeregisterRequest>,
+) -> Result<Json<aim_proto::wire::DeregisterResponse>, ApiError> {
+    let store = state.store.clone();
+    let res = blocking(move || store.deregister(&host, req)).await?;
     Ok(Json(res))
 }
 
@@ -675,5 +760,25 @@ mod tests {
         });
         assert!(b1.has_changed().unwrap());
         assert!(b2.has_changed().unwrap());
+    }
+
+    #[test]
+    fn write_rate_limiter_enforces_per_host_window_and_recovers() {
+        let limiter = WriteRateLimiter::new(2);
+        let t0 = std::time::Instant::now();
+        assert!(limiter.check_and_record_at("host-a", t0).is_ok());
+        assert!(limiter
+            .check_and_record_at("host-a", t0 + Duration::from_secs(10))
+            .is_ok());
+        let retry = limiter
+            .check_and_record_at("host-a", t0 + Duration::from_secs(20))
+            .unwrap_err();
+        assert!(retry >= 1);
+        assert!(limiter
+            .check_and_record_at("host-b", t0 + Duration::from_secs(20))
+            .is_ok());
+        assert!(limiter
+            .check_and_record_at("host-a", t0 + Duration::from_secs(61))
+            .is_ok());
     }
 }

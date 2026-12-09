@@ -19,6 +19,10 @@ fn default_untrusted_notice() -> String {
     crate::UNTRUSTED_NOTICE.to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn check_opt_text(field: &str, value: &Option<String>, max: usize) -> Result<(), String> {
     value
         .as_deref()
@@ -130,6 +134,26 @@ pub struct RegisterResponse {
     pub read_position: u64,
     pub live_agents: usize,
     pub conflicts: Vec<ClaimInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeregisterRequest {
+    pub agent: String,
+    #[serde(default = "default_true")]
+    pub release_claims: bool,
+}
+
+impl DeregisterRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        AgentId::validate_identity(&self.agent)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeregisterResponse {
+    pub agent: String,
+    pub removed: bool,
+    pub released_claims: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
