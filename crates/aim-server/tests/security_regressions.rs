@@ -18,6 +18,8 @@ fn message(agent: &str) -> SendRequest {
         idempotency_key: None,
         expires_in_secs: None,
         lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
     }
 }
 

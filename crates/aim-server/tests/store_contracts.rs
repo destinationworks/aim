@@ -14,6 +14,8 @@ fn message(to: &str, performative: Performative, reply_to: Option<u64>) -> SendR
         idempotency_key: None,
         expires_in_secs: None,
         lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
     }
 }
 
