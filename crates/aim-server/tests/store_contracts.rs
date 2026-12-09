@@ -33,7 +33,7 @@ fn retries_still_return_the_original_receipt_at_capacity() {
     let mut req = message("host:reader", Performative::Request, None);
     req.idempotency_key = Some("build-1".into());
     let (first, notification) = store.send("source", req.clone()).unwrap();
-    assert_eq!(notification, Some(first.seq));
+    assert_eq!(notification.as_ref().map(|n| n.seq), Some(first.seq));
     let (retry, notification) = store.send("source", req.clone()).unwrap();
     assert!(retry.duplicate);
     assert_eq!(
