@@ -182,9 +182,10 @@ pub fn parse_config_toml(raw: &str) -> Result<ConfigFile, String> {
             "config.toml looks like it contains a secret ({rule}); store the key only in a 0600 file referenced by key_file"
         ));
     }
-    let val: toml::Value = toml::from_str(raw).map_err(|e| format!("invalid config TOML: {e}"))?;
+    let val: toml::Value =
+        toml::from_str(raw).map_err(|_| "invalid config TOML (contents withheld)".to_string())?;
     check_toml_value(&val)?;
-    toml::from_str(raw).map_err(|e| format!("invalid config schema: {e}"))
+    toml::from_str(raw).map_err(|_| "invalid config schema (contents withheld)".to_string())
 }
 
 pub fn normalize_base_url(raw: &str) -> Result<Url, String> {

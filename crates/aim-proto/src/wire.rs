@@ -34,6 +34,7 @@ pub fn check_sha256(hex: &str) -> Result<(), String> {
 }
 
 pub fn check_artifact_name(name: &str) -> Result<(), String> {
+    check_fields([("artifact name", name)])?;
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
         return Err("artifact name must be 1-128 ASCII characters".into());

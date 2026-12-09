@@ -124,8 +124,8 @@ pub fn validate_ip_san(ip: IpAddr) -> Result<(), String> {
 /// Confirms that `ca_cert_pem` is a single CA certificate whose public key
 /// matches `ca_key`.
 fn verify_ca_pair(ca_cert_pem: &[u8], ca_key: &KeyPair) -> Result<(), String> {
-    let mut slice = ca_cert_pem;
-    let ders: Vec<_> = rustls_pemfile::certs(&mut slice)
+    use rustls::pki_types::pem::PemObject;
+    let ders: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(ca_cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid CA certificate PEM: {e}"))?;
     if ders.len() != 1 {

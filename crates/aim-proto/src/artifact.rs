@@ -52,7 +52,9 @@ pub fn decompress_verified(compressed: &[u8], expected_sha256: &str) -> Result<V
             "compressed artifact exceeds {MAX_ARTIFACT_BR_BYTES} bytes"
         ));
     }
-    let mut state = BrotliState::new(
+    // Large-window Brotli can allocate up to 1 GiB before the output limit is
+    // checked. AIM emits standard Brotli only; refuse that extension up front.
+    let mut state = BrotliState::new_strict(
         StandardAlloc::default(),
         StandardAlloc::default(),
         StandardAlloc::default(),
@@ -111,6 +113,11 @@ pub fn decompress_verified(compressed: &[u8], expected_sha256: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_large_window_even_with_empty_output() {
+        assert!(decompress_verified(&[0x11, 0xd0], &sha256_hex(b"")).is_err());
+    }
 
     #[test]
     fn brotli_q6_roundtrip_and_digest_verification() {

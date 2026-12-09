@@ -277,8 +277,9 @@ fn log_auth_failure(peer_ip: Option<IpAddr>, req: &Request) {
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".into());
     let method = req.method();
-    let path = req.uri().path();
-    eprintln!("aim-server: auth failed peer={ip_str} method={method} path={path}");
+    // Raw paths can contain credentials pasted into a URL, so do not log the
+    // client-supplied URI or query string.
+    eprintln!("aim-server: auth failed peer={ip_str} method={method}");
 }
 
 fn unauthorized() -> Response {

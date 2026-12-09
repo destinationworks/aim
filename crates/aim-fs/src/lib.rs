@@ -57,7 +57,9 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 /// Reads a private file after opening with no-symlink flags and verifying
 /// ownership and `0600` / private-DACL permissions on the open handle.
 pub fn read_private_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut file = open_read_nofollow(path)
+    // Private reads must reject UNC/device paths before Windows can initiate
+    // network authentication, just like trust-anchor reads.
+    let mut file = native::open_trusted_read_nofollow(path)
         .map_err(|e| format!("cannot open private file {}: {e}", path.display()))?;
     verify_private_file(&file).map_err(|e| {
         format!(

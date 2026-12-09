@@ -46,8 +46,11 @@ fn retries_still_return_the_original_receipt_at_capacity() {
 
     // An expired row reserves its unique key until normal pruning releases it.
     let db = rusqlite::Connection::open(dir.path().join("aim.sqlite")).unwrap();
-    db.execute("UPDATE messages SET expires_ms=0 WHERE seq=?1", [first.seq])
-        .unwrap();
+    db.execute(
+        "UPDATE messages SET expires_ms=0 WHERE seq=?1",
+        [first.seq as i64],
+    )
+    .unwrap();
     assert!(matches!(
         store.send("source", req.clone()),
         Err(StoreError::Conflict(_))

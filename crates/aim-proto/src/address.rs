@@ -83,6 +83,7 @@ pub enum Selector {
 
 impl Selector {
     pub fn parse(text: &str) -> Result<Self, String> {
+        crate::guard::check_fields([("recipient", text)])?;
         if text == "*" {
             return Ok(Self::All);
         }
@@ -100,13 +101,11 @@ impl Selector {
                     "harness" => Ok(Self::Harness(name)),
                     "repo" => Ok(Self::Repo(name)),
                     "cap" => Ok(Self::Cap(name)),
-                    _ => Err(format!(
-                        "unknown recipient kind '{kind}': use *, host:NAME, harness:NAME, repo:NAME, cap:NAME, SESSION or HOST:HARNESS:SESSION"
-                    )),
+                    _ => Err("unknown recipient kind: use *, host:NAME, harness:NAME, repo:NAME, cap:NAME, SESSION or HOST:HARNESS:SESSION".into()),
                 }
             }
             [_, _, _] => AgentId::parse_full(text).map(Self::Agent),
-            _ => Err(format!("invalid recipient '{text}'")),
+            _ => Err("invalid recipient selector".into()),
         }
     }
 

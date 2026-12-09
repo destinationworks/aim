@@ -104,9 +104,9 @@ struct KeygenArgs {
     config: PathBuf,
     #[arg(long)]
     host: String,
-    /// Write the generated token directly to a 0600 file instead of printing it to stdout
+    /// Required private output file; bearer keys are never printed
     #[arg(long)]
-    out_key: Option<PathBuf>,
+    out_key: PathBuf,
     #[arg(long)]
     force: bool,
 }
@@ -216,35 +216,34 @@ fn run_keygen(args: KeygenArgs) -> Result<(), String> {
 
     let mut cfg = ServerConfig::load(&args.config)?;
     let previous_key = if args.force {
-        if let Some(out) = args.out_key.as_ref() {
-            match std::fs::symlink_metadata(out) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(format!("refusing to overwrite symlink {}", out.display()));
-                }
-                Ok(metadata) if !metadata.is_file() => {
-                    return Err(format!("{} is not a regular file", out.display()));
-                }
-                Ok(_) => Some(zeroize::Zeroizing::new(aim_fs::read_private_bytes(
-                    out, 4096,
-                )?)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("cannot inspect {}: {e}", out.display())),
+        match std::fs::symlink_metadata(&args.out_key) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to overwrite symlink {}",
+                    args.out_key.display()
+                ));
             }
-        } else {
-            None
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!("{} is not a regular file", args.out_key.display()));
+            }
+            Ok(_) => Some(zeroize::Zeroizing::new(aim_fs::read_private_bytes(
+                &args.out_key,
+                4096,
+            )?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", args.out_key.display())),
         }
     } else {
         None
     };
 
-    let token = generate_token();
+    let token = zeroize::Zeroizing::new(generate_token());
     let sha256 = hash_token_hex(&token);
 
     // Store the key file first so an output-path failure cannot leave an
     // enabled hash for a token the caller never received.
-    if let Some(out) = args.out_key.as_ref() {
-        aim_fs::write_private_atomic(out, format!("{token}\n").as_bytes(), args.force)?;
-    }
+    let token_line = zeroize::Zeroizing::new(format!("{}\n", *token));
+    aim_fs::write_private_atomic(&args.out_key, token_line.as_bytes(), args.force)?;
 
     cfg.keys.push(KeyEntry {
         host: args.host.clone(),
@@ -252,54 +251,41 @@ fn run_keygen(args: KeygenArgs) -> Result<(), String> {
         enabled: true,
     });
     if let Err(config_error) = cfg.save_atomic(&args.config, true) {
-        if let Some(out) = args.out_key.as_ref() {
-            // Atomic config writes can report an error after rename if syncing
-            // the parent directory fails. Keep the output key when its hash
-            // was committed, and roll back only when the old config remains.
-            let committed = ServerConfig::load(&args.config).is_ok_and(|saved| {
-                saved
-                    .keys
-                    .iter()
-                    .any(|key| key.host == args.host && key.sha256 == sha256 && key.enabled)
-            });
-            if !committed {
-                let rollback = if let Some(previous) = previous_key.as_ref() {
-                    aim_fs::write_private_atomic(out, previous, true)
-                } else {
-                    std::fs::remove_file(out)
-                        .map_err(|e| format!("cannot remove new key file {}: {e}", out.display()))
-                };
-                if let Err(rollback_error) = rollback {
-                    return Err(format!(
-                        "{config_error}; key file rollback also failed: {rollback_error}"
-                    ));
-                }
+        // Atomic config writes can report an error after rename if syncing
+        // the parent directory fails. Keep the output key when its hash
+        // was committed, and roll back only when the old config remains.
+        let committed = ServerConfig::load(&args.config).is_ok_and(|saved| {
+            saved
+                .keys
+                .iter()
+                .any(|key| key.host == args.host && key.sha256 == sha256 && key.enabled)
+        });
+        if !committed {
+            let rollback = if let Some(previous) = previous_key.as_ref() {
+                aim_fs::write_private_atomic(&args.out_key, previous, true)
+            } else {
+                std::fs::remove_file(&args.out_key).map_err(|e| {
+                    format!("cannot remove new key file {}: {e}", args.out_key.display())
+                })
+            };
+            if let Err(rollback_error) = rollback {
+                return Err(format!(
+                    "{config_error}; key file rollback also failed: {rollback_error}"
+                ));
             }
         }
         return Err(config_error);
     }
 
-    if let Some(out) = args.out_key {
-        println!(
-            "{}",
-            json!({
-                "host": args.host,
-                "sha256": sha256,
-                "key_file": out.display().to_string(),
-                "reload_hint": "send SIGHUP to aim-server or restart to apply changes"
-            })
-        );
-    } else {
-        println!(
-            "{}",
-            json!({
-                "host": args.host,
-                "sha256": sha256,
-                "token": token,
-                "reload_hint": "send SIGHUP to aim-server or restart to apply changes"
-            })
-        );
-    }
+    println!(
+        "{}",
+        json!({
+            "host": args.host,
+            "sha256": sha256,
+            "key_file": args.out_key.display().to_string(),
+            "reload_hint": "send SIGHUP to aim-server or restart to apply changes"
+        })
+    );
     Ok(())
 }
 

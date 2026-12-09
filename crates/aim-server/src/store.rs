@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aim_proto::address::{deliverable, AgentId, Recipient, Selector};
-use aim_proto::artifact::decompress_verified;
+use aim_proto::artifact::{compress_q6, decompress_verified};
 use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::check_name;
 use aim_proto::wire::{
@@ -429,8 +429,6 @@ impl Store {
                 expires_ms INTEGER NOT NULL,
                 PRIMARY KEY (sha256, host)
             );
-            INSERT OR IGNORE INTO artifact_owners(sha256, host, expires_ms)
-                SELECT sha256, host, expires_ms FROM artifacts;
 
             CREATE TABLE IF NOT EXISTS artifact_shares (
                 sha256 TEXT NOT NULL,
@@ -451,6 +449,42 @@ impl Store {
         )
         .map_err(|e| format!("failed initializing schema: {e}"))?;
 
+        // Import legacy artifact ownership once only. Repeating this on each
+        // startup would resurrect expired owners from artifact metadata.
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let owners_migrated: bool = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE name='artifact_owners_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if version == 0 && !owners_migrated {
+            let now = now_ms();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("failed starting artifact_owners migration: {e}"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO artifact_owners(sha256, host, expires_ms)
+                 SELECT sha256, host, expires_ms FROM artifacts",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(name, completed_ms)
+                 VALUES('artifact_owners_v1', ?1)",
+                [now],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", 1_i64)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
         migrate_artifact_shares(&conn, now_ms())
             .map_err(|e| format!("failed migrating artifact shares: {e}"))?;
 
@@ -462,6 +496,24 @@ impl Store {
             artifact_io_lock: Arc::new(Mutex::new(())),
             cfg,
         })
+    }
+
+    fn check_agent_quota(&self, db: &Connection, agent: &str) -> Result<(), StoreError> {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
+            [agent],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            let count: i64 = db.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+            if count as usize >= self.cfg.max_agents {
+                return Err(StoreError::QuotaExceeded(format!(
+                    "maximum retained agents ({}) reached",
+                    self.cfg.max_agents
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn checkpoint_truncate(&self) -> Result<(), StoreError> {
@@ -493,25 +545,7 @@ impl Store {
         tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
 
         let cutoff = now.saturating_sub(self.cfg.agent_ttl_ms);
-        let live_agents: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM agents WHERE seen_ms >= ?1",
-            [cutoff],
-            |r| r.get(0),
-        )?;
-        if live_agents as usize >= self.cfg.max_agents {
-            let already_exists: bool = tx
-                .query_row("SELECT 1 FROM agents WHERE id = ?1", [&agent_str], |_| {
-                    Ok(true)
-                })
-                .optional()?
-                .unwrap_or(false);
-            if !already_exists {
-                return Err(StoreError::QuotaExceeded(format!(
-                    "maximum registered agents ({}) reached",
-                    self.cfg.max_agents
-                )));
-            }
-        }
+        self.check_agent_quota(&tx, &agent_str)?;
 
         tx.execute(
             "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, read_position)
@@ -604,6 +638,7 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let now = now_ms();
+        self.check_agent_quota(&tx, &sender_str)?;
 
         // Keep sender's last-seen fresh without overwriting registered metadata.
         tx.execute(
@@ -1030,6 +1065,7 @@ impl Store {
                 r.get(0)
             })?;
         let clamped_read_to = read_to_i64.min(seq_head);
+        self.check_agent_quota(&tx, &agent_str)?;
 
         tx.execute(
             "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
@@ -1099,6 +1135,7 @@ impl Store {
             .saturating_sub(current_claims as usize);
 
         // Keep agent last-seen fresh
+        self.check_agent_quota(&tx, &agent_str)?;
         tx.execute(
             "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
              VALUES(?1, ?2, ?3, ?4, '[]', ?5, 0)
@@ -1449,18 +1486,27 @@ impl Store {
             db.execute("DELETE FROM artifact_owners WHERE sha256=?1", [sha256])?;
         }
 
-        // Check storage quota
+        // Canonical Q6 storage prevents alternate encodings of the same content
+        // from replacing a small accounted blob with a much larger one.
+        let (_, canonical_br) = compress_q6(&raw).map_err(StoreError::BadRequest)?;
+        let old_bytes: i64 = db
+            .query_row(
+                "SELECT br_bytes FROM artifacts WHERE sha256=?1",
+                [sha256],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        // Expired files occupy disk until pruning actually removes them.
         let current_bytes: i64 = db.query_row(
-            "SELECT COALESCE(SUM(br_bytes), 0) FROM artifacts WHERE expires_ms > ?1",
-            [now],
+            "SELECT COALESCE(SUM(br_bytes), 0) FROM artifacts",
+            [],
             |r| r.get(0),
         )?;
-        let additional = if already_unexpired {
-            0
-        } else {
-            compressed_br.len() as u64
-        };
-        if (current_bytes as u64).saturating_add(additional) > self.cfg.max_artifacts_total_bytes {
+        let next_bytes = (current_bytes as u64)
+            .saturating_sub(old_bytes as u64)
+            .saturating_add(canonical_br.len() as u64);
+        if next_bytes > self.cfg.max_artifacts_total_bytes {
             return Err(StoreError::StorageFull(format!(
                 "artifact storage quota exceeded (max {} bytes)",
                 self.cfg.max_artifacts_total_bytes
@@ -1468,7 +1514,7 @@ impl Store {
         }
 
         let blob_path = self.artifacts_dir.join(format!("{sha256}.br"));
-        aim_fs::write_private_atomic(&blob_path, compressed_br, true)
+        aim_fs::write_private_atomic(&blob_path, &canonical_br, true)
             .map_err(StoreError::Internal)?;
 
         let expires_ms = now.saturating_add(self.cfg.default_message_ttl_ms);
@@ -1476,7 +1522,7 @@ impl Store {
             sha256: sha256.to_string(),
             name: name.to_string(),
             raw_bytes: raw.len() as u64,
-            br_bytes: compressed_br.len() as u64,
+            br_bytes: canonical_br.len() as u64,
             sender: agent_id.to_string(),
             created_ms: now,
             expires_ms,
@@ -1490,7 +1536,7 @@ impl Store {
                sender = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.sender ELSE artifacts.sender END,
                host = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.host ELSE artifacts.host END,
                raw_bytes = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.raw_bytes ELSE artifacts.raw_bytes END,
-               br_bytes = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.br_bytes ELSE artifacts.br_bytes END,
+               br_bytes = excluded.br_bytes,
                created_ms = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.created_ms ELSE artifacts.created_ms END,
                expires_ms = MAX(artifacts.expires_ms, excluded.expires_ms)",
             params![
@@ -1525,27 +1571,26 @@ impl Store {
         let now = now_ms();
         let db = self.read_pool.acquire()?;
 
-        let row: Option<(String, String)> = db
+        let row: Option<String> = db
             .query_row(
-                "SELECT name, host FROM artifacts WHERE sha256=?1 AND expires_ms > ?2",
+                "SELECT name FROM artifacts WHERE sha256=?1 AND expires_ms > ?2",
                 params![sha256, now],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
 
-        let Some((name, owner_host)) = row else {
+        let Some(name) = row else {
             return Err(StoreError::NotFound(format!("artifact {sha256} not found")));
         };
 
-        let caller_is_owner: bool = caller_host == owner_host
-            || db
-                .query_row(
-                    "SELECT 1 FROM artifact_owners WHERE sha256=?1 AND host=?2 AND expires_ms > ?3",
-                    params![sha256, caller_host, now],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
+        let caller_is_owner: bool = db
+            .query_row(
+                "SELECT 1 FROM artifact_owners WHERE sha256=?1 AND host=?2 AND expires_ms > ?3",
+                params![sha256, caller_host, now],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
 
         // A non-owner can access an artifact only through a share recorded when
         // its owner explicitly referenced it in a message.

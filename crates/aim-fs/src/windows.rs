@@ -15,9 +15,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     CopySid, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    IsWellKnownSid, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -126,6 +127,39 @@ fn current_user_sid() -> io::Result<Vec<u8>> {
         let length = GetLengthSid(user.User.Sid);
         let mut sid = vec![0u8; length as usize];
         if CopySid(length, sid.as_mut_ptr().cast(), user.User.Sid) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(sid)
+    }
+}
+
+fn current_process_owner_sid() -> io::Result<Vec<u8>> {
+    unsafe {
+        let mut raw = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Handle(raw);
+        let mut needed = 0;
+        GetTokenInformation(token.0, TokenOwner, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token.0,
+            TokenOwner,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let owner = &*buffer.as_ptr().cast::<TOKEN_OWNER>();
+        let length = GetLengthSid(owner.Owner);
+        let mut sid = vec![0u8; length as usize];
+        if CopySid(length, sid.as_mut_ptr().cast(), owner.Owner) == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(sid)
@@ -307,6 +341,7 @@ pub fn set_private_permissions(path: &Path, directory: bool) -> io::Result<()> {
 
 fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
     let mut user = current_user_sid()?;
+    let mut token_owner = current_process_owner_sid()?;
     unsafe {
         let mut owner = null_mut();
         let mut acl: *mut ACL = null_mut();
@@ -327,6 +362,7 @@ fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
         let _descriptor = LocalAlloc(descriptor);
         let owner_ok = !owner.is_null()
             && (EqualSid(owner, user.as_mut_ptr().cast()) != 0
+                || EqualSid(owner, token_owner.as_mut_ptr().cast()) != 0
                 || (private == Some(false)
                     && (IsWellKnownSid(owner, WinLocalSystemSid) != 0
                         || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0)));
@@ -354,6 +390,7 @@ fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
             let ace = &*pointer.cast::<ACCESS_ALLOWED_ACE>();
             let trustee = (&ace.SidStart as *const u32).cast_mut().cast();
             if EqualSid(trustee, user.as_mut_ptr().cast()) != 0
+                || EqualSid(trustee, token_owner.as_mut_ptr().cast()) != 0
                 || IsWellKnownSid(trustee, WinLocalSystemSid) != 0
                 || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) != 0
             {

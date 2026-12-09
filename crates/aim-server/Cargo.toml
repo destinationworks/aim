@@ -29,10 +29,9 @@ zeroize.workspace = true
 arc-swap.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
-rustls-pemfile = "2"
-rusqlite = { version = "0.31", features = ["bundled"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 time = "0.3"
 x509-parser = "0.16"

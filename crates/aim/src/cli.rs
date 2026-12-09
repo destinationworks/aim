@@ -485,7 +485,8 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
     })?;
 
     let ca_bytes = aim_fs::read_trusted_config_bytes(&ca_cert, 1024 * 1024)?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut &ca_bytes[..])
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&ca_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid CA certificate {}: {e}", ca_cert.display()))?;
     if certs.is_empty() {

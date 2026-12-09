@@ -287,10 +287,10 @@ fn endpoint_url(base: &Url, suffix: &str) -> Result<Url, String> {
 }
 
 fn build_https_agent(ca_cert_path: &Path, timeout: Duration) -> Result<Agent, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let pem = aim_fs::read_trusted_config_bytes(ca_cert_path, 1024 * 1024)?;
-    let mut slice = &pem[..];
-    let raw_certs = rustls_pemfile::certs(&mut slice)
+    use rustls::pki_types::pem::PemObject;
+    let raw_certs = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid CA certificate PEM {}: {e}", ca_cert_path.display()))?;
     if raw_certs.is_empty() {

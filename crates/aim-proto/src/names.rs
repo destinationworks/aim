@@ -14,6 +14,7 @@ pub fn valid_name(name: &str) -> bool {
 
 /// Validates a name and names the field in the error.
 pub fn check_name(field: &str, name: &str) -> Result<(), String> {
+    crate::guard::check_fields([(field, name)])?;
     if valid_name(name) {
         Ok(())
     } else {

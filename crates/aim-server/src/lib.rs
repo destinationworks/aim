@@ -47,11 +47,12 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
 }
 
 pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<RustlsConfig, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_bytes = aim_fs::read_trusted_config_bytes(cert_path, 1024 * 1024)?;
     let key_bytes = zeroize::Zeroizing::new(aim_fs::read_private_bytes(key_path, 1024 * 1024)?);
+    use rustls::pki_types::pem::PemObject;
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut &cert_bytes[..])
+        rustls::pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid TLS certificate PEM {}: {e}", cert_path.display()))?;
     if certs.is_empty() {
@@ -60,14 +61,8 @@ pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Rustls
             cert_path.display()
         ));
     }
-    let key = rustls_pemfile::private_key(&mut &key_bytes[..])
-        .map_err(|e| format!("invalid TLS private key PEM {}: {e}", key_path.display()))?
-        .ok_or_else(|| {
-            format!(
-                "TLS key file {} contains no private key",
-                key_path.display()
-            )
-        })?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
+        .map_err(|e| format!("invalid TLS private key PEM {}: {e}", key_path.display()))?;
     let mut tls_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -93,7 +88,7 @@ pub async fn serve_with_config_path(
 pub async fn serve_with_handle(
     cfg: ServerConfig,
     addr: SocketAddr,
-    handle: axum_server::Handle,
+    handle: axum_server::Handle<SocketAddr>,
     config_path: Option<PathBuf>,
 ) -> Result<(), String> {
     let tls = load_tls_config(&cfg.tls_cert, &cfg.tls_key).await?;

@@ -25,7 +25,7 @@ struct Harness {
     win_key: PathBuf,
     wrong_ca: PathBuf,
     disabled_key: PathBuf,
-    handle: Handle,
+    handle: Handle<SocketAddr>,
 }
 
 impl Drop for Harness {

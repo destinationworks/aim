@@ -157,8 +157,12 @@ impl ServerConfig {
         };
         #[cfg(windows)]
         let text = aim_fs::read_private_string(path, 256 * 1024)?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|e| format!("invalid server config {}: {e}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&text).map_err(|_| {
+            format!(
+                "invalid server config {} (contents withheld)",
+                path.display()
+            )
+        })?;
         let base_dir = path.parent();
         cfg.data_dir = resolve_rel(base_dir, cfg.data_dir);
         cfg.tls_cert = resolve_rel(base_dir, cfg.tls_cert);

@@ -26,8 +26,7 @@ clap.workspace = true
 zeroize.workspace = true
 url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
-rustls-pemfile = "2"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
