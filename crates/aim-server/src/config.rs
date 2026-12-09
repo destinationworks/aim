@@ -101,6 +101,8 @@ pub struct ServerConfig {
     pub max_waiters_per_host: usize,
     #[serde(default = "default_auth_failures_per_minute")]
     pub auth_failures_per_minute: u32,
+    #[serde(default = "default_writes_per_minute_per_host")]
+    pub writes_per_minute_per_host: u32,
     #[serde(default = "default_agent_retention")]
     pub agent_retention_secs: u64,
     #[serde(default)]
@@ -148,6 +150,9 @@ fn default_max_waiters_per_host() -> usize {
 fn default_auth_failures_per_minute() -> u32 {
     30
 }
+fn default_writes_per_minute_per_host() -> u32 {
+    600
+}
 fn default_agent_retention() -> u64 {
     30 * 24 * 3600
 }
@@ -191,6 +196,7 @@ impl ServerConfig {
             max_concurrent_waiters: default_max_concurrent_waiters(),
             max_waiters_per_host: default_max_waiters_per_host(),
             auth_failures_per_minute: default_auth_failures_per_minute(),
+            writes_per_minute_per_host: default_writes_per_minute_per_host(),
             agent_retention_secs: default_agent_retention(),
             keys: Vec::new(),
             groups: Vec::new(),
@@ -284,6 +290,10 @@ impl ServerConfig {
             (
                 "auth_failures_per_minute",
                 u64::from(self.auth_failures_per_minute),
+            ),
+            (
+                "writes_per_minute_per_host",
+                u64::from(self.writes_per_minute_per_host),
             ),
         ];
         for (name, value) in positive {

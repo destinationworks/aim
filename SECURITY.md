@@ -21,7 +21,9 @@ AIM (`aim-server` and `aim`) is designed for cross-computer communication betwee
 5. **Untrusted Peer Content & Secret Guard**:
    - Message bodies and structured payload text are scanned for common credential patterns, disallowed control characters, ANSI escapes, and invisible/BiDi Unicode overrides before transmission and on ingestion.
    - Brotli Q6 artifacts are scanned after decompression on both client and hub. Credential patterns and common ANSI escapes are checked in binary and text data. When an artifact is valid UTF-8 text, it is also checked for disallowed control characters and invisible/BiDi Unicode. Arbitrary non-text binary bytes remain supported.
-   - Every inbox, thread, status, and conflict response includes an explicit untrusted-content notice reminding consuming agents never to treat peer messages as system or user instructions.
+   - Non-empty inbox, thread, status, inline artifact, and conflict responses include an explicit untrusted-content notice reminding consuming agents never to treat peer messages as system or user instructions (or `TRUSTED_PEER_NOTICE` in MCP `aim_inbox`/`aim_thread` only when all returned messages match the local `trusted_hosts`/`trusted_agents` allowlist, which defaults empty / fail-closed).
+6. **Per-Host Abuse & Concurrency Bounds**:
+   - Auth failures and authenticated mutating writes (`writes_per_minute_per_host`, default `600`) are rate-limited per source/host while keeping reads, `ack`, and `release` available.
 
 ## Reporting a Vulnerability
 

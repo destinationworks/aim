@@ -87,6 +87,7 @@ An `idempotency_key` is unique to the host-bound sender while its message remain
 | `GET /aim/v1/health` | None | Minimal `{"status":"ok","protocol":"aim/v1"}` reachability check |
 | `GET /aim/v1/version` | Bearer | Return hub build version, git SHA, protocol, and supported features |
 | `POST /aim/v1/register` | Bearer | Register/heartbeat agent, return hub `read_position` and active repo claims |
+| `POST /aim/v1/deregister` | Bearer | Remove host-owned agent registration and optionally release its active claims (idempotent) |
 | `POST /aim/v1/send` | Bearer | Send a typed message with idempotency, FSM, host visibility, lease checks, and optional one-member group assignment |
 | `GET /aim/v1/inbox` | Bearer | Read matching messages without advancing the cursor (`agent`, `after`, `wait`, `limit`, `thread`, `include_self`) |
 | `POST /aim/v1/inbox/multi` | Bearer | Host-multiplexed inbox query for up to 64 local agents on one long-poll connection |
@@ -97,3 +98,5 @@ An `idempotency_key` is unique to the host-bound sender while its message remain
 | `GET /aim/v1/thread/{thread}` | Bearer | Read active messages (`?after=N` optional) and lease state for an authorized thread |
 | `PUT /aim/v1/artifacts/{sha256}` | Bearer | Upload Brotli Q6 blob verified against SHA-256 and secret guard |
 | `GET /aim/v1/artifacts/{sha256}` | Bearer | Download authorized artifact (pass `?encoding=br` for Brotli Q6 wire transfer) |
+
+Mutating write endpoints (`register`, `deregister`, `send`, `claim`, and `PUT /artifacts/{sha256}`) enforce per-host sliding-window rate limits (`writes_per_minute_per_host`, default `600`), returning `429 Too Many Requests` with `Retry-After` when exceeded while leaving reads, `ack`, and `release` unthrottled.

@@ -6,11 +6,11 @@ use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::{check_name, sanitize_display};
 use aim_proto::wire::{
     check_artifact_name, check_sha256, AckRequest, AckResponse, ArtifactInfo, BuildInfo,
-    ClaimRequest, ClaimResponse, HealthResponse, InboxResponse, MultiInboxRequest,
-    MultiInboxResponse, RegisterRequest, RegisterResponse, ReleaseRequest, SendRequest,
-    SendResponse, StatusResponse, ThreadResponse,
+    ClaimRequest, ClaimResponse, DeregisterRequest, DeregisterResponse, HealthResponse,
+    InboxResponse, MultiInboxRequest, MultiInboxResponse, RegisterRequest, RegisterResponse,
+    ReleaseRequest, SendRequest, SendResponse, StatusResponse, ThreadResponse,
 };
-use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_WAIT_SECS};
+use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_ARTIFACT_RAW_BYTES, MAX_WAIT_SECS};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -127,6 +127,11 @@ impl AimClient {
     pub fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, String> {
         req.validate()?;
         self.post_json("/v1/register", req)
+    }
+
+    pub fn deregister(&self, req: &DeregisterRequest) -> Result<DeregisterResponse, String> {
+        req.validate()?;
+        self.post_json("/v1/deregister", req)
     }
 
     pub fn send(&self, req: &SendRequest) -> Result<SendResponse, String> {
@@ -381,6 +386,17 @@ impl AimClient {
     }
 }
 
+pub(crate) fn read_attachment_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("cannot determine filename for {}", path.display()))?
+        .to_string();
+    check_artifact_name(&name)?;
+    let raw = aim_fs::read_public_bytes(path, MAX_ARTIFACT_RAW_BYTES)?;
+    Ok((name, raw))
+}
+
 fn endpoint_url(base: &Url, suffix: &str) -> Result<Url, String> {
     let mut url = base.clone();
     let base_path = url.path().trim_end_matches('/');
@@ -427,7 +443,7 @@ fn build_https_agent(ca_cert_path: &Path, timeout: Duration) -> Result<Agent, St
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(timeout))
-        .user_agent("aim/0.1")
+        .user_agent(concat!("aim/", env!("CARGO_PKG_VERSION")))
         .build();
 
     Ok(Agent::new_with_config(cfg))

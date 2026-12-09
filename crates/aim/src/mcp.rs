@@ -8,18 +8,22 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aim_proto::names::check_name;
-use aim_proto::wire::{AckRequest, ClaimRequest, RegisterRequest, ReleaseRequest, SendRequest};
-use aim_proto::{Performative, UNTRUSTED_NOTICE};
+use aim_proto::wire::{
+    check_artifact_name, check_sha256, AckRequest, ClaimRequest, DeregisterRequest,
+    RegisterRequest, ReleaseRequest, SendRequest,
+};
+use aim_proto::{Performative, TRUSTED_PEER_NOTICE, UNTRUSTED_NOTICE};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::client::AimClient;
+use crate::client::{read_attachment_file, AimClient};
 use crate::config::{
     default_os_caps, detect_git_context, registration_git_context, ResolvedConfig,
 };
 
 const MAX_MCP_LINE_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_TOOL_CALLS: usize = 16;
+const INLINE_ARTIFACT_MAX_BYTES: usize = 32 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26"];
 
 struct McpRuntimeInfo {
@@ -368,6 +372,38 @@ fn strip_wire_notice(mut value: Value) -> Value {
     value
 }
 
+fn annotate_messages_trust(cfg: &ResolvedConfig, value: Value) -> (Option<&'static str>, Value) {
+    let mut value = strip_wire_notice(value);
+    let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
+        return (None, value);
+    };
+    if messages.is_empty() {
+        return (None, value);
+    }
+
+    let mut all_trusted = true;
+    for msg in messages.iter_mut() {
+        let trust = msg
+            .get("sender")
+            .and_then(Value::as_str)
+            .map(|sender| cfg.classify_sender(sender))
+            .unwrap_or(crate::config::PeerTrust::Untrusted);
+        if !trust.is_trusted() {
+            all_trusted = false;
+        }
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("trust".into(), Value::String(trust.as_str().into()));
+        }
+    }
+
+    let notice = if all_trusted {
+        TRUSTED_PEER_NOTICE
+    } else {
+        UNTRUSTED_NOTICE
+    };
+    (Some(notice), value)
+}
+
 fn dispatch_tool(
     cfg: &ResolvedConfig,
     client: &AimClient,
@@ -517,6 +553,15 @@ fn execute_tool(
                 serde_json::to_value(res).map_err(|e| e.to_string())?,
             ))
         }
+        "aim_deregister" => {
+            let agent = resolve(opt_str(args, "agent")?)?;
+            let release_claims = opt_bool(args, "release_claims")?.unwrap_or(true);
+            let res = client.deregister(&DeregisterRequest {
+                agent,
+                release_claims,
+            })?;
+            Ok((None, serde_json::to_value(res).map_err(|e| e.to_string())?))
+        }
         "aim_send" => {
             let agent = resolve(opt_str(args, "agent")?)?;
             let to = str_list(args, "to")?;
@@ -527,8 +572,9 @@ fn execute_tool(
                 Some(Value::String(s)) => s.clone(),
                 _ => return Err("message is required and must be a string".into()),
             };
-            let req = SendRequest {
-                agent,
+            let attach_paths = str_list(args, "attach_paths")?;
+            let mut req = SendRequest {
+                agent: agent.clone(),
                 to,
                 performative,
                 thread: opt_str(args, "thread")?,
@@ -541,6 +587,44 @@ fn execute_tool(
                 task_category: opt_str(args, "task_category")?,
                 not_before_ms: opt_i64(args, "not_before_ms")?,
             };
+            req.validate()?;
+            if !attach_paths.is_empty() {
+                if attach_paths.len() > 16 {
+                    return Err("at most 16 files may be attached in one message".into());
+                }
+                let mut staged = Vec::with_capacity(attach_paths.len());
+                for raw_path in &attach_paths {
+                    if raw_path.is_empty() {
+                        return Err("attach_paths entries must not be empty".into());
+                    }
+                    let (name, raw) = read_attachment_file(Path::new(raw_path))?;
+                    staged.push(client.prepare_artifact(name, &raw)?);
+                }
+                let mut map = match req.payload.take() {
+                    Some(Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                };
+                let mut refs = match map.remove("artifacts") {
+                    None => Vec::new(),
+                    Some(Value::Array(existing)) => existing,
+                    Some(_) => return Err("'payload.artifacts' must be a JSON array".into()),
+                };
+                for artifact in &staged {
+                    refs.push(json!({
+                        "name": artifact.name,
+                        "sha256": artifact.sha256,
+                        "raw_bytes": artifact.raw_bytes,
+                        "br_bytes": artifact.br_bytes,
+                        "encoding": "br-q6"
+                    }));
+                }
+                map.insert("artifacts".into(), Value::Array(refs));
+                req.payload = Some(Value::Object(map));
+                req.validate()?;
+                for artifact in &staged {
+                    client.put_prepared_artifact(&agent, artifact)?;
+                }
+            }
             let res = client.send(&req)?;
             Ok((None, serde_json::to_value(res).map_err(|e| e.to_string())?))
         }
@@ -556,15 +640,8 @@ fn execute_tool(
             let include_self = opt_bool(args, "include_self")?.unwrap_or(false);
             reject_automatic_inbox_ack(args)?;
             let res = client.inbox(&agent, after, wait, limit, thread.as_deref(), include_self)?;
-            let notice = if res.messages.is_empty() {
-                None
-            } else {
-                Some(UNTRUSTED_NOTICE)
-            };
-            Ok((
-                notice,
-                strip_wire_notice(serde_json::to_value(res).map_err(|e| e.to_string())?),
-            ))
+            let val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            Ok(annotate_messages_trust(cfg, val))
         }
         "aim_ack" => {
             let agent = resolve(opt_str(args, "agent")?)?;
@@ -627,14 +704,67 @@ fn execute_tool(
             check_name("thread", &thread)?;
             let after = opt_u64(args, "after")?;
             let res = client.thread_after(&thread, after)?;
-            let notice = if res.messages.is_empty() {
-                None
-            } else {
-                Some(UNTRUSTED_NOTICE)
+            let val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            Ok(annotate_messages_trust(cfg, val))
+        }
+        "aim_artifact_put" => {
+            let agent = resolve(opt_str(args, "agent")?)?;
+            let path = opt_str(args, "path")?.ok_or("path is required")?;
+            let (default_name, raw) = read_attachment_file(Path::new(&path))?;
+            let name = match opt_str(args, "name")? {
+                Some(override_name) => {
+                    check_artifact_name(&override_name)?;
+                    override_name
+                }
+                None => default_name,
             };
+            let prepared = client.prepare_artifact(name, &raw)?;
+            let info = client.put_prepared_artifact(&agent, &prepared)?;
             Ok((
-                notice,
-                strip_wire_notice(serde_json::to_value(res).map_err(|e| e.to_string())?),
+                None,
+                json!({
+                    "name": info.name,
+                    "sha256": info.sha256,
+                    "raw_bytes": info.raw_bytes,
+                    "br_bytes": info.br_bytes,
+                    "encoding": "br-q6",
+                    "path": path,
+                }),
+            ))
+        }
+        "aim_artifact_get" => {
+            let sha256 = opt_str(args, "sha256")?.ok_or("sha256 is required")?;
+            check_sha256(&sha256)?;
+            let output_path = opt_str(args, "output_path")?;
+            let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
+            let raw = client.get_artifact(&sha256)?;
+            if let Some(dest) = output_path {
+                aim_fs::write_private_atomic(Path::new(&dest), &raw, overwrite)?;
+                return Ok((
+                    None,
+                    json!({
+                        "sha256": sha256,
+                        "bytes": raw.len(),
+                        "output_path": dest,
+                    }),
+                ));
+            }
+            if raw.len() > INLINE_ARTIFACT_MAX_BYTES {
+                return Err(format!(
+                    "artifact is {} bytes (inline limit is {INLINE_ARTIFACT_MAX_BYTES}); specify output_path",
+                    raw.len()
+                ));
+            }
+            let text = std::str::from_utf8(&raw).map_err(|_| {
+                "artifact is not valid UTF-8 for inline display; specify output_path".to_string()
+            })?;
+            Ok((
+                Some(UNTRUSTED_NOTICE),
+                json!({
+                    "sha256": sha256,
+                    "bytes": raw.len(),
+                    "text": text,
+                }),
             ))
         }
         "aim_version" => {
@@ -691,6 +821,18 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "aim_deregister",
+            "description": "Remove an agent registration on this host from the AIM hub and optionally release its active path claims.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "HARNESS:SESSION (or HOST:HARNESS:SESSION for the authenticated host). Optional when env/config provides it." },
+                    "release_claims": { "type": "boolean", "description": "Whether to release active path claims held by this agent (default true)" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "aim_send",
             "description": "Send a typed message to agents on any computer via AIM. A group request requires task_category and expires_in_secs, may include not_before_ms, and is routed to one active specialist for REQUEST or reviewer for REQUEST_VERIFY whose responsibilities include the category. The hub enforces the posting host's category and time grants. An exact-recipient root REQUEST or REQUEST_VERIFY may also declare task_category and not_before_ms for the recipient's local wake policy. Group sends return the persisted assignee and category. Performatives enforce reply rules. Secrets are automatically blocked.",
             "inputSchema": {
@@ -703,6 +845,7 @@ fn tool_definitions() -> Vec<Value> {
                     "reply_to": { "type": "integer", "description": "Parent seq when answering a message (required for REPLY, ACCEPT, REJECT, PROGRESS, RESULT, CANCEL)" },
                     "thread": { "type": "string" },
                     "payload": { "type": "object" },
+                    "attach_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional local file paths to compress with Brotli Q6, upload to the hub, and attach in payload.artifacts" },
                     "idempotency_key": { "type": "string" },
                     "expires_in_secs": { "type": "integer" },
                     "lease_secs": { "type": "integer", "description": "Lease duration for ACCEPT or PROGRESS" },
@@ -807,6 +950,34 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "aim_artifact_put",
+            "description": "Compress a local file with Brotli Q6, run secret/content checks, upload it to the AIM hub, and return its SHA-256 artifact descriptor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Local file path to upload" },
+                    "agent": { "type": "string", "description": "Uploading HARNESS:SESSION. Optional when env/config provides it." },
+                    "name": { "type": "string", "description": "Optional filename override stored with the artifact" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "aim_artifact_get",
+            "description": "Download an authorized artifact by SHA-256. Provide output_path to save binary or large artifacts privately (0600); omit output_path only for UTF-8 text up to 32 KiB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sha256": { "type": "string", "description": "64-hex SHA-256 digest of the artifact" },
+                    "output_path": { "type": "string", "description": "Local destination path (0600 atomic write). Required for binary data or payloads over 32 KiB." },
+                    "overwrite": { "type": "boolean", "description": "Allow overwriting an existing output_path file (default false)" }
+                },
+                "required": ["sha256"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -890,6 +1061,95 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(perfs.iter().any(|p| p == "CANCEL"));
+        assert!(send["inputSchema"]["properties"]
+            .get("attach_paths")
+            .is_some());
+        assert!(defs.iter().any(|t| t["name"] == "aim_deregister"));
+        assert!(defs.iter().any(|t| t["name"] == "aim_artifact_put"));
+        assert!(defs.iter().any(|t| t["name"] == "aim_artifact_get"));
+    }
+
+    #[test]
+    fn trust_annotations_and_notice_gating_follow_fail_closed_allowlist() {
+        let mut cfg = ResolvedConfig {
+            url: url::Url::parse("https://aim.example.internal:11460/aim").unwrap(),
+            ca_cert: PathBuf::from("ca.crt"),
+            key_file: PathBuf::from("host.key"),
+            default_agent: None,
+            caps: Vec::new(),
+            timeout_secs: 15,
+            trusted_hosts: vec!["macbook".into()],
+            trusted_agents: vec![
+                "workstation:codex:lead".into(),
+                "macbook:claude:pair".into(),
+            ],
+        };
+
+        let make_msg = |seq: u64, sender: &str| aim_proto::wire::Message {
+            seq,
+            msg_id: format!("m-{seq}"),
+            created_ms: 1,
+            expires_ms: 1000,
+            sender: sender.into(),
+            to: vec!["*".into()],
+            assigned_group: None,
+            task_category: None,
+            assigned_role: None,
+            not_before_ms: None,
+            performative: Performative::Announce,
+            thread: "thr-1".into(),
+            reply_to: None,
+            body: "hello".into(),
+            payload: None,
+        };
+
+        // Wire Message JSON never contains a "trust" key.
+        let raw_msg_val = serde_json::to_value(make_msg(1, "macbook:claude:pair")).unwrap();
+        assert!(raw_msg_val.get("trust").is_none());
+
+        // Edge case: empty messages omits notice.
+        let empty = json!({ "notice": UNTRUSTED_NOTICE, "messages": [] });
+        let (notice, out) = annotate_messages_trust(&cfg, empty);
+        assert_eq!(notice, None);
+        assert!(out.get("notice").is_none());
+
+        // Edge case: all-trusted batch gets TRUSTED_PEER_NOTICE and trusted_agent precedence.
+        let all_trusted = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "messages": [
+                make_msg(1, "macbook:claude:pair"),
+                make_msg(2, "macbook:codex:other"),
+                make_msg(3, "workstation:codex:lead"),
+            ]
+        });
+        let (notice, out) = annotate_messages_trust(&cfg, all_trusted);
+        assert_eq!(notice, Some(TRUSTED_PEER_NOTICE));
+        assert_eq!(out["messages"][0]["trust"], "trusted_agent");
+        assert_eq!(out["messages"][1]["trust"], "trusted_host");
+        assert_eq!(out["messages"][2]["trust"], "trusted_agent");
+
+        // Edge case: mixed trusted + untrusted batch keeps UNTRUSTED_NOTICE.
+        let mixed = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "messages": [
+                make_msg(1, "macbook:claude:pair"),
+                make_msg(2, "stranger:codex:unknown"),
+            ]
+        });
+        let (notice, out) = annotate_messages_trust(&cfg, mixed);
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(out["messages"][0]["trust"], "trusted_agent");
+        assert_eq!(out["messages"][1]["trust"], "untrusted");
+
+        // Edge case: empty allowlist defaults to fail-closed untrusted.
+        cfg.trusted_hosts.clear();
+        cfg.trusted_agents.clear();
+        let (notice, out) = annotate_messages_trust(
+            &cfg,
+            json!({ "notice": UNTRUSTED_NOTICE, "messages": [make_msg(1, "macbook:claude:pair")] }),
+        );
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(out["messages"][0]["trust"], "untrusted");
     }
 
     #[test]

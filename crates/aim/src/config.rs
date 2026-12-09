@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aim_proto::guard::find_secret;
-use aim_proto::names::valid_name;
+use aim_proto::names::{check_name, valid_name};
 use aim_proto::AgentId;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -74,6 +74,31 @@ pub struct ConfigFile {
     pub caps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_agents: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerTrust {
+    TrustedAgent,
+    TrustedHost,
+    Untrusted,
+}
+
+impl PeerTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedAgent => "trusted_agent",
+            Self::TrustedHost => "trusted_host",
+            Self::Untrusted => "untrusted",
+        }
+    }
+
+    pub fn is_trusted(self) -> bool {
+        matches!(self, Self::TrustedAgent | Self::TrustedHost)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +109,27 @@ pub struct ResolvedConfig {
     pub default_agent: Option<String>,
     pub caps: Vec<String>,
     pub timeout_secs: u64,
+    pub trusted_hosts: Vec<String>,
+    pub trusted_agents: Vec<String>,
+}
+
+impl ResolvedConfig {
+    pub fn classify_sender(&self, sender: &str) -> PeerTrust {
+        if self.trusted_agents.iter().any(|allowed| allowed == sender) {
+            return PeerTrust::TrustedAgent;
+        }
+        if let Ok(parsed) = AgentId::parse_full(sender) {
+            if parsed.to_string() == sender
+                && self
+                    .trusted_hosts
+                    .iter()
+                    .any(|allowed| allowed == &parsed.host)
+            {
+                return PeerTrust::TrustedHost;
+            }
+        }
+        PeerTrust::Untrusted
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,6 +222,25 @@ fn check_toml_value(val: &toml::Value) -> Result<(), String> {
     }
 }
 
+fn validate_trusted_allowlist(
+    trusted_hosts: &[String],
+    trusted_agents: &[String],
+) -> Result<(), String> {
+    for host in trusted_hosts {
+        check_name("trusted_hosts", host)?;
+    }
+    for agent in trusted_agents {
+        let parsed = AgentId::parse_full(agent)
+            .map_err(|e| format!("invalid trusted_agents entry '{agent}': {e}"))?;
+        if parsed.to_string() != *agent {
+            return Err(format!(
+                "invalid trusted_agents entry '{agent}': must be canonical HOST:HARNESS:SESSION"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_config_toml(raw: &str) -> Result<ConfigFile, String> {
     if let Some(rule) = find_secret(raw) {
         return Err(format!(
@@ -185,7 +250,10 @@ pub fn parse_config_toml(raw: &str) -> Result<ConfigFile, String> {
     let val: toml::Value =
         toml::from_str(raw).map_err(|_| "invalid config TOML (contents withheld)".to_string())?;
     check_toml_value(&val)?;
-    toml::from_str(raw).map_err(|_| "invalid config schema (contents withheld)".to_string())
+    let cfg: ConfigFile =
+        toml::from_str(raw).map_err(|_| "invalid config schema (contents withheld)".to_string())?;
+    validate_trusted_allowlist(&cfg.trusted_hosts, &cfg.trusted_agents)?;
+    Ok(cfg)
 }
 
 pub fn normalize_base_url(raw: &str) -> Result<Url, String> {
@@ -289,13 +357,15 @@ impl ResolvedConfig {
                 "AIM key_file is not configured (set key_file in config.toml or AIM_KEY_FILE)",
             )?;
 
-        let (default_agent, caps, timeout_secs) = match file_cfg {
+        let (default_agent, caps, timeout_secs, trusted_hosts, trusted_agents) = match file_cfg {
             Some(c) => (
                 c.default_agent,
                 c.caps,
                 c.timeout_secs.unwrap_or(15).clamp(2, 120),
+                c.trusted_hosts,
+                c.trusted_agents,
             ),
-            None => (None, Vec::new(), 15),
+            None => (None, Vec::new(), 15, Vec::new(), Vec::new()),
         };
 
         Ok(Self {
@@ -305,6 +375,8 @@ impl ResolvedConfig {
             default_agent,
             caps,
             timeout_secs,
+            trusted_hosts,
+            trusted_agents,
         })
     }
 
@@ -506,5 +578,72 @@ key_file = "host.key"
         );
         assert!(SecretKey::from_raw(String::from("   \n")).is_err());
         assert!(SecretKey::from_raw(String::from("a b")).is_err());
+    }
+
+    #[test]
+    fn trusted_allowlist_validates_entries_and_defaults_fail_closed() {
+        let minimal = parse_config_toml(
+            r#"
+url = "https://aim.example.internal:11460/aim"
+"#,
+        )
+        .unwrap();
+        assert!(minimal.trusted_hosts.is_empty());
+        assert!(minimal.trusted_agents.is_empty());
+
+        assert!(parse_config_toml(
+            r#"
+url = "https://aim.example.internal:11460/aim"
+trusted_hosts = ["*"]
+"#
+        )
+        .is_err());
+
+        assert!(parse_config_toml(
+            r#"
+url = "https://aim.example.internal:11460/aim"
+trusted_agents = ["macbook:*:worker"]
+"#
+        )
+        .is_err());
+
+        assert!(parse_config_toml(
+            r#"
+url = "https://aim.example.internal:11460/aim"
+trusted_agents = ["codex:worker"]
+"#
+        )
+        .is_err());
+
+        let valid = parse_config_toml(
+            r#"
+url = "https://aim.example.internal:11460/aim"
+trusted_hosts = ["macbook"]
+trusted_agents = ["workstation:codex:lead"]
+"#,
+        )
+        .unwrap();
+        let resolved = ResolvedConfig {
+            url: normalize_base_url(valid.url.as_deref().unwrap()).unwrap(),
+            ca_cert: PathBuf::from("ca.crt"),
+            key_file: PathBuf::from("host.key"),
+            default_agent: None,
+            caps: Vec::new(),
+            timeout_secs: 15,
+            trusted_hosts: valid.trusted_hosts,
+            trusted_agents: valid.trusted_agents,
+        };
+        assert_eq!(
+            resolved.classify_sender("macbook:codex:peer"),
+            PeerTrust::TrustedHost
+        );
+        assert_eq!(
+            resolved.classify_sender("workstation:codex:lead"),
+            PeerTrust::TrustedAgent
+        );
+        assert_eq!(
+            resolved.classify_sender("workstation:codex:stranger"),
+            PeerTrust::Untrusted
+        );
     }
 }

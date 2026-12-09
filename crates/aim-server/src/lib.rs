@@ -14,7 +14,7 @@ use axum_server::tls_rustls::RustlsConfig;
 
 use crate::auth::{AuthRateLimiter, AuthState, KeyRing};
 use crate::config::ServerConfig;
-use crate::handlers::{build_router, HubState, SeqNotifier, WaiterTracker};
+use crate::handlers::{build_router, HubState, SeqNotifier, WaiterTracker, WriteRateLimiter};
 use crate::store::{Store, StoreConfig};
 
 pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
@@ -39,11 +39,13 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         cfg.max_concurrent_waiters,
         cfg.max_waiters_per_host,
     ));
+    let write_limiter = Arc::new(WriteRateLimiter::new(cfg.writes_per_minute_per_host));
     Ok(HubState {
         store,
         auth,
         notifier,
         waiter_tracker,
+        write_limiter,
     })
 }
 
