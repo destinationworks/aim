@@ -22,6 +22,10 @@ use crate::config::{ResolvedConfig, SecretKey};
 
 const MAX_JSON_RESPONSE: u64 = 4 * 1024 * 1024;
 
+fn validate_agent(agent: &str) -> Result<(), String> {
+    aim_proto::AgentId::validate_identity(agent)
+}
+
 #[derive(Clone)]
 pub struct AimClient {
     agent: Agent,
@@ -93,7 +97,7 @@ impl AimClient {
         thread: Option<&str>,
         include_self: bool,
     ) -> Result<InboxResponse, String> {
-        aim_proto::AgentId::parse_local(agent)?;
+        validate_agent(agent)?;
         if let Some(t) = thread {
             check_name("thread", t)?;
         }
@@ -210,7 +214,7 @@ impl AimClient {
         agent: &str,
         artifact: &PreparedArtifact,
     ) -> Result<ArtifactInfo, String> {
-        aim_proto::AgentId::parse_local(agent)?;
+        validate_agent(agent)?;
         let url = self.endpoint(&format!("/v1/artifacts/{}", artifact.sha256))?;
         let auth = self.key.bearer_header();
         let resp = self
