@@ -2563,12 +2563,14 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
             .unwrap();
         assert!(!disabled_once.status.success());
 
-        // 2. Write a valid private policy enabling an agy session, agy group spawner, and claude spawner.
+        // 2. Write a valid private policy enabling an agy session, agy group spawner, agy_cli spawner, claude spawner, codex spawner, and orust spawner.
         let policy_toml = format!(
             r#"
 enabled = true
 agentapi_bin = {bin:?}
+agy_bin = {bin:?}
 claude_bin = {bin:?}
+codex_bin = {bin:?}
 
 [sessions.main_agy]
 enabled = true
@@ -2591,16 +2593,47 @@ allowed_groups = ["reviewers"]
 allowed_task_categories = ["platform-verification"]
 max_concurrent = 2
 
+[spawners.agy-cli-worker]
+enabled = true
+harness = "agy"
+backend = "agy_cli"
+cwd = {cwd:?}
+mode = "accept-edits"
+trusted_sender_hosts = ["workstation"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
 [spawners.claude-worker]
 enabled = true
 harness = "claude"
 backend = "claude_cli"
 cwd = {cwd:?}
 model = "claude-sonnet-4-5"
+mode = "accept-edits"
 trusted_sender_hosts = ["workstation"]
 allowed_performatives = ["REQUEST"]
 require_group = false
 max_schedule_delay_secs = 60
+
+[spawners.codex-worker]
+enabled = true
+harness = "codex"
+backend = "codex_cli"
+cwd = {cwd:?}
+mode = "accept-edits"
+trusted_sender_hosts = ["workstation"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
+[spawners.orust-worker]
+enabled = true
+harness = "orust"
+backend = "codex_cli"
+cwd = {cwd:?}
+mode = "plan"
+trusted_sender_hosts = ["workstation"]
+allowed_performatives = ["REQUEST"]
+require_group = false
 "#,
             bin = mock_bin.to_string_lossy(),
             cwd = work_dir.to_string_lossy()
@@ -2624,7 +2657,7 @@ max_schedule_delay_secs = 60
         })
         .unwrap();
 
-        // Run 1: registers all 3 targets on hub and sets initial seq_head baseline.
+        // Run 1: registers all 6 targets on hub and sets initial seq_head baseline.
         let run1 = Command::new(&aim_bin)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
@@ -2642,7 +2675,7 @@ max_schedule_delay_secs = 60
             String::from_utf8_lossy(&run1.stderr)
         );
         let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
-        assert_eq!(run1_json["registered"], 3);
+        assert_eq!(run1_json["registered"], 6);
         assert_eq!(run1_json["dispatched"], 0);
         assert!(!log_file.exists());
 
@@ -2650,7 +2683,7 @@ max_schedule_delay_secs = 60
         // A) Trusted QUERY to session main_agy -> wakes via agentapi send-message.
         // B) Trusted REQUEST_VERIFY to group:reviewers -> routed to agy:spawner-review -> spawns agentapi new-conversation.
         // C) Untrusted host win-dev QUERY to main_agy -> skipped!
-        // D) Future scheduled REQUEST to claude:claude-worker (+400ms) -> deferred on run2, spawned on run4!
+        // D) Future scheduled REQUEST to claude:claude-worker (+3s) -> deferred on run2, spawned on run4!
         wks.send(&SendRequest {
             agent: "codex:lead".into(),
             to: vec!["macbook:agy:main_agy".into()],
@@ -2725,7 +2758,55 @@ max_schedule_delay_secs = 60
         })
         .unwrap();
 
-        // Run 2: delivers A & B, skips C, defers D.
+        wks.send(&SendRequest {
+            agent: "codex:lead".into(),
+            to: vec!["macbook:agy:agy-cli-worker".into()],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Agy CLI mode ordering test".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("platform-verification".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+
+        wks.send(&SendRequest {
+            agent: "codex:lead".into(),
+            to: vec!["macbook:codex:codex-worker".into()],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Codex exec spawn test".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("platform-verification".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+
+        wks.send(&SendRequest {
+            agent: "codex:lead".into(),
+            to: vec!["macbook:orust:orust-worker".into()],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Orust plan spawn test".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("platform-verification".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+
+        // Run 2: delivers A, B, agy-cli, codex, orust; skips C; defers D.
         let run2 = Command::new(&aim_bin)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
@@ -2739,8 +2820,8 @@ max_schedule_delay_secs = 60
             .unwrap();
         assert!(run2.status.success());
         let run2_json: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
-        assert_eq!(run2_json["dispatched"], 2, "run2={run2_json}");
-        assert_eq!(run2_json["succeeded"], 2);
+        assert_eq!(run2_json["dispatched"], 5, "run2={run2_json}");
+        assert_eq!(run2_json["succeeded"], 5);
         assert_eq!(run2_json["skipped"], 1);
         assert_eq!(run2_json["deferred"], 1);
 
@@ -2790,7 +2871,7 @@ max_schedule_delay_secs = 60
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(entries.len(), 3, "entries={entries:?}");
+        assert_eq!(entries.len(), 6, "entries={entries:?}");
 
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
@@ -2812,10 +2893,52 @@ max_schedule_delay_secs = 60
         }));
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
-            args[0] == "-p"
-                && args[1] == "--model"
-                && args[2] == "claude-sonnet-4-5"
-                && args[3].as_str().unwrap().contains("Deferred Claude task")
+            args[0] == "--mode"
+                && args[1] == "accept-edits"
+                && args[2] == "--print"
+                && args[3]
+                    .as_str()
+                    .unwrap()
+                    .contains("Agy CLI mode ordering test")
+        }));
+        assert!(entries.iter().any(|e| {
+            let args = e["args"].as_array().unwrap();
+            args[0] == "exec"
+                && !args.iter().any(|a| a == "-C")
+                && args.iter().any(|a| a == "--sandbox")
+                && args.iter().any(|a| a == "--approve-for-me")
+                && args[args.len() - 2] == "--"
+                && args
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("Codex exec spawn test")
+        }));
+        assert!(entries.iter().any(|e| {
+            let args = e["args"].as_array().unwrap();
+            args[0] == "exec"
+                && !args.iter().any(|a| a == "-C")
+                && args
+                    .windows(2)
+                    .any(|w| w[0] == "--sandbox" && w[1] == "read-only")
+                && args[args.len() - 2] == "--"
+                && args
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("Orust plan spawn test")
+        }));
+        assert!(entries.iter().any(|e| {
+            let args = e["args"].as_array().unwrap();
+            args[0] == "--model"
+                && args[1] == "claude-sonnet-4-5"
+                && args[2] == "--permission-mode"
+                && args[3] == "acceptEdits"
+                && args[4] == "-p"
+                && args[5] == "--"
+                && args[6].as_str().unwrap().contains("Deferred Claude task")
         }));
     })
     .await

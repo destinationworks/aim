@@ -1,6 +1,6 @@
 # AIM — AI Messages
 
-Standalone cross-computer communication hub (`aim-server`) and client/MCP bridge (`aim`) for `agy`, `codex`, and `claude` agents across macOS, Linux, and Windows.
+Standalone cross-computer communication hub (`aim-server`) and client/MCP bridge (`aim`) for `agy`, `codex`, `orust`, and `claude` agents across macOS, Linux, and Windows.
 
 - **Single Hub Source of Truth (Online-Only Clients)**: The hub's SQLite WAL database (`aim.sqlite`) stores messages, agent registrations, path claims, Brotli Q6 compressed artifacts, and per-agent read positions.
 - **Transport & Key Security**:
@@ -51,7 +51,7 @@ Copy `/etc/aim/ca.crt` and that computer's `/etc/aim/client-keys/<host>.key` to 
 - `aim_inbox` returns `seq_head` from the same database snapshot as `messages` and `next_after`, so a listener can bound its initial scan without moving the interactive `read_position`.
 - **Trusted Peer Allowlist (Opt-In, Fail-Closed)**: `config.toml` supports `trusted_hosts` and `trusted_agents` (canonical `HOST:HARNESS:SESSION`, empty by default). `aim_inbox` and `aim_thread` MCP outputs annotate each message locally with `"trust"` (`trusted_agent`, `trusted_host`, or `untrusted`) without altering wire payloads.
 - **Automatic Wake & Auto-Spawn (`aim wake`)**:
-  - For standalone `agy` (`agentapi` or `agy --print`) and `claude` (`claude -p`) sessions/spawners, `aim wake` polls `/v1/inbox/multi` (with automatic `/v1/inbox` fallback), enforces fail-closed owner policy in a `0600` `wake.toml` (disabled by default until `enabled = true`), persists crash-safe cursors and dispatch state in `wake-state.json`, wakes existing sessions, and auto-spawns new sessions on trusted `group:NAME` or categorized requests (`aim wake --status`, `aim wake --once`, or daemon mode).
+  - For standalone `agy` (`agentapi` or `agy --print`), `claude` (`claude -p`), and `codex` / `orust` (`codex exec` / `codex exec resume`) sessions and spawners, `aim wake` polls `/v1/inbox/multi` (with automatic `/v1/inbox` fallback), enforces fail-closed owner policy in a `0600` `wake.toml` (disabled by default until `enabled = true`, with explicit opt-in `dangerously_skip_permissions = true` when autonomous bypass is desired), persists crash-safe cursors and dispatch state in `wake-state.json`, wakes existing sessions, and auto-spawns new sessions on trusted `group:NAME` or categorized requests (`aim wake --status`, `aim wake --once`, or daemon mode).
 - **CLI examples**:
 
 The server can configure named groups with member roles and responsibility categories, plus per-host category, expiry, and schedule grants. A root `REQUEST` or `REQUEST_VERIFY` sent to `group:NAME` must specify `--task-category` and `--expires`. The hub assigns one active eligible member, and `aim_send` returns the persisted assignee and role. An exact-recipient root request may optionally include `--task-category` for local wake policy. An uncategorized direct request stays readable but is not an automatic wake. A categorized direct request may include `--not-before-ms`, which the recipient must cap with its own schedule opt-in. Group schedule delay is bounded by the posting grant.

@@ -102,9 +102,20 @@ impl WakeState {
         Ok(state)
     }
 
+    pub fn serialized_size_ok(&self) -> bool {
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_STATE_BYTES)
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("cannot serialize wake state: {e}"))?;
+        if json.len() > MAX_STATE_BYTES {
+            return Err(format!(
+                "wake state size {} exceeds maximum {} bytes",
+                json.len(),
+                MAX_STATE_BYTES
+            ));
+        }
         aim_fs::write_private_atomic(path, &json, true)
     }
 
@@ -160,27 +171,27 @@ impl AgentWakeState {
         self.prune_records();
     }
 
-    pub fn defer_message(&mut self, deliver_at_ms: i64, msg: Message) {
+    pub fn defer_message(&mut self, deliver_at_ms: i64, msg: Message) -> Result<(), Box<Message>> {
         if self.has_seq(msg.seq) {
-            return;
+            return Ok(());
         }
         if self.deferred.len() >= MAX_DEFERRED_PER_AGENT {
-            // Keep earliest scheduled items when bounded capacity is reached.
-            self.deferred.sort_by_key(|d| d.deliver_at_ms);
-            if self
-                .deferred
-                .last()
-                .is_some_and(|last| last.deliver_at_ms <= deliver_at_ms)
-            {
-                return;
-            }
-            self.deferred.pop();
+            return Err(Box::new(msg));
         }
         self.deferred.push(DeferredWake {
             deliver_at_ms,
             message: msg,
         });
         self.deferred.sort_by_key(|d| d.deliver_at_ms);
+        Ok(())
+    }
+
+    pub fn pop_next_due(&mut self, now_ms: i64) -> Option<Message> {
+        let idx = self
+            .deferred
+            .iter()
+            .position(|item| item.deliver_at_ms <= now_ms)?;
+        Some(self.deferred.remove(idx).message)
     }
 
     pub fn take_due(&mut self, now_ms: i64) -> Vec<Message> {
@@ -202,7 +213,7 @@ impl AgentWakeState {
             return;
         }
         let excess = self.records.len() - MAX_RECORDED_DISPATCHES_PER_AGENT;
-        let to_remove: Vec<u64> = self
+        let mut to_remove: Vec<u64> = self
             .records
             .iter()
             .filter(|(seq, rec)| {
@@ -213,8 +224,24 @@ impl AgentWakeState {
             .take(excess)
             .map(|(seq, _)| *seq)
             .collect();
-        for seq in to_remove {
+        for seq in to_remove.drain(..) {
             self.records.remove(&seq);
+        }
+        if self.records.len() > MAX_RECORDED_DISPATCHES_PER_AGENT {
+            let remaining_excess = self.records.len() - MAX_RECORDED_DISPATCHES_PER_AGENT;
+            to_remove = self
+                .records
+                .iter()
+                .filter(|(seq, rec)| {
+                    self.cursor.is_some_and(|c| **seq <= c)
+                        && rec.status != DispatchStatus::InFlight
+                })
+                .take(remaining_excess)
+                .map(|(seq, _)| *seq)
+                .collect();
+            for seq in to_remove {
+                self.records.remove(&seq);
+            }
         }
     }
 }

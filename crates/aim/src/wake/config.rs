@@ -77,6 +77,7 @@ pub enum BackendKind {
     Agentapi,
     AgyCli,
     ClaudeCli,
+    CodexCli,
 }
 
 impl BackendKind {
@@ -85,6 +86,7 @@ impl BackendKind {
             Self::Agentapi => "agentapi",
             Self::AgyCli => "agy_cli",
             Self::ClaudeCli => "claude_cli",
+            Self::CodexCli => "codex_cli",
         }
     }
 }
@@ -105,6 +107,8 @@ pub struct WakePolicyFile {
     pub agy_bin: Option<PathBuf>,
     #[serde(default)]
     pub claude_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub codex_bin: Option<PathBuf>,
     #[serde(default)]
     pub sessions: BTreeMap<String, SessionPolicy>,
     #[serde(default)]
@@ -149,6 +153,8 @@ pub struct SessionPolicy {
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+    #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
     pub trusted_sender_hosts: Vec<String>,
@@ -183,6 +189,8 @@ pub struct SpawnerPolicy {
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+    #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
@@ -197,6 +205,8 @@ pub struct SpawnerPolicy {
     #[serde(default = "default_true")]
     pub require_group: bool,
     #[serde(default)]
+    pub allow_broadcast: bool,
+    #[serde(default)]
     pub allowed_task_categories: Vec<String>,
     #[serde(default)]
     pub max_schedule_delay_secs: u64,
@@ -210,6 +220,8 @@ pub struct SpawnerPolicy {
 
 #[derive(Clone, Debug)]
 pub struct MessageRule<'a> {
+    pub is_spawner: bool,
+    pub allow_broadcast: bool,
     pub harness: &'a str,
     pub trusted_sender_hosts: &'a [String],
     pub allowed_performatives: &'a [AllowedPerformative],
@@ -230,6 +242,8 @@ impl SessionPolicy {
 
     pub fn as_rule(&self) -> MessageRule<'_> {
         MessageRule {
+            is_spawner: false,
+            allow_broadcast: true,
             harness: &self.harness,
             trusted_sender_hosts: &self.trusted_sender_hosts,
             allowed_performatives: &self.allowed_performatives,
@@ -252,6 +266,8 @@ impl SpawnerPolicy {
 
     pub fn as_rule(&self) -> MessageRule<'_> {
         MessageRule {
+            is_spawner: true,
+            allow_broadcast: self.allow_broadcast,
             harness: &self.harness,
             trusted_sender_hosts: &self.trusted_sender_hosts,
             allowed_performatives: &self.allowed_performatives,
@@ -341,6 +357,16 @@ pub fn load_policy_file(path: &Path) -> Result<WakePolicyFile, String> {
         }
         Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
     }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    aim_fs::verify_dir_not_writable_by_others(parent).map_err(|e| {
+        format!(
+            "parent directory of {} is not safely protected ({e})",
+            path.display()
+        )
+    })?;
     let raw = aim_fs::read_private_string(path, MAX_POLICY_BYTES)?;
     parse_policy_toml(&raw)
 }
@@ -415,13 +441,13 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
         if !seen_agents.insert(agent_id.clone()) {
             return Err(format!("duplicate wake target '{agent_id}'"));
         }
-        if !matches!(sess.harness.as_str(), "agy" | "claude") {
+        if !matches!(sess.harness.as_str(), "agy" | "claude" | "codex" | "orust") {
             return Err(format!(
-                "session '{id}' has unsupported harness '{}' (standalone `aim wake` supports `agy` and `claude`; Orust owns `codex`)",
+                "session '{id}' has unsupported harness '{}' (expected `agy`, `claude`, `codex`, or `orust`)",
                 sess.harness
             ));
         }
-        let _ = sess.resolve_backend()?;
+        let backend = sess.resolve_backend()?;
         if let Some(target_id) = &sess.target_id {
             validate_safe_arg("target_id", target_id, 128)?;
         }
@@ -430,8 +456,23 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             sess.model.as_deref(),
             sess.mode.as_deref(),
             sess.project.as_deref(),
+            sess.dangerously_skip_permissions,
             sess.timeout_secs,
         )?;
+        validate_backend_options(
+            id,
+            true,
+            backend,
+            sess.model.as_deref(),
+            sess.mode.as_deref(),
+            sess.project.as_deref(),
+            None,
+            None,
+            sess.dangerously_skip_permissions,
+        )?;
+        if let Some(cwd) = &sess.cwd {
+            validate_safe_cwd(&format!("session '{id}' cwd"), cwd)?;
+        }
         if sess.enabled {
             validate_rule(id, &sess.as_rule(), false)?;
             if let Some(cwd) = &sess.cwd {
@@ -454,13 +495,16 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
                 "spawner '{agent_id}' conflicts with an existing session ID on the same harness"
             ));
         }
-        if !matches!(spawner.harness.as_str(), "agy" | "claude") {
+        if !matches!(
+            spawner.harness.as_str(),
+            "agy" | "claude" | "codex" | "orust"
+        ) {
             return Err(format!(
-                "spawner '{id}' has unsupported harness '{}' (expected `agy` or `claude`)",
+                "spawner '{id}' has unsupported harness '{}' (expected `agy`, `claude`, `codex`, or `orust`)",
                 spawner.harness
             ));
         }
-        let _ = spawner.resolve_backend()?;
+        let backend = spawner.resolve_backend()?;
         if spawner.max_concurrent == 0 || spawner.max_concurrent > MAX_CONCURRENT_SPAWNS {
             return Err(format!(
                 "spawner '{id}' max_concurrent must be 1-{MAX_CONCURRENT_SPAWNS}"
@@ -471,11 +515,27 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             spawner.model.as_deref(),
             spawner.mode.as_deref(),
             spawner.project.as_deref(),
+            spawner.dangerously_skip_permissions,
             spawner.timeout_secs,
         )?;
+        validate_backend_options(
+            id,
+            false,
+            backend,
+            spawner.model.as_deref(),
+            spawner.mode.as_deref(),
+            spawner.project.as_deref(),
+            spawner.profile.as_deref(),
+            spawner.title_prefix.as_deref(),
+            spawner.dangerously_skip_permissions,
+        )?;
         if let Some(profile) = &spawner.profile {
-            validate_safe_arg("profile", profile, 64)?;
+            check_name("profile", profile)?;
         }
+        if let Some(prefix) = &spawner.title_prefix {
+            validate_title_prefix(id, prefix)?;
+        }
+        validate_safe_cwd(&format!("spawner '{id}' cwd"), &spawner.cwd)?;
         if spawner
             .allowed_performatives
             .contains(&AllowedPerformative::Announce)
@@ -511,6 +571,16 @@ fn resolve_backend(harness: &str, explicit: Option<BackendKind>) -> Result<Backe
             "harness `claude` does not support backend `{}`",
             other.as_str()
         )),
+        ("codex", None) | ("codex", Some(BackendKind::CodexCli)) => Ok(BackendKind::CodexCli),
+        ("codex", Some(other)) => Err(format!(
+            "harness `codex` does not support backend `{}`",
+            other.as_str()
+        )),
+        ("orust", None) | ("orust", Some(BackendKind::CodexCli)) => Ok(BackendKind::CodexCli),
+        ("orust", Some(other)) => Err(format!(
+            "harness `orust` does not support backend `{}`",
+            other.as_str()
+        )),
         (other, _) => Err(format!("unsupported harness `{other}`")),
     }
 }
@@ -520,6 +590,7 @@ fn validate_common_options(
     model: Option<&str>,
     mode: Option<&str>,
     project: Option<&str>,
+    dangerously_skip_permissions: bool,
     timeout_secs: Option<u64>,
 ) -> Result<(), String> {
     if let Some(model) = model {
@@ -529,6 +600,11 @@ fn validate_common_options(
         if !matches!(mode, "accept-edits" | "auto" | "plan") {
             return Err(format!(
                 "{label}.mode must be `accept-edits`, `auto`, or `plan`"
+            ));
+        }
+        if mode == "plan" && dangerously_skip_permissions {
+            return Err(format!(
+                "{label}: `mode = \"plan\"` cannot be combined with `dangerously_skip_permissions = true`"
             ));
         }
     }
@@ -541,6 +617,122 @@ fn validate_common_options(
                 "{label}.timeout_secs must be 1-{MAX_DISPATCH_TIMEOUT_SECS}"
             ));
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_backend_options(
+    label: &str,
+    is_session: bool,
+    backend: BackendKind,
+    model: Option<&str>,
+    mode: Option<&str>,
+    project: Option<&str>,
+    profile: Option<&str>,
+    title_prefix: Option<&str>,
+    dangerously_skip_permissions: bool,
+) -> Result<(), String> {
+    if backend != BackendKind::Agentapi && title_prefix.is_some() {
+        return Err(format!(
+            "{label}: `title_prefix` is only supported with `agentapi` backend"
+        ));
+    }
+    match backend {
+        BackendKind::Agentapi => {
+            if mode.is_some() {
+                return Err(format!(
+                    "{label}: backend `agentapi` does not enforce `mode` (use `agy_cli`)"
+                ));
+            }
+            if project.is_some() {
+                return Err(format!(
+                    "{label}: backend `agentapi` does not support `project`"
+                ));
+            }
+            if dangerously_skip_permissions {
+                return Err(format!(
+                    "{label}: backend `agentapi` does not support `dangerously_skip_permissions`"
+                ));
+            }
+            if is_session && model.is_some() {
+                return Err(format!(
+                    "{label}: `agentapi` session wake does not support `model`"
+                ));
+            }
+        }
+        BackendKind::AgyCli => {
+            if profile.is_some() {
+                return Err(format!(
+                    "{label}: backend `agy_cli` does not support `profile`"
+                ));
+            }
+        }
+        BackendKind::ClaudeCli => {
+            if project.is_some() {
+                return Err(format!(
+                    "{label}: backend `claude_cli` does not support `project`"
+                ));
+            }
+            if profile.is_some() {
+                return Err(format!(
+                    "{label}: backend `claude_cli` does not support `profile`"
+                ));
+            }
+        }
+        BackendKind::CodexCli => {
+            if project.is_some() {
+                return Err(format!(
+                    "{label}: backend `codex_cli` does not support `project`"
+                ));
+            }
+            if is_session && mode.is_some() {
+                return Err(format!(
+                    "{label}: `codex_cli` session resume (`codex exec resume`) does not enforce `mode`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_title_prefix(label: &str, prefix: &str) -> Result<(), String> {
+    if prefix != prefix.trim() {
+        return Err(format!(
+            "{label}.title_prefix must not have leading or trailing whitespace"
+        ));
+    }
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return Err(format!("{label}.title_prefix must be 1-120 characters"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{label}.title_prefix must not start with '-'"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || aim_proto::names::is_forbidden_unicode(c))
+    {
+        return Err(format!(
+            "{label}.title_prefix contains unsupported control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_safe_cwd(label: &str, cwd: &Path) -> Result<(), String> {
+    let text = cwd.to_string_lossy();
+    if text.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if text.trim_start().starts_with('-') {
+        return Err(format!("{label} must not start with '-'"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() || aim_proto::names::is_forbidden_unicode(c))
+    {
+        return Err(format!("{label} contains unsupported control characters"));
     }
     Ok(())
 }
@@ -595,14 +787,18 @@ fn validate_rule(id: &str, rule: &MessageRule<'_>, is_spawner: bool) -> Result<(
 }
 
 pub fn validate_safe_arg(field: &str, value: &str, max_len: usize) -> Result<(), String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > max_len {
+    if value != value.trim() {
+        return Err(format!(
+            "{field} must not have leading or trailing whitespace"
+        ));
+    }
+    if value.is_empty() || value.len() > max_len {
         return Err(format!("{field} must be 1-{max_len} characters"));
     }
-    if trimmed.starts_with('-') {
+    if value.starts_with('-') {
         return Err(format!("{field} must not start with '-'"));
     }
-    if !trimmed
+    if !value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
     {
@@ -641,6 +837,20 @@ pub fn evaluate_message(
     }
     if rule.require_group && msg.assigned_group.is_none() {
         return FilterDecision::Skip("message lacks required server-assigned group".into());
+    }
+    if rule.is_spawner && !rule.allow_broadcast && msg.assigned_group.is_none() {
+        let has_targeted_recipient = msg.to.iter().any(|sel| {
+            !matches!(sel.as_str(), "*")
+                && !sel.starts_with("host:")
+                && !sel.starts_with("harness:")
+                && !sel.starts_with("cap:")
+        });
+        if !has_targeted_recipient {
+            return FilterDecision::Skip(
+                "broadcast selector cannot trigger spawner without assigned_group or allow_broadcast = true"
+                    .into(),
+            );
+        }
     }
     if !rule.allowed_groups.is_empty() {
         let Some(group) = msg.assigned_group.as_deref() else {

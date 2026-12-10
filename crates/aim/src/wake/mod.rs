@@ -298,7 +298,7 @@ pub fn run(client: &AimClient, args: &WakeArgs, pretty: bool) -> Result<i32, Str
         }
     }
     let lock_path = lock_path_for_state(&state_path);
-    let _lock_guard = aim_fs::lock_file_exclusive(&lock_path).map_err(|e| {
+    let _lock_guard = aim_fs::try_lock_file_exclusive(&lock_path).map_err(|e| {
         format!(
             "another `aim wake` instance holds {}: {e}",
             lock_path.display()
@@ -360,6 +360,7 @@ fn verify_target_binaries(
             config::BackendKind::Agentapi => ("agentapi", policy.agentapi_bin.as_deref()),
             config::BackendKind::AgyCli => ("agy", policy.agy_bin.as_deref()),
             config::BackendKind::ClaudeCli => ("claude", policy.claude_bin.as_deref()),
+            config::BackendKind::CodexCli => ("codex", policy.codex_bin.as_deref()),
         };
         if needed.insert((prog, explicit.map(Path::to_path_buf))) {
             let _ = resolve_executable(explicit, prog)?;
@@ -432,13 +433,14 @@ fn run_loop_with_state(
         }
 
         let current_ms = now_ms();
-        let mut backpressured = false;
+        let mut any_backpressured = false;
+        let mut busy_targets = BTreeSet::<String>::new();
 
         // 1. Dispatch due scheduled wakes before fetching fresh messages.
         for target in targets {
             let agent_id = target.agent_id().to_string();
-            let due = state.agent_mut(&agent_id).take_due(current_ms);
-            for msg in due {
+            let mut deferred_dirty = false;
+            while let Some(msg) = state.agent_mut(&agent_id).pop_next_due(current_ms) {
                 match try_dispatch_message(
                     client,
                     policy,
@@ -453,32 +455,71 @@ fn run_loop_with_state(
                     &mut in_flight_count,
                     &mut summary,
                 ) {
-                    DispatchAttempt::Accepted => {}
-                    DispatchAttempt::DeferredLater => {}
-                    DispatchAttempt::Busy(deferred_msg) => {
-                        state
-                            .agent_mut(&agent_id)
-                            .defer_message(current_ms, *deferred_msg);
-                        let _ = state.save(state_path);
-                        backpressured = true;
+                    DispatchAttempt::Accepted
+                    | DispatchAttempt::DeferredLater
+                    | DispatchAttempt::Skipped => {
+                        deferred_dirty = true;
                     }
-                    DispatchAttempt::Skipped => {}
+                    DispatchAttempt::Busy(deferred_msg) => {
+                        if state
+                            .agent_mut(&agent_id)
+                            .defer_message(current_ms, *deferred_msg)
+                            .is_err()
+                        {
+                            push_bounded_error(
+                                &mut summary.errors,
+                                format!("{agent_id}: deferred wake queue full while re-queuing"),
+                            );
+                        }
+                        if let Err(err) = state.save(state_path) {
+                            push_bounded_error(&mut summary.errors, err);
+                        }
+                        any_backpressured = true;
+                        busy_targets.insert(agent_id.clone());
+                        break;
+                    }
+                }
+            }
+            if deferred_dirty {
+                if let Err(err) = state.save(state_path) {
+                    push_bounded_error(&mut summary.errors, err);
                 }
             }
         }
 
         // 2. Poll hub inboxes (batched when /v1/inbox/multi is supported).
         let queries = build_queries(targets, state);
-        let cycle_wait = if max_cycles.is_some_and(|l| summary.cycles >= l) || args.once {
-            Some(0)
-        } else {
-            effective_wait_secs(
-                configured_wait,
-                state.earliest_due_ms(),
-                current_ms,
-                in_flight_count > 0 || backpressured,
-            )
-        };
+        let any_uninitialized = targets.iter().any(|t| {
+            state
+                .agents
+                .get(t.agent_id())
+                .and_then(|a| a.cursor)
+                .is_none()
+        });
+        if !args.once
+            && !max_cycles.is_some_and(|l| summary.cycles >= l)
+            && !any_uninitialized
+            && in_flight_count == 0
+            && !any_backpressured
+        {
+            if let Some(due_ms) = state.earliest_due_ms() {
+                let delta_ms = due_ms.saturating_sub(current_ms);
+                if delta_ms > 0 && delta_ms < 1000 {
+                    std::thread::sleep(Duration::from_millis((delta_ms as u64).clamp(25, 250)));
+                }
+            }
+        }
+        let cycle_wait =
+            if max_cycles.is_some_and(|l| summary.cycles >= l) || args.once || any_uninitialized {
+                Some(0)
+            } else {
+                effective_wait_secs(
+                    configured_wait,
+                    state.earliest_due_ms(),
+                    current_ms,
+                    in_flight_count > 0 || any_backpressured,
+                )
+            };
 
         let mut polled_entries = None;
         if summary.multi_inbox_supported {
@@ -504,11 +545,17 @@ fn run_loop_with_state(
         if polled_entries.is_none() && !summary.multi_inbox_supported {
             let mut entries = Vec::with_capacity(queries.len());
             let mut any_ok = false;
+            let mut all_ok = true;
+            let fallback_wait = if queries.len() > 1 {
+                cycle_wait.map(|w| w.min(2))
+            } else {
+                cycle_wait
+            };
             for (idx, q) in queries.iter().enumerate() {
                 let per_wait = if idx + 1 == queries.len() {
-                    cycle_wait
+                    fallback_wait
                 } else {
-                    Some(0)
+                    fallback_wait.map(|w| w.min(1))
                 };
                 match client.inbox(
                     &q.agent,
@@ -529,12 +576,17 @@ fn run_loop_with_state(
                             read_position: resp.read_position,
                         });
                     }
-                    Err(err) => push_bounded_error(&mut summary.errors, err),
+                    Err(err) => {
+                        all_ok = false;
+                        push_bounded_error(&mut summary.errors, err);
+                    }
                 }
             }
             if any_ok {
                 polled_entries = Some(entries);
-                backoff_secs = 1;
+                if all_ok {
+                    backoff_secs = 1;
+                }
             }
         }
 
@@ -564,40 +616,44 @@ fn run_loop_with_state(
                 }
 
                 let mut next_cursor = state.agent_mut(&key).cursor.unwrap_or(0);
-                for msg in entry.messages {
-                    let seq = msg.seq;
-                    if seq <= next_cursor || state.agent_mut(&key).has_seq(seq) {
-                        next_cursor = next_cursor.max(seq);
-                        continue;
-                    }
-                    match try_dispatch_message(
-                        client,
-                        policy,
-                        state,
-                        state_path,
-                        target,
-                        msg,
-                        args.dry_run,
-                        &tx,
-                        &mut active_sessions,
-                        &mut active_spawns,
-                        &mut in_flight_count,
-                        &mut summary,
-                    ) {
-                        DispatchAttempt::Accepted
-                        | DispatchAttempt::DeferredLater
-                        | DispatchAttempt::Skipped => {
+                let mut entry_backpressured = busy_targets.contains(&key);
+                if !entry_backpressured {
+                    for msg in entry.messages {
+                        let seq = msg.seq;
+                        if seq <= next_cursor || state.agent_mut(&key).has_seq(seq) {
                             next_cursor = next_cursor.max(seq);
-                            dirty_state = true;
+                            continue;
                         }
-                        DispatchAttempt::Busy(_) => {
-                            // Stop advancing cursor here so the next cycle re-reads this seq.
-                            backpressured = true;
-                            break;
+                        match try_dispatch_message(
+                            client,
+                            policy,
+                            state,
+                            state_path,
+                            target,
+                            msg,
+                            args.dry_run,
+                            &tx,
+                            &mut active_sessions,
+                            &mut active_spawns,
+                            &mut in_flight_count,
+                            &mut summary,
+                        ) {
+                            DispatchAttempt::Accepted
+                            | DispatchAttempt::DeferredLater
+                            | DispatchAttempt::Skipped => {
+                                next_cursor = next_cursor.max(seq);
+                                dirty_state = true;
+                            }
+                            DispatchAttempt::Busy(_) => {
+                                // Stop advancing cursor for THIS target so the next cycle re-reads this seq.
+                                entry_backpressured = true;
+                                any_backpressured = true;
+                                break;
+                            }
                         }
                     }
                 }
-                if !backpressured {
+                if !entry_backpressured {
                     next_cursor = next_cursor.max(entry.next_after);
                 }
                 let agent_state = state.agent_mut(&key);
@@ -608,7 +664,9 @@ fn run_loop_with_state(
                 let _ = poll_ms;
             }
             if dirty_state {
-                state.save(state_path)?;
+                if let Err(err) = state.save(state_path) {
+                    push_bounded_error(&mut summary.errors, err);
+                }
             }
         } else if !max_cycles.is_some_and(|l| summary.cycles >= l) {
             std::thread::sleep(Duration::from_secs(backoff_secs));
@@ -622,7 +680,7 @@ fn run_loop_with_state(
         }
 
         // Wait briefly for in-flight jobs if backpressured or approaching a scheduled wake.
-        if in_flight_count > 0 && backpressured {
+        if in_flight_count > 0 && any_backpressured {
             if let Ok(done) = rx.recv_timeout(Duration::from_secs(1)) {
                 apply_completion(
                     client,
@@ -693,7 +751,16 @@ fn try_dispatch_message(
             return DispatchAttempt::Skipped;
         }
         FilterDecision::DeferUntil(deliver_at) => {
-            state.agent_mut(&key).defer_message(deliver_at, msg);
+            if let Err(msg) = state.agent_mut(&key).defer_message(deliver_at, msg) {
+                return DispatchAttempt::Busy(msg);
+            }
+            if !state.serialized_size_ok() {
+                state
+                    .agent_mut(&key)
+                    .deferred
+                    .retain(|item| item.message.seq != seq);
+                return DispatchAttempt::Skipped;
+            }
             summary.deferred += 1;
             return DispatchAttempt::DeferredLater;
         }
@@ -744,10 +811,16 @@ fn try_dispatch_message(
     };
 
     // Persist InFlight BEFORE spawning child process so a crash cannot double-spawn on restart.
+    let prior_record = state.agent_mut(&key).records.get(&seq).cloned();
     state
         .agent_mut(&key)
         .mark_in_flight(seq, &msg_id, current_ms);
     if let Err(err) = state.save(state_path) {
+        if let Some(prev) = prior_record {
+            state.agent_mut(&key).records.insert(seq, prev);
+        } else {
+            state.agent_mut(&key).records.remove(&seq);
+        }
         push_bounded_error(&mut summary.errors, err);
         return DispatchAttempt::Busy(Box::new(msg));
     }
@@ -849,10 +922,15 @@ fn apply_completion(
                 detail,
             );
             if done.ack_on_dispatch {
-                let _ = client.ack(&AckRequest {
-                    agent: done.agent_id,
-                    read_to: done.seq,
-                });
+                if let Some(read_to) = safe_ack_watermark(state.agent_mut(&done.agent_id), done.seq)
+                {
+                    if let Err(err) = client.ack(&AckRequest {
+                        agent: done.agent_id,
+                        read_to,
+                    }) {
+                        push_bounded_error(&mut summary.errors, err);
+                    }
+                }
             }
         }
         DispatchOutcome::Failed { spawned: _, detail } => {
@@ -870,6 +948,26 @@ fn apply_completion(
             );
         }
     }
+}
+
+fn safe_ack_watermark(st: &state::AgentWakeState, delivered_seq: u64) -> Option<u64> {
+    let min_blocking = st
+        .deferred
+        .iter()
+        .map(|d| d.message.seq)
+        .chain(
+            st.records
+                .values()
+                .filter(|r| r.status == DispatchStatus::InFlight)
+                .map(|r| r.seq),
+        )
+        .min();
+    let max_processed = st.cursor.map_or(delivered_seq, |c| c.max(delivered_seq));
+    let target = match min_blocking {
+        Some(blocker) => max_processed.min(blocker.saturating_sub(1)),
+        None => max_processed,
+    };
+    (target > 0).then_some(target)
 }
 
 fn register_target(client: &AimClient, target: &TargetEntry<'_>) -> Result<(), String> {
@@ -995,7 +1093,10 @@ mod tests {
         evaluate_message, parse_policy_toml, validate_policy, AllowedPerformative, BackendKind,
         FilterDecision, WakePolicyFile,
     };
-    use super::dispatch::{build_session_command, build_spawner_command};
+    use super::dispatch::{
+        build_session_command, build_spawner_command, execute_prepared, DispatchOutcome,
+        PreparedCommand,
+    };
     use super::state::{DispatchStatus, WakeState};
     use aim_proto::wire::Message;
     use aim_proto::Performative;
@@ -1107,11 +1208,20 @@ max_concurrent = 2
         ));
     }
 
+    fn write_mock_executable(path: &std::path::Path) {
+        std::fs::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
     #[test]
     fn command_builders_use_argv_only_and_strip_ansi_escapes() {
         let dir = TempDir::new().unwrap();
         let fake_bin = dir.path().join("mock-bin");
-        std::fs::write(&fake_bin, "").unwrap();
+        write_mock_executable(&fake_bin);
 
         let toml = format!(
             r#"
@@ -1158,10 +1268,511 @@ allowed_groups = ["workers"]
             &msg,
         )
         .unwrap();
-        assert_eq!(spawn_cmd.args[0], "-p");
-        assert_eq!(spawn_cmd.args[1], "--model");
-        assert_eq!(spawn_cmd.args[2], "claude-sonnet-4-5");
-        assert!(spawn_cmd.args[3].contains("[AIM WAKE mode=auto-spawn"));
+        assert_eq!(spawn_cmd.args[0], "--model");
+        assert_eq!(spawn_cmd.args[1], "claude-sonnet-4-5");
+        assert_eq!(spawn_cmd.args[2], "-p");
+        assert_eq!(spawn_cmd.args[3], "--");
+        assert!(spawn_cmd.args[4].contains("[AIM WAKE mode=auto-spawn"));
+    }
+
+    #[test]
+    fn agy_claude_codex_and_orust_command_builders_order_flags_safely() {
+        let dir = TempDir::new().unwrap();
+        let fake_bin = dir.path().join("mock-bin");
+        write_mock_executable(&fake_bin);
+
+        let toml = format!(
+            r#"
+enabled = true
+agy_bin = {bin:?}
+claude_bin = {bin:?}
+codex_bin = {bin:?}
+
+[sessions.agy_sess]
+enabled = true
+harness = "agy"
+backend = "agy_cli"
+target_id = "conv-123"
+project = "aim"
+model = "pro"
+mode = "accept-edits"
+dangerously_skip_permissions = true
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+
+[sessions.codex_sess]
+enabled = true
+harness = "codex"
+target_id = "019a-codex"
+model = "gpt-5.4"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["QUERY"]
+
+[sessions.orust_sess]
+enabled = true
+harness = "orust"
+target_id = "019b-orust"
+dangerously_skip_permissions = true
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+
+[spawners.agy_spawn]
+enabled = true
+harness = "agy"
+backend = "agy_cli"
+cwd = {cwd:?}
+project = "aim"
+model = "flash"
+mode = "accept-edits"
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
+[spawners.claude_spawn]
+enabled = true
+harness = "claude"
+cwd = {cwd:?}
+model = "claude-sonnet-4-5"
+mode = "accept-edits"
+dangerously_skip_permissions = true
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
+[spawners.codex_spawn]
+enabled = true
+harness = "codex"
+cwd = {cwd:?}
+model = "gpt-5.4"
+profile = "fast"
+mode = "accept-edits"
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
+[spawners.orust_plan]
+enabled = true
+harness = "orust"
+cwd = {cwd:?}
+mode = "plan"
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+
+[spawners.orust_bypass]
+enabled = true
+harness = "orust"
+cwd = {cwd:?}
+mode = "accept-edits"
+dangerously_skip_permissions = true
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#,
+            bin = fake_bin.to_string_lossy(),
+            cwd = dir.path().to_string_lossy()
+        );
+        let policy = parse_policy_toml(&toml).unwrap();
+        let msg = sample_msg(Performative::Request, "macbook:codex:lead", None);
+
+        // Agy session: all flags strictly before `--print <prompt>`.
+        let agy_sess =
+            build_session_command(&policy, "agy_sess", &policy.sessions["agy_sess"], &msg).unwrap();
+        assert_eq!(
+            &agy_sess.args[..agy_sess.args.len() - 1],
+            &[
+                "--conversation",
+                "conv-123",
+                "--project",
+                "aim",
+                "--model",
+                "pro",
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+                "--print",
+            ]
+        );
+        assert!(agy_sess
+            .args
+            .last()
+            .unwrap()
+            .contains("[AIM WAKE mode=wake"));
+
+        // Agy spawner: `--mode accept-edits` precedes `--print <prompt>`, no skip-permissions by default.
+        let agy_spawn =
+            build_spawner_command(&policy, "agy_spawn", &policy.spawners["agy_spawn"], &msg)
+                .unwrap();
+        assert_eq!(
+            &agy_spawn.args[..agy_spawn.args.len() - 1],
+            &[
+                "--project",
+                "aim",
+                "--model",
+                "flash",
+                "--mode",
+                "accept-edits",
+                "--print",
+            ]
+        );
+
+        // Claude spawner: `--permission-mode acceptEdits`, opt-in `--dangerously-skip-permissions`, and `--` before prompt.
+        let claude_spawn = build_spawner_command(
+            &policy,
+            "claude_spawn",
+            &policy.spawners["claude_spawn"],
+            &msg,
+        )
+        .unwrap();
+        assert_eq!(
+            &claude_spawn.args[..claude_spawn.args.len() - 1],
+            &[
+                "--model",
+                "claude-sonnet-4-5",
+                "--permission-mode",
+                "acceptEdits",
+                "--dangerously-skip-permissions",
+                "-p",
+                "--",
+            ]
+        );
+
+        // Codex session: `exec resume` without bypass by default, `--` before `<target> <prompt>`.
+        let codex_sess =
+            build_session_command(&policy, "codex_sess", &policy.sessions["codex_sess"], &msg)
+                .unwrap();
+        assert_eq!(
+            &codex_sess.args[..codex_sess.args.len() - 1],
+            &[
+                "exec",
+                "resume",
+                "--skip-git-repo-check",
+                "-m",
+                "gpt-5.4",
+                "--",
+                "019a-codex",
+            ]
+        );
+
+        // Codex session without cwd includes `--all`.
+        let mut codex_no_cwd = policy.sessions["codex_sess"].clone();
+        codex_no_cwd.cwd = None;
+        let codex_no_cwd_cmd =
+            build_session_command(&policy, "codex_sess", &codex_no_cwd, &msg).unwrap();
+        assert!(codex_no_cwd_cmd.args.contains(&"--all".to_string()));
+
+        // Orust session: `exec resume` with opt-in bypass and `--`.
+        let orust_sess =
+            build_session_command(&policy, "orust_sess", &policy.sessions["orust_sess"], &msg)
+                .unwrap();
+        assert_eq!(
+            &orust_sess.args[..orust_sess.args.len() - 1],
+            &[
+                "exec",
+                "resume",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--",
+                "019b-orust",
+            ]
+        );
+
+        // Codex spawner: `exec` relies on cmd.current_dir(cwd) (no duplicate `-C`) and terminates flags with `--`.
+        let codex_spawn = build_spawner_command(
+            &policy,
+            "codex_spawn",
+            &policy.spawners["codex_spawn"],
+            &msg,
+        )
+        .unwrap();
+        assert_eq!(
+            &codex_spawn.args[..codex_spawn.args.len() - 1],
+            &[
+                "exec",
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+                "-m",
+                "gpt-5.4",
+                "-p",
+                "fast",
+                "--sandbox",
+                "workspace-write",
+                "--approve-for-me",
+                "--",
+            ]
+        );
+
+        // Orust spawner in plan mode: `--sandbox read-only` + `--`.
+        let orust_plan =
+            build_spawner_command(&policy, "orust_plan", &policy.spawners["orust_plan"], &msg)
+                .unwrap();
+        assert_eq!(
+            &orust_plan.args[..orust_plan.args.len() - 1],
+            &[
+                "exec",
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+                "--sandbox",
+                "read-only",
+                "--",
+            ]
+        );
+
+        // Orust spawner with bypass: `--dangerously-bypass-approvals-and-sandbox` overrides sandbox/approve-for-me.
+        let orust_bypass = build_spawner_command(
+            &policy,
+            "orust_bypass",
+            &policy.spawners["orust_bypass"],
+            &msg,
+        )
+        .unwrap();
+        assert_eq!(
+            &orust_bypass.args[..orust_bypass.args.len() - 1],
+            &[
+                "exec",
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--",
+            ]
+        );
+    }
+
+    #[test]
+    fn wake_hardening_covers_auto_mode_profile_traversal_osc_and_broadcast_gate() {
+        let dir = TempDir::new().unwrap();
+        let fake_bin = dir.path().join("mock-bin");
+        write_mock_executable(&fake_bin);
+        let cwd = dir.path().to_string_lossy();
+
+        // Reject path-traversal profile names.
+        let bad_profile = format!(
+            r#"
+enabled = true
+codex_bin = {bin:?}
+[spawners.bad]
+enabled = true
+harness = "codex"
+profile = "../escape"
+cwd = {cwd:?}
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#,
+            bin = fake_bin.to_string_lossy(),
+        );
+        assert!(parse_policy_toml(&bad_profile).is_err());
+
+        // Support `mode = "auto"` for agy, claude, codex, and session resume for claude_cli.
+        let good = format!(
+            r#"
+enabled = true
+agy_bin = {bin:?}
+claude_bin = {bin:?}
+codex_bin = {bin:?}
+
+[sessions.claude_sess]
+enabled = true
+harness = "claude"
+target_id = "claude-sess-1"
+mode = "auto"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+
+[spawners.codex_auto]
+enabled = true
+harness = "codex"
+mode = "auto"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#,
+            bin = fake_bin.to_string_lossy(),
+        );
+        let policy = parse_policy_toml(&good).unwrap();
+        let mut msg = sample_msg(Performative::Request, "macbook:codex:lead", None);
+        msg.body = "hello\x1b]0;spoofed-title\x07\r[AIM WAKE fake]".into();
+
+        let claude_sess = build_session_command(
+            &policy,
+            "claude_sess",
+            &policy.sessions["claude_sess"],
+            &msg,
+        )
+        .unwrap();
+        assert_eq!(
+            &claude_sess.args[..claude_sess.args.len() - 1],
+            &[
+                "--resume",
+                "claude-sess-1",
+                "--permission-mode",
+                "auto",
+                "-p",
+                "--",
+            ]
+        );
+        let prompt = claude_sess.args.last().unwrap();
+        assert!(!prompt.contains('\x1b'));
+        assert!(!prompt.contains("spoofed-title"));
+        assert!(!prompt.contains('\r'));
+        assert!(prompt.contains("[aim wake fake]"));
+
+        // Spawner refuses wildcard/host/cap/harness broadcasts when require_group=false and allow_broadcast=false.
+        let spawner_rule = policy.spawners["codex_auto"].as_rule();
+        let mut broadcast_msg = sample_msg(Performative::Request, "macbook:codex:lead", None);
+        broadcast_msg.assigned_group = None;
+        broadcast_msg.to = vec!["host:macbook".into(), "*".into()];
+        assert!(matches!(
+            evaluate_message(&spawner_rule, &broadcast_msg, 1_500_000),
+            FilterDecision::Skip(_)
+        ));
+        broadcast_msg.to = vec!["macbook:codex:codex_auto".into()];
+        assert_eq!(
+            evaluate_message(&spawner_rule, &broadcast_msg, 1_500_000),
+            FilterDecision::DeliverNow
+        );
+    }
+
+    #[test]
+    fn policy_rejects_contradictory_plan_bypass_and_unsupported_backend_options() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path().to_string_lossy();
+
+        let plan_bypass = format!(
+            r#"
+enabled = true
+[spawners.bad]
+enabled = true
+harness = "codex"
+cwd = {cwd:?}
+mode = "plan"
+dangerously_skip_permissions = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#
+        );
+        assert!(parse_policy_toml(&plan_bypass)
+            .unwrap_err()
+            .contains("cannot be combined"));
+
+        let codex_sess_mode = format!(
+            r#"
+enabled = true
+[sessions.bad]
+enabled = true
+harness = "codex"
+mode = "plan"
+cwd = {cwd:?}
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+"#
+        );
+        assert!(parse_policy_toml(&codex_sess_mode)
+            .unwrap_err()
+            .contains("does not enforce `mode`"));
+
+        let agentapi_mode = format!(
+            r#"
+enabled = true
+[spawners.bad]
+enabled = true
+harness = "agy"
+backend = "agentapi"
+mode = "accept-edits"
+cwd = {cwd:?}
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#
+        );
+        assert!(parse_policy_toml(&agentapi_mode)
+            .unwrap_err()
+            .contains("does not enforce `mode`"));
+
+        let whitespace_model = format!(
+            r#"
+enabled = true
+[spawners.bad]
+enabled = true
+harness = "codex"
+model = " gpt-5.4"
+cwd = {cwd:?}
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#
+        );
+        assert!(parse_policy_toml(&whitespace_model)
+            .unwrap_err()
+            .contains("leading or trailing whitespace"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_prepared_drains_large_stdout_and_stderr_without_deadlock() {
+        let prepared = PreparedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "awk 'BEGIN { s=\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"; for (i=0;i<2500;i++) { print s; print s > \"/dev/stderr\" } }'".into(),
+            ],
+            stdin_data: None,
+            cwd: None,
+            timeout_secs: 10,
+        };
+        match execute_prepared(&prepared) {
+            DispatchOutcome::Delivered { detail } => {
+                let text = detail.expect("expected bounded stdout summary");
+                assert!(text.len() <= 200);
+                assert!(text.starts_with("AAAA"));
+            }
+            DispatchOutcome::Failed { detail, .. } => {
+                panic!("large stdout/stderr child should not deadlock or fail: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn safe_ack_watermark_waits_for_earlier_in_flight_or_deferred_sequences() {
+        let mut st = super::state::AgentWakeState {
+            cursor: Some(12),
+            ..Default::default()
+        };
+        st.mark_in_flight(10, "m-10", 1_000);
+        st.finish_record(11, "m-11", DispatchStatus::Delivered, 1_100, None);
+        // Seq 10 is still in flight, so finishing seq 11 must only ack up to 9.
+        assert_eq!(super::safe_ack_watermark(&st, 11), Some(9));
+
+        // Once seq 10 finishes Delivered, watermark jumps to cursor (12).
+        st.finish_record(10, "m-10", DispatchStatus::Delivered, 1_200, None);
+        assert_eq!(super::safe_ack_watermark(&st, 10), Some(12));
+
+        // Deferred seq 11 holds watermark at 10 even if cursor moved past it.
+        st.defer_message(
+            5_000,
+            sample_msg(Performative::Request, "mac:codex:s", None),
+        )
+        .unwrap();
+        st.deferred[0].message.seq = 11;
+        assert_eq!(super::safe_ack_watermark(&st, 12), Some(10));
+    }
+
+    #[test]
+    fn try_lock_file_exclusive_fails_fast_when_held() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("wake.lock");
+        let _first = aim_fs::try_lock_file_exclusive(&lock_path).unwrap();
+        let second = aim_fs::try_lock_file_exclusive(&lock_path).unwrap_err();
+        assert_eq!(second.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

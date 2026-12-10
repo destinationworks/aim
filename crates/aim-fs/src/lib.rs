@@ -107,6 +107,20 @@ pub fn lock_file_exclusive(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens or creates a private lock file and tries to acquire an exclusive OS lock
+/// without blocking. Returns `WouldBlock` immediately if another process holds it.
+pub fn try_lock_file_exclusive(path: &Path) -> io::Result<File> {
+    let file = open_private_rw(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "lock already held",
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 /// Reads an ordinary (non-secret) file without following symlinks on the leaf.
 pub fn read_public_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut file =

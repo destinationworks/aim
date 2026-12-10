@@ -94,7 +94,7 @@ pub enum Command {
     },
     /// Run a stdio MCP server exposing AIM tools to agy, codex, and claude
     Mcp,
-    /// Wake existing agy/claude sessions or auto-spawn new ones from trusted AIM requests
+    /// Wake existing agy/claude/codex/orust sessions or auto-spawn new ones from trusted AIM requests
     Wake(WakeArgs),
 }
 
