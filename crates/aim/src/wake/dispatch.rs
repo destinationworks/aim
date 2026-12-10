@@ -288,8 +288,6 @@ pub fn build_spawner_command(
                         argv.push("read-only".to_string());
                     }
                     Some("accept-edits" | "auto") => {
-                        argv.push("--sandbox".to_string());
-                        argv.push("workspace-write".to_string());
                         argv.push("--approve-for-me".to_string());
                     }
                     Some(other) => {

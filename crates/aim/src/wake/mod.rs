@@ -1496,8 +1496,6 @@ require_group = false
                 "gpt-5.4",
                 "-p",
                 "fast",
-                "--sandbox",
-                "workspace-write",
                 "--approve-for-me",
                 "--",
             ]

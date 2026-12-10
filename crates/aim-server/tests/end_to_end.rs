@@ -2905,7 +2905,7 @@ require_group = false
             let args = e["args"].as_array().unwrap();
             args[0] == "exec"
                 && !args.iter().any(|a| a == "-C")
-                && args.iter().any(|a| a == "--sandbox")
+                && !args.iter().any(|a| a == "--sandbox")
                 && args.iter().any(|a| a == "--approve-for-me")
                 && args[args.len() - 2] == "--"
                 && args
