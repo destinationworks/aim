@@ -1093,10 +1093,7 @@ mod tests {
         evaluate_message, parse_policy_toml, validate_policy, AllowedPerformative, BackendKind,
         FilterDecision, WakePolicyFile,
     };
-    use super::dispatch::{
-        build_session_command, build_spawner_command, execute_prepared, DispatchOutcome,
-        PreparedCommand,
-    };
+    use super::dispatch::{build_session_command, build_spawner_command};
     use super::state::{DispatchStatus, WakeState};
     use aim_proto::wire::Message;
     use aim_proto::Performative;
@@ -1719,6 +1716,7 @@ require_group = false
     #[cfg(unix)]
     #[test]
     fn execute_prepared_drains_large_stdout_and_stderr_without_deadlock() {
+        use super::dispatch::{execute_prepared, DispatchOutcome, PreparedCommand};
         let prepared = PreparedCommand {
             program: "/bin/sh".into(),
             args: vec![
