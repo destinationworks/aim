@@ -223,6 +223,8 @@ pub struct MessageRule<'a> {
     pub is_spawner: bool,
     pub allow_broadcast: bool,
     pub harness: &'a str,
+    pub target_session: &'a str,
+    pub local_host: Option<&'a str>,
     pub trusted_sender_hosts: &'a [String],
     pub allowed_performatives: &'a [AllowedPerformative],
     pub allowed_groups: &'a [String],
@@ -240,11 +242,17 @@ impl SessionPolicy {
         self.timeout_secs.unwrap_or(DEFAULT_SESSION_TIMEOUT_SECS)
     }
 
-    pub fn as_rule(&self) -> MessageRule<'_> {
+    pub fn as_rule<'a>(
+        &'a self,
+        target_session: &'a str,
+        local_host: Option<&'a str>,
+    ) -> MessageRule<'a> {
         MessageRule {
             is_spawner: false,
             allow_broadcast: true,
             harness: &self.harness,
+            target_session,
+            local_host,
             trusted_sender_hosts: &self.trusted_sender_hosts,
             allowed_performatives: &self.allowed_performatives,
             allowed_groups: &self.allowed_groups,
@@ -264,11 +272,17 @@ impl SpawnerPolicy {
         self.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS)
     }
 
-    pub fn as_rule(&self) -> MessageRule<'_> {
+    pub fn as_rule<'a>(
+        &'a self,
+        target_session: &'a str,
+        local_host: Option<&'a str>,
+    ) -> MessageRule<'a> {
         MessageRule {
             is_spawner: true,
             allow_broadcast: self.allow_broadcast,
             harness: &self.harness,
+            target_session,
+            local_host,
             trusted_sender_hosts: &self.trusted_sender_hosts,
             allowed_performatives: &self.allowed_performatives,
             allowed_groups: &self.allowed_groups,
@@ -432,6 +446,16 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             "total configured sessions + spawners cannot exceed {MAX_SESSIONS}"
         ));
     }
+    for (field, bin_path) in [
+        ("agentapi_bin", policy.agentapi_bin.as_deref()),
+        ("agy_bin", policy.agy_bin.as_deref()),
+        ("claude_bin", policy.claude_bin.as_deref()),
+        ("codex_bin", policy.codex_bin.as_deref()),
+    ] {
+        if let Some(path) = bin_path {
+            validate_bin_path(field, path)?;
+        }
+    }
 
     let mut seen_agents = BTreeSet::new();
     for (id, sess) in &policy.sessions {
@@ -474,7 +498,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             validate_safe_cwd(&format!("session '{id}' cwd"), cwd)?;
         }
         if sess.enabled {
-            validate_rule(id, &sess.as_rule(), false)?;
+            validate_rule(id, &sess.as_rule(id, None), false)?;
             if let Some(cwd) = &sess.cwd {
                 if !cwd.is_dir() {
                     return Err(format!(
@@ -545,7 +569,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             ));
         }
         if spawner.enabled {
-            validate_rule(id, &spawner.as_rule(), true)?;
+            validate_rule(id, &spawner.as_rule(id, None), true)?;
             if !spawner.cwd.is_dir() {
                 return Err(format!(
                     "spawner '{id}' cwd {} does not exist or is not a directory",
@@ -720,6 +744,33 @@ fn validate_title_prefix(label: &str, prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_bin_path(field: &str, path: &Path) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{field} must be valid UTF-8"))?;
+    if raw.trim().is_empty() || raw != raw.trim() {
+        return Err(format!(
+            "{field} must be a non-empty absolute path without leading/trailing whitespace"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || aim_proto::names::is_forbidden_unicode(c))
+    {
+        return Err(format!("{field} contains forbidden characters"));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{field} must be an absolute path"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{field} must not contain '..' path segments"));
+    }
+    Ok(())
+}
+
 fn validate_safe_cwd(label: &str, cwd: &Path) -> Result<(), String> {
     let text = cwd.to_string_lossy();
     if text.trim().is_empty() {
@@ -840,14 +891,17 @@ pub fn evaluate_message(
     }
     if rule.is_spawner && !rule.allow_broadcast && msg.assigned_group.is_none() {
         let has_targeted_recipient = msg.to.iter().any(|sel| {
-            !matches!(sel.as_str(), "*")
-                && !sel.starts_with("host:")
-                && !sel.starts_with("harness:")
-                && !sel.starts_with("cap:")
+            matches!(
+                aim_proto::Selector::parse(sel),
+                Ok(aim_proto::Selector::Agent(id))
+                    if id.harness == rule.harness
+                        && id.session == rule.target_session
+                        && rule.local_host.is_none_or(|host| id.host == host)
+            )
         });
         if !has_targeted_recipient {
             return FilterDecision::Skip(
-                "broadcast selector cannot trigger spawner without assigned_group or allow_broadcast = true"
+                "broadcast or indirect selector cannot trigger spawner without assigned_group or allow_broadcast = true"
                     .into(),
             );
         }
