@@ -2683,7 +2683,7 @@ require_group = false
         // A) Trusted QUERY to session main_agy -> wakes via agentapi send-message.
         // B) Trusted REQUEST_VERIFY to group:reviewers -> routed to agy:spawner-review -> spawns agentapi new-conversation.
         // C) Untrusted host win-dev QUERY to main_agy -> skipped!
-        // D) Future scheduled REQUEST to claude:claude-worker (+3s) -> deferred on run2, spawned on run4!
+        // D) Future scheduled REQUEST to claude:claude-worker (+10s) -> deferred on run2, spawned on run4!
         wks.send(&SendRequest {
             agent: "codex:lead".into(),
             to: vec!["macbook:agy:main_agy".into()],
@@ -2741,7 +2741,7 @@ require_group = false
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        let deliver_at_ms = now_epoch_ms + 3_000;
+        let deliver_at_ms = now_epoch_ms + 10_000;
         wks.send(&SendRequest {
             agent: "codex:lead".into(),
             to: vec!["macbook:claude:claude-worker".into()],
