@@ -359,7 +359,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
 
     match cli.command {
         Command::Init(_) | Command::Health | Command::Version(_) | Command::Mcp => unreachable!(),
-        Command::Wake(args) => return wake::run(&client, &args, pretty),
+        Command::Wake(args) => return wake::run(&cfg, &client, &args, pretty),
         Command::Register(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());

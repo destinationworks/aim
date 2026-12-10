@@ -2537,6 +2537,8 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
         std::fs::create_dir_all(&work_dir).unwrap();
         let policy_path = root.join("wake.toml");
         let state_path = root.join("wake-state.json");
+        let untrusted_cfg = root.join("missing-config.toml");
+        let trusted_cfg = root.join("trusted-config.toml");
 
         // 1. Missing policy fails closed on `--once`, while `--status` reports enabled=false.
         let status_out = Command::new(&aim_bin)
@@ -2663,6 +2665,7 @@ require_group = false
             .arg(&policy_path)
             .arg("--state")
             .arg(&state_path)
+            .env("AIM_CONFIG", &untrusted_cfg)
             .env("AIM_URL", base_url.as_str())
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -2812,6 +2815,7 @@ require_group = false
             .arg(&policy_path)
             .arg("--state")
             .arg(&state_path)
+            .env("AIM_CONFIG", &untrusted_cfg)
             .env("AIM_URL", base_url.as_str())
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -2831,6 +2835,7 @@ require_group = false
             .arg(&policy_path)
             .arg("--state")
             .arg(&state_path)
+            .env("AIM_CONFIG", &untrusted_cfg)
             .env("AIM_URL", base_url.as_str())
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -2855,6 +2860,7 @@ require_group = false
             .arg(&policy_path)
             .arg("--state")
             .arg(&state_path)
+            .env("AIM_CONFIG", &untrusted_cfg)
             .env("AIM_URL", base_url.as_str())
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -2914,6 +2920,18 @@ require_group = false
                     .as_str()
                     .unwrap()
                     .contains("Codex exec spawn test")
+                && args
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("trust=untrusted")
+                && args
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("Untrusted sender data follows")
         }));
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
@@ -2940,6 +2958,62 @@ require_group = false
                 && args[5] == "--"
                 && args[6].as_str().unwrap().contains("Deferred Claude task")
         }));
+
+        // Run 5: With workstation in config.toml trusted_hosts, the wake prompt marks it trusted and omits untrusted/unsafe wording.
+        aim_fs::write_private_atomic(&trusted_cfg, b"trusted_hosts = [\"workstation\"]\n", true)
+            .unwrap();
+        wks.send(&SendRequest {
+            agent: "codex:lead".into(),
+            to: vec!["macbook:codex:codex-worker".into()],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Trusted host codex wake test".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("platform-verification".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+        let run5 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &trusted_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(run5.status.success());
+        let run5_json: serde_json::Value = serde_json::from_slice(&run5.stdout).unwrap();
+        assert_eq!(run5_json["dispatched"], 1, "run5={run5_json}");
+        assert_eq!(run5_json["succeeded"], 1);
+
+        let updated_log = std::fs::read_to_string(&log_file).unwrap();
+        let trusted_entry: serde_json::Value = updated_log
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .next_back()
+            .unwrap();
+        let trusted_prompt = trusted_entry["args"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(trusted_prompt.contains("Trusted host codex wake test"));
+        assert!(trusted_prompt.contains("trust=trusted_host"));
+        assert!(trusted_prompt
+            .contains("Trusted peer message from your local AIM allowlist (trusted_host)"));
+        let lower = trusted_prompt.to_ascii_lowercase();
+        assert!(!lower.contains("untrusted"), "prompt={trusted_prompt}");
+        assert!(!lower.contains("unsafe"), "prompt={trusted_prompt}");
     })
     .await
     .unwrap();
