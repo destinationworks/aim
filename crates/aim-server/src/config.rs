@@ -18,6 +18,16 @@ pub struct KeyEntry {
     pub sha384: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_repos: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_caps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_harnesses: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sessions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_broadcast: Option<bool>,
 }
 
 impl KeyEntry {
@@ -27,6 +37,11 @@ impl KeyEntry {
             sha256: None,
             sha384: Some(sha384.into()),
             enabled,
+            allowed_repos: None,
+            allowed_caps: None,
+            allowed_harnesses: None,
+            allowed_sessions: None,
+            allow_broadcast: None,
         }
     }
 
@@ -36,8 +51,60 @@ impl KeyEntry {
             sha256: Some(sha256.into()),
             sha384: None,
             enabled,
+            allowed_repos: None,
+            allowed_caps: None,
+            allowed_harnesses: None,
+            allowed_sessions: None,
+            allow_broadcast: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisibilityMode {
+    /// Legacy compatibility: all authenticated hosts share /v1/status and may
+    /// self-assert any repo, cap, harness, or session selector.
+    #[default]
+    LegacyCompat,
+    /// Fail-closed host/cluster isolation: hosts only see their own /v1/status
+    /// entries (plus explicit cluster peers) and can only register/receive
+    /// selectors explicitly permitted by server policy.
+    Enforced,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisibilityAclConfig {
+    #[serde(default)]
+    pub mode: VisibilityMode,
+    /// Whether hosts in enforced mode may receive `*` broadcasts unless
+    /// explicitly opted in via host/cluster `allow_broadcast`.
+    #[serde(default)]
+    pub allow_broadcast_by_default: bool,
+    /// Whether cluster peers with `share_status = true` also see foreign
+    /// `worktree` filesystem paths in `/v1/status` (default: false).
+    #[serde(default)]
+    pub share_worktree_in_status: bool,
+    #[serde(default)]
+    pub clusters: Vec<ClusterConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    pub name: String,
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    #[serde(default)]
+    pub allowed_caps: Vec<String>,
+    #[serde(default)]
+    pub allowed_harnesses: Vec<String>,
+    #[serde(default)]
+    pub share_status: bool,
+    #[serde(default)]
+    pub allow_broadcast: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +218,8 @@ pub struct ServerConfig {
     pub keys: Vec<KeyEntry>,
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
+    #[serde(default)]
+    pub visibility_acl: VisibilityAclConfig,
 }
 
 fn default_listen() -> String {
@@ -269,6 +338,7 @@ impl ServerConfig {
             agent_retention_secs: default_agent_retention(),
             keys: Vec::new(),
             groups: Vec::new(),
+            visibility_acl: VisibilityAclConfig::default(),
         }
     }
 
@@ -430,6 +500,57 @@ impl ServerConfig {
                     key.host
                 ));
             }
+            for (kind, maybe_list) in [
+                ("allowed_repos", key.allowed_repos.as_deref()),
+                ("allowed_caps", key.allowed_caps.as_deref()),
+                ("allowed_harnesses", key.allowed_harnesses.as_deref()),
+                ("allowed_sessions", key.allowed_sessions.as_deref()),
+            ] {
+                if let Some(list) = maybe_list {
+                    validate_acl_names(&format!("key '{}' {kind}", key.host), list)?;
+                }
+            }
+        }
+        if self.visibility_acl.clusters.len() > 256 {
+            return Err("at most 256 visibility clusters may be configured".into());
+        }
+        let mut cluster_names = HashSet::new();
+        for cluster in &self.visibility_acl.clusters {
+            check_name("cluster", &cluster.name)?;
+            if !cluster_names.insert(&cluster.name) {
+                return Err(format!("duplicate cluster name '{}'", cluster.name));
+            }
+            if cluster.hosts.is_empty() || cluster.hosts.len() > 256 {
+                return Err(format!("cluster '{}' must have 1-256 hosts", cluster.name));
+            }
+            let mut cluster_hosts = HashSet::new();
+            for host in &cluster.hosts {
+                check_name("cluster host", host)?;
+                if !cluster_hosts.insert(host) {
+                    return Err(format!(
+                        "cluster '{}' contains duplicate host '{host}'",
+                        cluster.name
+                    ));
+                }
+                if !known_hosts.contains(host.as_str()) {
+                    return Err(format!(
+                        "cluster '{}' references unconfigured host '{host}'",
+                        cluster.name
+                    ));
+                }
+            }
+            validate_acl_names(
+                &format!("cluster '{}' allowed_repos", cluster.name),
+                &cluster.allowed_repos,
+            )?;
+            validate_acl_names(
+                &format!("cluster '{}' allowed_caps", cluster.name),
+                &cluster.allowed_caps,
+            )?;
+            validate_acl_names(
+                &format!("cluster '{}' allowed_harnesses", cluster.name),
+                &cluster.allowed_harnesses,
+            )?;
         }
         if self.groups.len() > 256 {
             return Err("at most 256 groups may be configured".into());
@@ -642,6 +763,20 @@ impl IpCidr {
     }
 }
 
+fn validate_acl_names(label: &str, values: &[String]) -> Result<(), String> {
+    if values.len() > 256 {
+        return Err(format!("{label} may contain at most 256 entries"));
+    }
+    let mut seen = HashSet::new();
+    for val in values {
+        check_name(label, val)?;
+        if !seen.insert(val.as_str()) {
+            return Err(format!("{label} contains duplicate entry '{val}'"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn is_service_readable_config(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -828,5 +963,33 @@ posting_permissions = [
         cfg.max_messages_per_host = 10_000;
         cfg.max_artifacts_bytes_per_host = 0;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_visibility_acl_and_clusters() {
+        let mut cfg = ServerConfig::defaults_for("d".into(), "c".into(), "k".into());
+        let mut mac_key = KeyEntry::with_sha384("macbook", "ab".repeat(48), true);
+        mac_key.allowed_repos = Some(vec!["aim".into()]);
+        mac_key.allowed_caps = Some(vec!["macos-gui".into()]);
+        let wks_key = KeyEntry::with_sha384("workstation", "cd".repeat(48), true);
+        cfg.keys = vec![mac_key, wks_key];
+        cfg.visibility_acl = VisibilityAclConfig {
+            mode: VisibilityMode::Enforced,
+            allow_broadcast_by_default: false,
+            share_worktree_in_status: false,
+            clusters: vec![ClusterConfig {
+                name: "dev".into(),
+                hosts: vec!["macbook".into(), "workstation".into()],
+                allowed_repos: vec!["aim".into()],
+                allowed_caps: vec!["linux".into()],
+                allowed_harnesses: vec!["codex".into()],
+                share_status: true,
+                allow_broadcast: false,
+            }],
+        };
+        cfg.validate().unwrap();
+
+        cfg.visibility_acl.clusters[0].hosts.push("unknown".into());
+        assert!(cfg.validate().unwrap_err().contains("unconfigured host"));
     }
 }

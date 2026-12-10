@@ -5,8 +5,10 @@ mod messages;
 mod schema;
 mod visibility;
 
-pub use visibility::host_can_view_message;
 use visibility::HostVisibility;
+pub use visibility::{
+    host_can_view_message, host_can_view_message_with_authz, HostAuthzPolicy, SharedHostAuthz,
+};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -57,6 +59,7 @@ pub struct StoreConfig {
     pub max_artifacts_bytes_per_host: u64,
     pub agent_retention_ms: i64,
     pub groups: Vec<GroupConfig>,
+    pub authz: SharedHostAuthz,
 }
 
 impl Default for StoreConfig {
@@ -75,6 +78,7 @@ impl Default for StoreConfig {
             max_artifacts_bytes_per_host: 128 * 1024 * 1024,
             agent_retention_ms: 30 * 24 * 3600 * 1000,
             groups: Vec::new(),
+            authz: SharedHostAuthz::default(),
         }
     }
 }
@@ -243,6 +247,14 @@ pub(super) fn explicit_artifact_refs(payload: Option<&Value>) -> Result<Vec<Stri
 }
 
 impl Store {
+    pub fn authz(&self) -> arc_swap::Guard<Arc<HostAuthzPolicy>> {
+        self.cfg.authz.load()
+    }
+
+    pub fn reload_authz(&self, policy: HostAuthzPolicy) {
+        self.cfg.authz.store(policy);
+    }
+
     pub fn checkpoint_truncate(&self) -> Result<(), StoreError> {
         let db = self
             .conn
