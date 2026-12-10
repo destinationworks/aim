@@ -27,19 +27,23 @@ clap.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
+fips205.workspace = true
+yasna.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
+rustls.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "x509-parser"] }
 time = "0.3"
-x509-parser = "0.16"
+x509-parser.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
 aim = { path = "../aim" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "x509-parser"] }
 tempfile = "3"
 url = "2"

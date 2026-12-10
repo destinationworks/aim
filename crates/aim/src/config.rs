@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use aim_proto::crypto::{open_with_passphrase, CryptoPolicy, SealedBlob};
 use aim_proto::guard::find_secret;
 use aim_proto::names::{check_name, valid_name};
 use aim_proto::AgentId;
@@ -69,6 +70,12 @@ pub struct ConfigFile {
     pub ca_cert: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+    #[serde(default)]
+    pub crypto_policy: CryptoPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
@@ -106,6 +113,9 @@ pub struct ResolvedConfig {
     pub url: Url,
     pub ca_cert: PathBuf,
     pub key_file: PathBuf,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    pub crypto_policy: CryptoPolicy,
     pub default_agent: Option<String>,
     pub caps: Vec<String>,
     pub timeout_secs: u64,
@@ -357,21 +367,50 @@ impl ResolvedConfig {
                 "AIM key_file is not configured (set key_file in config.toml or AIM_KEY_FILE)",
             )?;
 
-        let (default_agent, caps, timeout_secs, trusted_hosts, trusted_agents) = match file_cfg {
+        let (
+            client_cert,
+            client_key,
+            crypto_policy,
+            default_agent,
+            caps,
+            timeout_secs,
+            trusted_hosts,
+            trusted_agents,
+        ) = match file_cfg {
             Some(c) => (
+                c.client_cert.map(|p| resolve_rel(cfg_dir.as_deref(), p)),
+                c.client_key.map(|p| resolve_rel(cfg_dir.as_deref(), p)),
+                c.crypto_policy,
                 c.default_agent,
                 c.caps,
                 c.timeout_secs.unwrap_or(15).clamp(2, 120),
                 c.trusted_hosts,
                 c.trusted_agents,
             ),
-            None => (None, Vec::new(), 15, Vec::new(), Vec::new()),
+            None => (
+                None,
+                None,
+                CryptoPolicy::default(),
+                None,
+                Vec::new(),
+                15,
+                Vec::new(),
+                Vec::new(),
+            ),
         };
+        if client_cert.is_some() != client_key.is_some() {
+            return Err(
+                "client_cert and client_key must both be configured together for mTLS".into(),
+            );
+        }
 
         Ok(Self {
             url,
             ca_cert,
             key_file,
+            client_cert,
+            client_key,
+            crypto_policy,
             default_agent,
             caps,
             timeout_secs,
@@ -381,7 +420,34 @@ impl ResolvedConfig {
     }
 
     pub fn load_key(&self) -> Result<SecretKey, String> {
-        let raw = Zeroizing::new(aim_fs::read_private_string(&self.key_file, 4096)?);
+        let raw = Zeroizing::new(aim_fs::read_private_string(&self.key_file, 16 * 1024)?);
+        let trimmed = raw.trim();
+        let looks_sealed = trimmed.starts_with('{')
+            || self
+                .key_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".sealed"));
+        if looks_sealed {
+            let blob: SealedBlob = serde_json::from_str(trimmed).map_err(|e| {
+                format!(
+                    "key file {} looks like an AES-256-GCM sealed key but failed JSON parsing: {e}",
+                    self.key_file.display()
+                )
+            })?;
+            let passphrase = Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
+                format!(
+                    "key file {} is AES-256-GCM sealed; set AIM_KEY_PASSPHRASE to unlock",
+                    self.key_file.display()
+                )
+            })?);
+            let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
+            let pt_str = Zeroizing::new(
+                String::from_utf8(pt.to_vec())
+                    .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
+            );
+            return SecretKey::from_raw(pt_str);
+        }
         SecretKey::from_raw(raw)
     }
 
@@ -627,6 +693,9 @@ trusted_agents = ["workstation:codex:lead"]
             url: normalize_base_url(valid.url.as_deref().unwrap()).unwrap(),
             ca_cert: PathBuf::from("ca.crt"),
             key_file: PathBuf::from("host.key"),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: CryptoPolicy::default(),
             default_agent: None,
             caps: Vec::new(),
             timeout_secs: 15,

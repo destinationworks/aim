@@ -474,6 +474,8 @@ pub struct ThreadResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArtifactInfo {
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha384: Option<String>,
     pub name: String,
     pub raw_bytes: u64,
     pub br_bytes: u64,

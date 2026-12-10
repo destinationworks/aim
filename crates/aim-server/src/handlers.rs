@@ -657,13 +657,19 @@ async fn get_artifact_handler(
 ) -> Result<Response, ApiError> {
     let as_br = q.encoding.as_deref() == Some("br");
     let store = state.store.clone();
-    let (name, data) = blocking(move || store.get_artifact(&host, &sha256, as_br)).await?;
+    let (name, sha384, data) =
+        blocking(move || store.get_artifact_with_digest(&host, &sha256, as_br)).await?;
 
     let mut resp = Response::new(axum::body::Body::from(data));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Some(sha384) = sha384 {
+        if let Ok(val) = HeaderValue::from_str(&sha384) {
+            resp.headers_mut().insert("X-Aim-Sha384", val);
+        }
+    }
     if as_br {
         resp.headers_mut()
             .insert("X-Aim-Encoding", HeaderValue::from_static("br-q6"));

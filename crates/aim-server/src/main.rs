@@ -1,9 +1,13 @@
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
+use aim_proto::crypto::CryptoPolicy;
 use aim_proto::names::check_name;
-use aim_server::auth::{generate_token, hash_token_hex};
-use aim_server::certs::{init_ca, init_server_cert};
+use aim_server::auth::{generate_token, hash_token_sha384_hex};
+use aim_server::certs::{
+    init_ca_with_alg, init_client_cert, init_server_cert_with_alg, init_trust_manifest,
+    verify_trust_manifest_files, CertAlgorithm,
+};
 use aim_server::config::{KeyEntry, ServerConfig};
 use aim_server::serve_with_config_path;
 use clap::{Args, Parser, Subcommand};
@@ -33,9 +37,15 @@ enum Command {
     InitCa(InitCaArgs),
     /// Issue a server certificate signed by the private CA
     InitCert(InitCertArgs),
+    /// Issue an mTLS client certificate signed by the private CA
+    InitClientCert(InitClientCertArgs),
+    /// Generate a dual-signed (ML-DSA-87 + SLH-DSA FIPS 205) root trust manifest
+    InitTrustManifest(InitTrustManifestArgs),
+    /// Verify a dual-signed (ML-DSA-87 + SLH-DSA FIPS 205) root trust manifest
+    VerifyTrustManifest(VerifyTrustManifestArgs),
     /// Write a default server.toml
     InitConfig(InitConfigArgs),
-    /// Generate a new bearer key for one computer and record its SHA-256 hash in server.toml
+    /// Generate a new bearer key for one computer and record its SHA-384 hash in server.toml
     Keygen(KeygenArgs),
     /// Disable all keys belonging to a host in server.toml
     Revoke {
@@ -63,6 +73,9 @@ struct InitCaArgs {
     cn: String,
     #[arg(long, default_value_t = 3650)]
     days: u32,
+    /// Certificate signature algorithm: ml-dsa-87 (CNSA 2.0 default) or ecdsa-p384
+    #[arg(long, default_value = "ml-dsa-87")]
+    alg: String,
     #[arg(long)]
     force: bool,
 }
@@ -82,8 +95,58 @@ struct InitCertArgs {
     sans: Vec<String>,
     #[arg(long, default_value_t = 398)]
     days: u32,
+    /// Optional explicit algorithm override (defaults to matching the CA)
+    #[arg(long)]
+    alg: Option<String>,
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Args)]
+struct InitClientCertArgs {
+    #[arg(long)]
+    ca_cert: PathBuf,
+    #[arg(long)]
+    ca_key: PathBuf,
+    #[arg(long)]
+    cert: PathBuf,
+    #[arg(long)]
+    key: PathBuf,
+    /// Client host Common Name (e.g. macbook, workstation)
+    #[arg(long)]
+    host: String,
+    #[arg(long, default_value_t = 398)]
+    days: u32,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct InitTrustManifestArgs {
+    #[arg(long)]
+    ca_cert: PathBuf,
+    #[arg(long)]
+    server_cert: Option<PathBuf>,
+    #[arg(long, default_value = "pqc")]
+    crypto_policy: String,
+    #[arg(long)]
+    signing_key: PathBuf,
+    #[arg(long)]
+    public_bundle: PathBuf,
+    #[arg(long)]
+    manifest: PathBuf,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct VerifyTrustManifestArgs {
+    #[arg(long)]
+    manifest: PathBuf,
+    #[arg(long)]
+    public_bundle: PathBuf,
+    #[arg(long)]
+    ca_cert: PathBuf,
 }
 
 #[derive(Args)]
@@ -100,6 +163,10 @@ struct InitConfigArgs {
     tls_cert: PathBuf,
     #[arg(long)]
     tls_key: PathBuf,
+    #[arg(long)]
+    client_ca_cert: Option<PathBuf>,
+    #[arg(long, default_value = "pqc")]
+    crypto_policy: String,
     #[arg(long)]
     force: bool,
 }
@@ -127,29 +194,69 @@ struct HealthUrlArgs {
 
 fn main() {
     let cli = Cli::parse();
-    let res = match cli.command {
+    if let Err(err) = run_cli(cli) {
+        eprintln!("aim-server: error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<(), String> {
+    match cli.command {
         Command::Version => {
             println!("{}", json!(aim_proto::local_build_info(true)));
             Ok(())
         }
         Command::Serve { config } => run_serve(&config),
         Command::InitCa(args) => {
-            init_ca(&args.ca_cert, &args.ca_key, &args.cn, args.days, args.force).map(|()| {
+            let alg = CertAlgorithm::parse(&args.alg)?;
+            init_ca_with_alg(
+                &args.ca_cert,
+                &args.ca_key,
+                &args.cn,
+                args.days,
+                args.force,
+                alg,
+            )
+            .map(|()| {
                 println!(
                     "{}",
                     json!({
                         "ca_cert": args.ca_cert.display().to_string(),
                         "ca_key": args.ca_key.display().to_string(),
+                        "alg": alg.as_str(),
                     })
                 );
             })
         }
-        Command::InitCert(args) => init_server_cert(
+        Command::InitCert(args) => {
+            let alg = args.alg.as_deref().map(CertAlgorithm::parse).transpose()?;
+            init_server_cert_with_alg(
+                &args.ca_cert,
+                &args.ca_key,
+                &args.cert,
+                &args.key,
+                &args.sans,
+                args.days,
+                args.force,
+                alg,
+            )
+            .map(|()| {
+                println!(
+                    "{}",
+                    json!({
+                        "cert": args.cert.display().to_string(),
+                        "key": args.key.display().to_string(),
+                        "sans": args.sans,
+                    })
+                );
+            })
+        }
+        Command::InitClientCert(args) => init_client_cert(
             &args.ca_cert,
             &args.ca_key,
             &args.cert,
             &args.key,
-            &args.sans,
+            &args.host,
             args.days,
             args.force,
         )
@@ -159,20 +266,54 @@ fn main() {
                 json!({
                     "cert": args.cert.display().to_string(),
                     "key": args.key.display().to_string(),
-                    "sans": args.sans,
+                    "host": args.host,
                 })
             );
         }),
+        Command::InitTrustManifest(args) => {
+            let policy = parse_crypto_policy(&args.crypto_policy)?;
+            let (pub_bundle, manifest) = init_trust_manifest(
+                &args.ca_cert,
+                args.server_cert.as_deref(),
+                policy.as_str(),
+                &args.signing_key,
+                &args.public_bundle,
+                &args.manifest,
+                args.force,
+            )?;
+            println!(
+                "{}",
+                json!({
+                    "manifest": args.manifest.display().to_string(),
+                    "public_bundle": args.public_bundle.display().to_string(),
+                    "fingerprint_sha384": pub_bundle.fingerprint_sha384,
+                    "algorithms": manifest.algorithms,
+                })
+            );
+            Ok(())
+        }
+        Command::VerifyTrustManifest(args) => {
+            let payload =
+                verify_trust_manifest_files(&args.manifest, &args.public_bundle, &args.ca_cert)?;
+            println!("{}", json!({ "verified": true, "payload": payload }));
+            Ok(())
+        }
         Command::InitConfig(args) => run_init_config(args),
         Command::Keygen(args) => run_keygen(args),
         Command::Revoke { config, host } => run_revoke(&config, &host),
         Command::ListKeys { config } => run_list_keys(&config),
         Command::HealthUrl(args) => run_health_url(args),
-    };
+    }
+}
 
-    if let Err(err) = res {
-        eprintln!("aim-server: error: {err}");
-        std::process::exit(1);
+fn parse_crypto_policy(raw: &str) -> Result<CryptoPolicy, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pqc" => Ok(CryptoPolicy::Pqc),
+        "cnsa2-strict" | "cnsa2" => Ok(CryptoPolicy::Cnsa2Strict),
+        "legacy-compat" | "compat" => Ok(CryptoPolicy::LegacyCompat),
+        other => Err(format!(
+            "unsupported crypto_policy '{other}' (expected pqc, cnsa2-strict, or legacy-compat)"
+        )),
     }
 }
 
@@ -211,6 +352,8 @@ fn run_init_config(args: InitConfigArgs) -> Result<(), String> {
     let mut cfg = ServerConfig::defaults_for(args.data_dir, args.tls_cert, args.tls_key);
     cfg.listen = args.listen;
     cfg.base_path = aim_server::config::normalize_base_path(&args.base_path)?;
+    cfg.client_ca_cert = args.client_ca_cert;
+    cfg.crypto_policy = parse_crypto_policy(&args.crypto_policy)?;
     cfg.save_atomic(&args.config, args.force)?;
     println!("{}", json!({ "config": args.config.display().to_string() }));
     Ok(())
@@ -248,27 +391,28 @@ fn run_keygen(args: KeygenArgs) -> Result<(), String> {
     };
 
     let token = zeroize::Zeroizing::new(generate_token());
-    let sha256 = hash_token_hex(&token);
+    let sha384 = hash_token_sha384_hex(&token);
 
     // Store the key file first so an output-path failure cannot leave an
     // enabled hash for a token the caller never received.
     let token_line = zeroize::Zeroizing::new(format!("{}\n", *token));
     aim_fs::write_private_atomic(&args.out_key, token_line.as_bytes(), args.force)?;
 
-    cfg.keys.push(KeyEntry {
-        host: args.host.clone(),
-        sha256: sha256.clone(),
-        enabled: true,
-    });
+    cfg.keys.push(KeyEntry::with_sha384(
+        args.host.clone(),
+        sha384.clone(),
+        true,
+    ));
     if let Err(config_error) = cfg.save_atomic(&args.config, true) {
         // Atomic config writes can report an error after rename if syncing
         // the parent directory fails. Keep the output key when its hash
         // was committed, and roll back only when the old config remains.
         let committed = ServerConfig::load(&args.config).is_ok_and(|saved| {
-            saved
-                .keys
-                .iter()
-                .any(|key| key.host == args.host && key.sha256 == sha256 && key.enabled)
+            saved.keys.iter().any(|key| {
+                key.host == args.host
+                    && key.sha384.as_deref() == Some(sha384.as_str())
+                    && key.enabled
+            })
         });
         if !committed {
             let rollback = if let Some(previous) = previous_key.as_ref() {
@@ -291,7 +435,7 @@ fn run_keygen(args: KeygenArgs) -> Result<(), String> {
         "{}",
         json!({
             "host": args.host,
-            "sha256": sha256,
+            "sha384": sha384,
             "key_file": args.out_key.display().to_string(),
             "reload_hint": "send SIGHUP to aim-server or restart to apply changes"
         })
@@ -331,7 +475,16 @@ fn run_list_keys(config_path: &Path) -> Result<(), String> {
     let rows: Vec<_> = cfg
         .keys
         .iter()
-        .map(|k| json!({ "host": k.host, "sha256_prefix": &k.sha256[..12], "enabled": k.enabled }))
+        .map(|k| {
+            let sha384_prefix = k.sha384.as_deref().map(|s| &s[..12]);
+            let sha256_prefix = k.sha256.as_deref().map(|s| &s[..12]);
+            json!({
+                "host": k.host,
+                "sha384_prefix": sha384_prefix,
+                "sha256_prefix": sha256_prefix,
+                "enabled": k.enabled
+            })
+        })
         .collect();
     println!("{}", json!({ "keys": rows }));
     Ok(())

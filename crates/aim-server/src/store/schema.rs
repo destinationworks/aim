@@ -93,6 +93,24 @@ pub(super) fn migrate_artifact_shares(conn: &Connection, now: i64) -> Result<(),
     tx.commit()
 }
 
+fn ensure_artifact_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(artifacts)")
+        .map_err(|e| format!("cannot inspect artifact schema: {e}"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("cannot inspect artifact schema: {e}"))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()
+        .map_err(|e| format!("cannot read artifact schema: {e}"))?;
+    drop(stmt);
+
+    if !columns.contains("sha384") {
+        conn.execute("ALTER TABLE artifacts ADD COLUMN sha384 TEXT", [])
+            .map_err(|e| format!("cannot add artifact sha384 column: {e}"))?;
+    }
+    Ok(())
+}
+
 fn ensure_assignment_columns(conn: &Connection) -> Result<(), String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(messages)")
@@ -324,6 +342,7 @@ impl Store {
                 host TEXT NOT NULL,
                 raw_bytes INTEGER NOT NULL,
                 br_bytes INTEGER NOT NULL,
+                sha384 TEXT,
                 created_ms INTEGER NOT NULL,
                 expires_ms INTEGER NOT NULL
             );
@@ -356,6 +375,7 @@ impl Store {
         )
         .map_err(|e| format!("failed initializing schema: {e}"))?;
         ensure_assignment_columns(&conn)?;
+        ensure_artifact_columns(&conn)?;
         ensure_recipient_index(&conn)?;
 
         // Import legacy artifact ownership once only. Repeating this on each
@@ -592,21 +612,9 @@ mod schema_tests {
         };
         let keyring = crate::auth::KeyRing::from_config(
             &[
-                KeyEntry {
-                    host: "mac".into(),
-                    sha256: "ab".repeat(32),
-                    enabled: true,
-                },
-                KeyEntry {
-                    host: "win".into(),
-                    sha256: "ef".repeat(32),
-                    enabled: true,
-                },
-                KeyEntry {
-                    host: "workstation".into(),
-                    sha256: "cd".repeat(32),
-                    enabled: true,
-                },
+                KeyEntry::with_sha384("mac", "ab".repeat(48), true),
+                KeyEntry::with_sha384("win", "ef".repeat(48), true),
+                KeyEntry::with_sha384("workstation", "cd".repeat(48), true),
             ],
             std::slice::from_ref(&group),
         )
@@ -640,21 +648,9 @@ mod schema_tests {
         keyring
             .reload_config(
                 &[
-                    KeyEntry {
-                        host: "mac".into(),
-                        sha256: "ab".repeat(32),
-                        enabled: true,
-                    },
-                    KeyEntry {
-                        host: "win".into(),
-                        sha256: "ef".repeat(32),
-                        enabled: false,
-                    },
-                    KeyEntry {
-                        host: "workstation".into(),
-                        sha256: "cd".repeat(32),
-                        enabled: true,
-                    },
+                    KeyEntry::with_sha384("mac", "ab".repeat(48), true),
+                    KeyEntry::with_sha384("win", "ef".repeat(48), false),
+                    KeyEntry::with_sha384("workstation", "cd".repeat(48), true),
                 ],
                 std::slice::from_ref(&group),
             )
@@ -1206,16 +1202,8 @@ mod schema_tests {
         }
 
         let keyring = crate::auth::KeyRing::from_entries(&[
-            KeyEntry {
-                host: "mac".into(),
-                sha256: "0".repeat(64),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "wks".into(),
-                sha256: "1".repeat(64),
-                enabled: true,
-            },
+            KeyEntry::with_sha256("mac", "0".repeat(64), true),
+            KeyEntry::with_sha256("wks", "1".repeat(64), true),
         ])
         .unwrap();
         let store = Store::open_with_keyring(&data_dir, StoreConfig::default(), keyring).unwrap();

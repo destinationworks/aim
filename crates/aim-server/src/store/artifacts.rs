@@ -1,5 +1,5 @@
 use aim_proto::address::AgentId;
-use aim_proto::artifact::{compress_q6, decompress_verified};
+use aim_proto::artifact::{compress_q6, decompress_verified_with_sha384};
 use aim_proto::guard::artifact_content_issue;
 use aim_proto::wire::{check_artifact_name, check_sha256, ArtifactInfo};
 use aim_proto::MAX_ARTIFACT_BR_BYTES;
@@ -26,7 +26,8 @@ impl Store {
             )));
         }
 
-        let raw = decompress_verified(compressed_br, sha256).map_err(StoreError::BadRequest)?;
+        let (raw, sha384) = decompress_verified_with_sha384(compressed_br, sha256, None)
+            .map_err(StoreError::BadRequest)?;
         if let Some(rule) = artifact_content_issue(&raw) {
             return Err(StoreError::BadRequest(format!(
                 "artifact rejected by content policy: {rule}"
@@ -95,6 +96,7 @@ impl Store {
         let expires_ms = now.saturating_add(self.cfg.default_message_ttl_ms);
         let info = ArtifactInfo {
             sha256: sha256.to_string(),
+            sha384: Some(sha384.clone()),
             name: name.to_string(),
             raw_bytes: raw.len() as u64,
             br_bytes: canonical_br.len() as u64,
@@ -104,9 +106,10 @@ impl Store {
         };
 
         db.execute(
-            "INSERT INTO artifacts(sha256, name, sender, host, raw_bytes, br_bytes, created_ms, expires_ms)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO artifacts(sha256, sha384, name, sender, host, raw_bytes, br_bytes, created_ms, expires_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(sha256) DO UPDATE SET
+               sha384 = COALESCE(artifacts.sha384, excluded.sha384),
                name = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.name ELSE artifacts.name END,
                sender = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.sender ELSE artifacts.sender END,
                host = CASE WHEN artifacts.expires_ms <= excluded.created_ms THEN excluded.host ELSE artifacts.host END,
@@ -116,6 +119,7 @@ impl Store {
                expires_ms = MAX(artifacts.expires_ms, excluded.expires_ms)",
             params![
                 &info.sha256,
+                &sha384,
                 &info.name,
                 &info.sender,
                 host,
@@ -142,19 +146,29 @@ impl Store {
         sha256: &str,
         as_br: bool,
     ) -> Result<(String, Vec<u8>), StoreError> {
+        let (name, _sha384, data) = self.get_artifact_with_digest(caller_host, sha256, as_br)?;
+        Ok((name, data))
+    }
+
+    pub fn get_artifact_with_digest(
+        &self,
+        caller_host: &str,
+        sha256: &str,
+        as_br: bool,
+    ) -> Result<(String, Option<String>, Vec<u8>), StoreError> {
         check_sha256(sha256).map_err(StoreError::BadRequest)?;
         let now = now_ms();
         let db = self.read_pool.acquire()?;
 
-        let row: Option<String> = db
+        let row: Option<(String, Option<String>)> = db
             .query_row(
-                "SELECT name FROM artifacts WHERE sha256=?1 AND expires_ms > ?2",
+                "SELECT name, sha384 FROM artifacts WHERE sha256=?1 AND expires_ms > ?2",
                 params![sha256, now],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
 
-        let Some(name) = row else {
+        let Some((name, stored_sha384)) = row else {
             return Err(StoreError::NotFound(format!("artifact {sha256} not found")));
         };
 
@@ -202,11 +216,13 @@ impl Store {
         let blob_path = self.artifacts_dir.join(format!("{sha256}.br"));
         let br_bytes = aim_fs::read_private_bytes(&blob_path, MAX_ARTIFACT_BR_BYTES)
             .map_err(|e| StoreError::Internal(format!("missing artifact blob: {e}")))?;
+        let (raw, computed_sha384) =
+            decompress_verified_with_sha384(&br_bytes, sha256, stored_sha384.as_deref())
+                .map_err(StoreError::Internal)?;
         if as_br {
-            Ok((name, br_bytes))
+            Ok((name, Some(computed_sha384), br_bytes))
         } else {
-            let raw = decompress_verified(&br_bytes, sha256).map_err(StoreError::Internal)?;
-            Ok((name, raw))
+            Ok((name, Some(computed_sha384), raw))
         }
     }
 }

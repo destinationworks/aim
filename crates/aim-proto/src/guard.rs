@@ -16,26 +16,57 @@ const RULES: &[(&str, &str)] = &[
         "private key block",
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----",
     ),
-    ("AIM key", r"aim1_[A-Za-z0-9_-]{20,}"),
+    (
+        "AIM key",
+        r"(?:^|[^A-Za-z0-9_-])aim[12]_[A-Za-z0-9_-]{20,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "AIM PQC secret key bundle",
+        r"(?:aim-kem-sec-v1|aim-sig-sec-v1|dk_b64|ml_dsa_87_pkcs8_b64|slh_dsa_sha2_256f_sk_b64)",
+    ),
     (
         "OpenAI/Anthropic-style API key",
-        r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}",
+        r"(?:^|[^A-Za-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,512}(?:$|[^A-Za-z0-9_-])",
     ),
-    ("Stripe restricted key", r"rk_live_[A-Za-z0-9]{16,}"),
+    (
+        "Stripe restricted key",
+        r"(?:^|[^A-Za-z0-9_-])rk_live_[A-Za-z0-9]{16,512}(?:$|[^A-Za-z0-9_-])",
+    ),
     (
         "GitHub token",
-        r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})",
+        r"(?:^|[^A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{30,512}|github_pat_[A-Za-z0-9_]{30,512})(?:$|[^A-Za-z0-9_-])",
     ),
-    ("GitLab token", r"glpat-[A-Za-z0-9_-]{20,}"),
-    ("npm token", r"npm_[A-Za-z0-9]{20,}"),
-    ("PyPI token", r"pypi-[A-Za-z0-9_-]{20,}"),
-    ("HuggingFace token", r"hf_[A-Za-z0-9]{20,}"),
-    ("Slack token", r"xox[abprs]-[A-Za-z0-9-]{10,}"),
-    ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
+    (
+        "GitLab token",
+        r"(?:^|[^A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "npm token",
+        r"(?:^|[^A-Za-z0-9_-])npm_[A-Za-z0-9]{20,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "PyPI token",
+        r"(?:^|[^A-Za-z0-9_-])pypi-[A-Za-z0-9_-]{20,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "HuggingFace token",
+        r"(?:^|[^A-Za-z0-9_-])hf_[A-Za-z0-9]{20,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "Slack token",
+        r"(?:^|[^A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,512}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "AWS access key",
+        r"(?:^|[^A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?:$|[^A-Za-z0-9_-])",
+    ),
+    (
+        "Google API key",
+        r"(?:^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,64}(?:$|[^A-Za-z0-9_-])",
+    ),
     (
         "JSON Web Token",
-        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+        r"(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:$|[^A-Za-z0-9_-])",
     ),
     (
         "bearer or basic credential",
@@ -183,6 +214,9 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----",
             "-----BEGIN PGP PRIVATE KEY BLOCK-----",
             "key is aim1_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+            "key is aim2_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij",
+            r#"{"version":"aim-kem-sec-v1","dk_b64":"abc"}"#,
+            r#"{"version":"aim-sig-sec-v1","ml_dsa_87_pkcs8_b64":"abc","slh_dsa_sha2_256f_sk_b64":"xyz"}"#,
             "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
             "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
             "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
@@ -247,6 +281,68 @@ mod tests {
             artifact_content_issue(&[0x89, b'P', b'N', b'G', 0x00, 0xfe, 0x90, 0x9b]),
             None
         );
+    }
+
+    #[test]
+    fn public_pqc_bundles_and_envelopes_do_not_trip_secret_guard() {
+        let kem_sec = crate::crypto::MlKem1024SecretKeyBundle::generate().unwrap();
+        let kem_pub = kem_sec.public_bundle().unwrap();
+        let ek = kem_pub.encapsulation_key_bytes().unwrap();
+        let env = crate::crypto::seal_envelope_mlkem1024(
+            &ek,
+            b"synthetic non-secret verification message",
+            Some("macbook:agy:s1"),
+            "ctx-1",
+        )
+        .unwrap();
+
+        let kem_pub_json = serde_json::to_string(&kem_pub).unwrap();
+        let env_json = serde_json::to_string(&env).unwrap();
+        assert_eq!(find_secret(&kem_pub_json), None);
+        assert_eq!(find_secret(&env_json), None);
+
+        // Secret bundles MUST trip the guard if someone tries to send them.
+        let kem_sec_json = serde_json::to_string(&kem_sec).unwrap();
+        assert!(find_secret(&kem_sec_json).is_some());
+    }
+
+    #[test]
+    fn pqc_base64url_with_embedded_or_leading_sk_hf_does_not_false_positive() {
+        // Construct deterministic PQC-sized base64url strings containing sk-, hf_, ghp_, aim2_
+        // both embedded mid-string and at index 0 of a 6170+ char signature/manifest.
+        let embedded = format!(
+            "{}sk-proj-abcdefghijklmnopqrstuvwxyz012345{}hf_abcdefghijklmnopqrstuvwxyz012345{}",
+            "A".repeat(100),
+            "B".repeat(100),
+            "C".repeat(6000)
+        );
+        let leading = format!(
+            "sk-proj-abcdefghijklmnopqrstuvwxyz012345{}",
+            "D".repeat(600)
+        );
+        let leading_hf = format!("hf_abcdefghijklmnopqrstuvwxyz012345{}", "E".repeat(600));
+        let manifest_like = serde_json::json!({
+            "version": "aim-manifest-v1",
+            "domain": "aim-message-v1",
+            "ml_dsa_87_sig_b64": embedded,
+            "slh_dsa_sha2_256f_sig_b64": leading,
+            "kem_ciphertext_b64": leading_hf,
+        });
+        assert!(check_json_value("payload", &manifest_like).is_ok());
+        assert_eq!(
+            artifact_content_issue(manifest_like.to_string().as_bytes()),
+            None
+        );
+
+        // Actual secret tokens in text/JSON MUST still be blocked.
+        for real in [
+            "token: sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+            "hf_abcdefghijklmnopqrstuvwxyz012345",
+            "aim2_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij",
+            r#"{"leaked":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}"#,
+        ] {
+            assert!(find_secret(real).is_some(), "missed real secret: {real}");
+        }
     }
 
     #[test]

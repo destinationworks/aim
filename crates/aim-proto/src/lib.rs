@@ -6,6 +6,7 @@
 
 pub mod address;
 pub mod artifact;
+pub mod crypto;
 pub mod guard;
 pub mod names;
 pub mod performative;
@@ -41,6 +42,12 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     "write_rate_limit",
     "mcp_artifacts",
     "trusted_peers",
+    "cnsa2_tls",
+    "ml_kem_1024",
+    "ml_dsa_87",
+    "slh_dsa_fips205",
+    "aes_256_gcm",
+    "sha384",
 ];
 
 /// Return build and protocol metadata for this binary.

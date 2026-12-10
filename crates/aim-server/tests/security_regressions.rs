@@ -211,7 +211,8 @@ fn keygen_requires_private_output_and_does_not_mutate_config_on_output_failure()
         .output()
         .unwrap();
     assert!(!result.status.success(), "keygen must require --out-key");
-    assert!(!String::from_utf8_lossy(&result.stdout).contains("aim1_"));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(!stdout.contains("aim1_") && !stdout.contains("aim2_"));
     assert_eq!(std::fs::read(&config).unwrap(), original);
     let key = dir.path().join("existing.key");
     aim_fs::write_private_atomic(&key, b"existing", false).unwrap();
