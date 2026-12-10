@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aim_proto::crypto::{tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy};
+use aim_proto::crypto::{
+    tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy, PolicyClientCertVerifier,
+};
 use axum_server::tls_rustls::RustlsConfig;
 
 use crate::auth::{AuthRateLimiter, AuthState, KeyRing};
@@ -54,12 +56,12 @@ pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Rustls
     load_tls_config_with_policy(cert_path, key_path, None, CryptoPolicy::Pqc).await
 }
 
-pub async fn load_tls_config_with_policy(
+pub fn build_rustls_server_config(
     cert_path: &Path,
     key_path: &Path,
     client_ca_cert: Option<&Path>,
     policy: CryptoPolicy,
-) -> Result<RustlsConfig, String> {
+) -> Result<Arc<rustls::ServerConfig>, String> {
     let provider = Arc::new(tls_crypto_provider(policy));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_bytes = aim_fs::read_trusted_config_bytes(cert_path, 1024 * 1024)?;
@@ -94,7 +96,7 @@ pub async fn load_tls_config_with_policy(
     } else {
         rustls::ALL_VERSIONS
     };
-    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|e| format!("invalid TLS protocol configuration: {e}"))?;
 
@@ -133,11 +135,8 @@ pub async fn load_tls_config_with_policy(
                 )
             })?;
         }
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|e| format!("failed building mTLS client verifier: {e}"))?;
-        builder.with_client_cert_verifier(verifier)
+        let verifier = PolicyClientCertVerifier::new(Arc::new(roots), policy)?;
+        builder.with_client_cert_verifier(Arc::new(verifier))
     } else {
         builder.with_no_client_auth()
     };
@@ -146,7 +145,17 @@ pub async fn load_tls_config_with_policy(
         .with_single_cert(certs, key)
         .map_err(|e| format!("invalid TLS cert/key pair: {e}"))?;
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(RustlsConfig::from_config(Arc::new(tls_cfg)))
+    Ok(Arc::new(tls_cfg))
+}
+
+pub async fn load_tls_config_with_policy(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_cert: Option<&Path>,
+    policy: CryptoPolicy,
+) -> Result<RustlsConfig, String> {
+    let tls_cfg = build_rustls_server_config(cert_path, key_path, client_ca_cert, policy)?;
+    Ok(RustlsConfig::from_config(tls_cfg))
 }
 
 pub async fn serve(cfg: ServerConfig, addr: SocketAddr) -> Result<(), String> {
@@ -198,28 +207,46 @@ pub async fn serve_with_handle(
         }
     });
 
-    // Unix SIGHUP reload
+    // Unix SIGHUP reload (atomically updates TLS config + keyring/policy without split-brain)
     #[cfg(unix)]
     if let Some(cfg_path) = config_path {
         let keyring = state.auth.keyring.clone();
+        let reload_tls = tls.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
             if let Ok(mut sighup) = signal(SignalKind::hangup()) {
                 while sighup.recv().await.is_some() {
                     match ServerConfig::load(&cfg_path) {
                         Ok(new_cfg) => {
-                            match keyring.reload_config_with_policy(
-                                &new_cfg.keys,
-                                &new_cfg.groups,
+                            let tls_res = build_rustls_server_config(
+                                &new_cfg.tls_cert,
+                                &new_cfg.tls_key,
+                                new_cfg.client_ca_cert.as_deref(),
                                 new_cfg.crypto_policy,
-                            ) {
-                                Ok(n) => eprintln!(
-                                    "aim-server: SIGHUP: reloaded {n} keys and {} groups from {}",
-                                    new_cfg.groups.len(),
-                                    cfg_path.display()
-                                ),
+                            );
+                            match tls_res {
+                                Ok(new_tls_cfg) => {
+                                    match keyring.reload_config_with_policy(
+                                        &new_cfg.keys,
+                                        &new_cfg.groups,
+                                        new_cfg.crypto_policy,
+                                    ) {
+                                        Ok(n) => {
+                                            reload_tls.reload_from_config(new_tls_cfg);
+                                            eprintln!(
+                                                "aim-server: SIGHUP: reloaded {n} keys, {} groups, and TLS policy '{}' from {}",
+                                                new_cfg.groups.len(),
+                                                new_cfg.crypto_policy.as_str(),
+                                                cfg_path.display()
+                                            );
+                                        }
+                                        Err(e) => eprintln!(
+                                            "aim-server: SIGHUP: failed reloading keys/groups: {e}"
+                                        ),
+                                    }
+                                }
                                 Err(e) => eprintln!(
-                                    "aim-server: SIGHUP: failed reloading keys/groups: {e}"
+                                    "aim-server: SIGHUP: failed reloading TLS config (keeping existing TLS and auth): {e}"
                                 ),
                             }
                         }

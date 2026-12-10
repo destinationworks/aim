@@ -45,7 +45,7 @@ enum Command {
     VerifyTrustManifest(VerifyTrustManifestArgs),
     /// Write a default server.toml
     InitConfig(InitConfigArgs),
-    /// Generate a new bearer key for one computer and record its SHA-256 hash in server.toml
+    /// Generate a new bearer key for one computer and record its SHA-384 hash in server.toml
     Keygen(KeygenArgs),
     /// Disable all keys belonging to a host in server.toml
     Revoke {

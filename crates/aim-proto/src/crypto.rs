@@ -31,9 +31,13 @@ use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::aws_lc_rs as rustls_aws;
-use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedCipherSuite};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme, SupportedCipherSuite,
+};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -49,6 +53,7 @@ pub const SEALED_KDF_HKDF: &str = "HKDF-SHA384";
 pub const SEALED_KDF_PBKDF2: &str = "PBKDF2-HMAC-SHA384";
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 300_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 5_000_000;
 
 pub const MANIFEST_VERSION: &str = "aim-manifest-v1";
 pub const MANIFEST_CONTEXT: &[u8] = b"aim-manifest-v1";
@@ -76,24 +81,26 @@ const OID_CURVE_P521: &str = "1.3.132.0.35";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CryptoPolicy {
-    /// Fail-closed PQC + AES-256-GCM-SHA384 default:
+    /// Fail-closed PQC + AES-256-GCM-SHA384 policy:
     /// - TLS 1.3 only (no TLS 1.2 downgrade)
     /// - Cipher suite: `TLS_AES_256_GCM_SHA384` only
     /// - Key exchange: `MLKEM1024` (CNSA 2.0) preferred, with `X25519MLKEM768`
     ///   and `SECP256R1MLKEM768` hybrid PQC fallback for v0 clients
     /// - Refuses classical-only KEX (`X25519`, `SECP256R1`, `SECP384R1`)
-    #[default]
     Pqc,
     /// Strict CNSA 2.0 policy:
     /// - TLS 1.3 only
     /// - Cipher suite: `TLS_AES_256_GCM_SHA384` only
     /// - Key exchange: `MLKEM1024` ONLY
     /// - Certificates: requires CNSA 2.0 / 384-bit+ (`ML-DSA-87`, `ECDSA P-384+`,
-    ///   or `RSA-PSS/SHA-384+`)
+    ///   or `RSA >= 3072 PSS-SHA-384+`) on server and mTLS client leaf certs
     /// - Bearer keys: requires `sha384` entries (`sha256`-only legacy entries refused)
     Cnsa2Strict,
-    /// Explicit opt-in legacy compatibility profile (permits classical ECDHE
-    /// and TLS 1.2/1.3 ciphers for legacy clients). Never selected by default.
+    /// Rollout compatibility profile (default when `crypto_policy` is omitted in
+    /// existing configs so live `ai.home` / `curl` / `aim1_` setups upgrade safely).
+    /// Still prioritizes `MLKEM1024` and `TLS_AES_256_GCM_SHA384` first for PQ peers
+    /// while permitting classical ECDHE and TLS 1.2/1.3 ciphers for legacy clients.
+    #[default]
     LegacyCompat,
 }
 
@@ -130,6 +137,35 @@ static PQC_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
 
 static CNSA2_STRICT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[rustls_aws::kx_group::MLKEM1024];
 
+static CNSA2_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[
+        webpki::aws_lc_rs::ML_DSA_87,
+        webpki::aws_lc_rs::ECDSA_P384_SHA384,
+        webpki::aws_lc_rs::ECDSA_P521_SHA512,
+        webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+    ],
+    mapping: &[
+        (SignatureScheme::ML_DSA_87, &[webpki::aws_lc_rs::ML_DSA_87]),
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[webpki::aws_lc_rs::ECDSA_P384_SHA384],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            &[webpki::aws_lc_rs::ECDSA_P521_SHA512],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA384,
+            &[webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA512,
+            &[webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+        ),
+    ],
+};
+
 /// Builds a `rustls::crypto::CryptoProvider` enforcing `policy`.
 pub fn tls_crypto_provider(policy: CryptoPolicy) -> CryptoProvider {
     let mut provider = rustls_aws::default_provider();
@@ -141,6 +177,7 @@ pub fn tls_crypto_provider(policy: CryptoPolicy) -> CryptoProvider {
         CryptoPolicy::Cnsa2Strict => {
             provider.cipher_suites = PQC_CIPHER_SUITES.to_vec();
             provider.kx_groups = CNSA2_STRICT_KX_GROUPS.to_vec();
+            provider.signature_verification_algorithms = CNSA2_SIG_ALGS;
         }
         CryptoPolicy::LegacyCompat => {
             // Keep default provider cipher suites, but still prioritize MLKEM1024 first.
@@ -166,16 +203,12 @@ pub fn validate_cnsa2_certificate_der(der: &[u8]) -> Result<(), String> {
     let (_, cert) =
         X509Certificate::from_der(der).map_err(|e| format!("invalid X.509 DER: {e}"))?;
     let sig_oid = cert.signature_algorithm.algorithm.to_id_string();
-    let allowed_sig = matches!(
+    if sig_oid == OID_RSA_PSS {
+        validate_rsa_pss_params(cert.signature_algorithm.parameters.as_ref())?;
+    } else if !matches!(
         sig_oid.as_str(),
-        OID_ML_DSA_87
-            | OID_ECDSA_SHA384
-            | OID_ECDSA_SHA512
-            | OID_RSA_PSS
-            | OID_RSA_SHA384
-            | OID_RSA_SHA512
-    );
-    if !allowed_sig {
+        OID_ML_DSA_87 | OID_ECDSA_SHA384 | OID_ECDSA_SHA512 | OID_RSA_SHA384 | OID_RSA_SHA512
+    ) {
         return Err(format!(
             "certificate signature algorithm OID {sig_oid} does not meet CNSA 2.0 / 384-bit+ requirements"
         ));
@@ -280,6 +313,142 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
         if self.policy.requires_cnsa2_certs() && !is_cnsa2_scheme(dss.scheme) {
             return Err(rustls::Error::General(format!(
                 "TLS 1.3 handshake signature scheme {:?} violates cnsa2-strict policy",
+                dss.scheme
+            )));
+        }
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        let schemes = self.inner.supported_verify_schemes();
+        if self.policy.requires_cnsa2_certs() {
+            schemes
+                .into_iter()
+                .filter(|s| is_cnsa2_scheme(*s))
+                .collect()
+        } else {
+            schemes
+        }
+    }
+}
+
+fn validate_rsa_pss_params(
+    params: Option<&x509_parser::der_parser::asn1_rs::Any<'_>>,
+) -> Result<(), String> {
+    let any = params.ok_or("RSA-PSS certificate missing RSASSA-PSS-params (defaults to SHA-1)")?;
+    if any.header.tag().0 != 0x10 {
+        return Err("invalid RSASSA-PSS-params DER".into());
+    }
+    let mut rest = any.as_bytes();
+    let mut hash_ok = false;
+    while !rest.is_empty() {
+        let (next, elem) = x509_parser::der_parser::asn1_rs::Any::from_der(rest)
+            .map_err(|e| format!("invalid RSASSA-PSS-params field: {e}"))?;
+        rest = next;
+        if elem.header.is_contextspecific() && elem.header.tag().0 == 0 {
+            let (_, alg) = x509_parser::x509::AlgorithmIdentifier::from_der(elem.as_bytes())
+                .map_err(|e| format!("invalid RSASSA-PSS hashAlgorithm: {e}"))?;
+            let oid = alg.algorithm.to_id_string();
+            if matches!(
+                oid.as_str(),
+                "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
+            ) {
+                hash_ok = true;
+            } else {
+                return Err(format!("RSA-PSS hashAlgorithm OID {oid} is below SHA-384"));
+            }
+        } else if elem.header.is_contextspecific() && elem.header.tag().0 == 1 {
+            let (_, mgf) = x509_parser::x509::AlgorithmIdentifier::from_der(elem.as_bytes())
+                .map_err(|e| format!("invalid RSASSA-PSS maskGenAlgorithm: {e}"))?;
+            if mgf.algorithm.to_id_string() != "1.2.840.113549.1.1.8" {
+                return Err("RSA-PSS maskGenAlgorithm must be MGF1".into());
+            }
+            let mgf_param = mgf
+                .parameters
+                .as_ref()
+                .ok_or("RSA-PSS MGF1 missing hash parameter")?;
+            let (_, inner) = x509_parser::x509::AlgorithmIdentifier::from_der(mgf_param.as_bytes())
+                .map_err(|_| "invalid RSA-PSS MGF1 hash parameter".to_string())?;
+            let oid = inner.algorithm.to_id_string();
+            if !matches!(
+                oid.as_str(),
+                "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
+            ) {
+                return Err(format!("RSA-PSS MGF1 hash OID {oid} is below SHA-384"));
+            }
+        }
+    }
+    if !hash_ok {
+        return Err(
+            "RSA-PSS missing explicit SHA-384/SHA-512 hashAlgorithm (defaults to SHA-1)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Custom `ClientCertVerifier` enforcing CNSA 2.0 leaf/intermediate cert and
+/// TLS 1.3 handshake signature constraints on mTLS connections.
+#[derive(Debug)]
+pub struct PolicyClientCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: CryptoPolicy,
+}
+
+impl PolicyClientCertVerifier {
+    pub fn new(roots: Arc<RootCertStore>, policy: CryptoPolicy) -> Result<Self, String> {
+        let provider = Arc::new(tls_crypto_provider(policy));
+        let inner = WebPkiClientVerifier::builder_with_provider(roots, provider)
+            .build()
+            .map_err(|e| format!("failed building mTLS client verifier: {e}"))?;
+        Ok(Self { inner, policy })
+    }
+}
+
+impl ClientCertVerifier for PolicyClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        if self.policy.requires_cnsa2_certs() {
+            validate_cnsa2_certificate_der(end_entity.as_ref()).map_err(rustls::Error::General)?;
+            for intermediate in intermediates {
+                validate_cnsa2_certificate_der(intermediate.as_ref())
+                    .map_err(rustls::Error::General)?;
+            }
+        }
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if self.policy.requires_tls13_only() {
+            return Err(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::Tls12NotOffered,
+            ));
+        }
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if self.policy.requires_cnsa2_certs() && !is_cnsa2_scheme(dss.scheme) {
+            return Err(rustls::Error::General(format!(
+                "TLS 1.3 mTLS handshake signature scheme {:?} violates cnsa2-strict policy",
                 dss.scheme
             )));
         }
@@ -583,9 +752,9 @@ pub fn open_with_passphrase(
     let iterations = blob
         .iterations
         .ok_or("sealed blob missing PBKDF2 iteration count")?;
-    if iterations < MIN_PBKDF2_ITERATIONS {
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
         return Err(format!(
-            "refusing downgraded PBKDF2 iterations ({iterations} < {MIN_PBKDF2_ITERATIONS})"
+            "refusing out-of-bounds PBKDF2 iterations ({iterations}; expected {MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS})"
         ));
     }
     let expected_tag = sha384_hex(expected_aad);
@@ -1300,6 +1469,31 @@ mod tests {
         let mut weak_iter = pblob.clone();
         weak_iter.iterations = Some(1000);
         assert!(open_with_passphrase(pass, &weak_iter, b"ca.key").is_err());
+
+        let mut dos_iter = pblob.clone();
+        dos_iter.iterations = Some(MAX_PBKDF2_ITERATIONS + 1);
+        assert!(open_with_passphrase(pass, &dos_iter, b"ca.key").is_err());
+    }
+
+    #[test]
+    fn rsa_pss_params_require_sha384_or_sha512() {
+        assert!(validate_rsa_pss_params(None).is_err());
+
+        // RSASSA-PSS-params with [0] hashAlgorithm = SHA-256 (2.16.840.1.101.3.4.2.1) -> rejected
+        let pss_sha256: &[u8] = &[
+            0x30, 0x0f, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x01,
+        ];
+        let (_, any_sha256) = x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha256).unwrap();
+        assert!(validate_rsa_pss_params(Some(&any_sha256)).is_err());
+
+        // RSASSA-PSS-params with [0] hashAlgorithm = SHA-384 (2.16.840.1.101.3.4.2.2) -> accepted
+        let pss_sha384: &[u8] = &[
+            0x30, 0x0f, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02,
+        ];
+        let (_, any_sha384) = x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384).unwrap();
+        assert!(validate_rsa_pss_params(Some(&any_sha384)).is_ok());
     }
 
     #[test]

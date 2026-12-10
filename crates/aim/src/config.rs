@@ -422,22 +422,31 @@ impl ResolvedConfig {
     pub fn load_key(&self) -> Result<SecretKey, String> {
         let raw = Zeroizing::new(aim_fs::read_private_string(&self.key_file, 16 * 1024)?);
         let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            if let Ok(blob) = serde_json::from_str::<SealedBlob>(trimmed) {
-                let passphrase =
-                    Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
-                        format!(
-                            "key file {} is AES-256-GCM sealed; set AIM_KEY_PASSPHRASE to unlock",
-                            self.key_file.display()
-                        )
-                    })?);
-                let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
-                let pt_str = Zeroizing::new(
-                    String::from_utf8(pt.to_vec())
-                        .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
-                );
-                return SecretKey::from_raw(pt_str);
-            }
+        let looks_sealed = trimmed.starts_with('{')
+            || self
+                .key_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".sealed"));
+        if looks_sealed {
+            let blob: SealedBlob = serde_json::from_str(trimmed).map_err(|e| {
+                format!(
+                    "key file {} looks like an AES-256-GCM sealed key but failed JSON parsing: {e}",
+                    self.key_file.display()
+                )
+            })?;
+            let passphrase = Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
+                format!(
+                    "key file {} is AES-256-GCM sealed; set AIM_KEY_PASSPHRASE to unlock",
+                    self.key_file.display()
+                )
+            })?);
+            let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
+            let pt_str = Zeroizing::new(
+                String::from_utf8(pt.to_vec())
+                    .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
+            );
+            return SecretKey::from_raw(pt_str);
         }
         SecretKey::from_raw(raw)
     }

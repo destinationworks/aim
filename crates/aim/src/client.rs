@@ -1,10 +1,14 @@
+use std::fmt;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use std::sync::Arc;
-
 use aim_proto::artifact::{compress_q6, decompress_verified_with_sha384};
-use aim_proto::crypto::{tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy};
+use aim_proto::crypto::{
+    sha384_hex, tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy,
+    PolicyServerCertVerifier,
+};
 use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::{check_name, sanitize_display};
 use aim_proto::wire::{
@@ -19,7 +23,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use ureq::config::Config;
 use ureq::http::Response;
-use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, TcpConnector,
+    Transport, TransportAdapter,
+};
 use ureq::{Agent, Body};
 use url::Url;
 use zeroize::Zeroizing;
@@ -43,6 +51,7 @@ pub struct AimClient {
 pub(crate) struct PreparedArtifact {
     pub name: String,
     pub sha256: String,
+    pub sha384: String,
     pub raw_bytes: u64,
     pub br_bytes: u64,
     compressed_br: Vec<u8>,
@@ -333,10 +342,12 @@ impl AimClient {
         if let Some(rule) = artifact_content_issue(raw) {
             return Err(format!("artifact contains disallowed content ({rule})"));
         }
+        let sha384 = sha384_hex(raw);
         let (sha256, compressed_br) = compress_q6(raw)?;
         Ok(PreparedArtifact {
             name,
             sha256,
+            sha384,
             raw_bytes: raw.len() as u64,
             br_bytes: compressed_br.len() as u64,
             compressed_br,
@@ -365,7 +376,20 @@ impl AimClient {
     }
 
     pub fn get_artifact(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        self.get_artifact_verified(sha256, None)
+    }
+
+    pub fn get_artifact_verified(
+        &self,
+        sha256: &str,
+        expected_sha384: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         check_sha256(sha256)?;
+        if let Some(exp) = expected_sha384 {
+            if exp.len() != 96 || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err("expected sha384 must be 96 lowercase hex characters".into());
+            }
+        }
         let mut url = self.endpoint(&format!("/v1/artifacts/{sha256}"))?;
         url.query_pairs_mut().append_pair("encoding", "br");
         let auth = self.key.bearer_header();
@@ -384,18 +408,30 @@ impl AimClient {
         if status >= 400 {
             return Err(extract_error_message(status, &mut resp));
         }
-        let expected_sha384 = resp
+        let header_sha384 = resp
             .headers()
             .get("X-Aim-Sha384")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        if let Some(exp) = expected_sha384 {
+            let actual_hdr = header_sha384.as_deref().ok_or_else(|| {
+                "server omitted required X-Aim-Sha384 header on verified artifact download"
+                    .to_string()
+            })?;
+            if actual_hdr != exp {
+                return Err(format!(
+                    "artifact X-Aim-Sha384 header mismatch: expected {exp}, got {actual_hdr}"
+                ));
+            }
+        }
         let br = resp
             .body_mut()
             .with_config()
             .limit(MAX_ARTIFACT_BR_BYTES as u64)
             .read_to_vec()
             .map_err(|e| format!("failed reading artifact body: {e}"))?;
-        let (raw, _) = decompress_verified_with_sha384(&br, sha256, expected_sha384.as_deref())?;
+        let sha384_to_check = expected_sha384.or(header_sha384.as_deref());
+        let (raw, _) = decompress_verified_with_sha384(&br, sha256, sha384_to_check)?;
         Ok(raw)
     }
 
@@ -461,7 +497,6 @@ fn build_https_agent(
     }
 
     let mut store = rustls::RootCertStore::empty();
-    let mut certs: Vec<Certificate<'static>> = Vec::with_capacity(raw_certs.len());
     for der in raw_certs {
         if policy.requires_cnsa2_certs() {
             validate_cnsa2_certificate_der(der.as_ref()).map_err(|e| {
@@ -473,18 +508,25 @@ fn build_https_agent(
             })?;
         }
         store
-            .add(der.clone())
+            .add(der)
             .map_err(|e| format!("invalid CA certificate in {}: {e}", ca_cert_path.display()))?;
-        certs.push(Certificate::from_der(der.as_ref()).to_owned());
     }
 
     let provider = Arc::new(tls_crypto_provider(policy));
-    let mut tls_builder = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .root_certs(RootCerts::new_with_certs(&certs));
+    let verifier = Arc::new(PolicyServerCertVerifier::new(Arc::new(store), policy)?);
+    let versions: &[&rustls::SupportedProtocolVersion] = if policy.requires_tls13_only() {
+        &[&rustls::version::TLS13]
+    } else {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    };
 
-    if let Some((cert_path, key_path)) = client_cert {
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("invalid TLS protocol version configuration: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
+
+    let tls_config = if let Some((cert_path, key_path)) = client_cert {
         let cert_pem = aim_fs::read_trusted_config_bytes(cert_path, 1024 * 1024)?;
         let raw_client_certs = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<Vec<_>, _>>()
@@ -495,8 +537,7 @@ fn build_https_agent(
                 cert_path.display()
             ));
         }
-        let mut chain = Vec::with_capacity(raw_client_certs.len());
-        for der in raw_client_certs {
+        for der in &raw_client_certs {
             if policy.requires_cnsa2_certs() {
                 validate_cnsa2_certificate_der(der.as_ref()).map_err(|e| {
                     format!(
@@ -506,28 +547,125 @@ fn build_https_agent(
                     )
                 })?;
             }
-            chain.push(Certificate::from_der(der.as_ref()).to_owned());
         }
         let key_pem = Zeroizing::new(aim_fs::read_private_bytes(key_path, 1024 * 1024)?);
-        let ureq_key = PrivateKey::from_pem(&key_pem)
+        let key_der = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
             .map_err(|e| format!("invalid client key PEM {}: {e}", key_path.display()))?;
-        tls_builder = tls_builder.client_cert(Some(ClientCert::new_with_certs(&chain, ureq_key)));
-    }
-
-    let tls = tls_builder.build();
+        builder
+            .with_client_auth_cert(raw_client_certs, key_der)
+            .map_err(|e| format!("invalid client TLS auth configuration: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
 
     let cfg = Config::builder()
         .https_only(true)
         .max_redirects(0)
         .proxy(None)
         .http_status_as_error(false)
-        .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(timeout))
         .user_agent(concat!("aim/", env!("CARGO_PKG_VERSION")))
         .build();
 
-    Ok(Agent::new_with_config(cfg))
+    let connector =
+        ().chain(TcpConnector::default())
+            .chain(PolicyRustlsConnector {
+                tls_config: Arc::new(tls_config),
+            });
+
+    Ok(Agent::with_parts(
+        cfg,
+        connector,
+        DefaultResolver::default(),
+    ))
+}
+
+struct PolicyRustlsConnector {
+    tls_config: Arc<rustls::ClientConfig>,
+}
+
+impl fmt::Debug for PolicyRustlsConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyRustlsConnector").finish()
+    }
+}
+
+impl<In: Transport> Connector<In> for PolicyRustlsConnector {
+    type Out = Either<In, PolicyRustlsTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else {
+            return Ok(None);
+        };
+        if !details.needs_tls() {
+            return Ok(Some(Either::A(transport)));
+        }
+        let host = details
+            .uri
+            .host()
+            .ok_or(ureq::Error::Tls("Missing host in URI"))?;
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|_| ureq::Error::Tls("Invalid server name"))?;
+        let conn = rustls::ClientConnection::new(self.tls_config.clone(), server_name)
+            .map_err(|e| ureq::Error::Io(std::io::Error::other(e)))?;
+        let adapter = TransportAdapter::new(
+            Box::new(transport) as Box<dyn Transport>,
+            details.current_time.clone(),
+        );
+        let stream = rustls::StreamOwned::new(conn, adapter);
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Either::B(PolicyRustlsTransport { buffers, stream })))
+    }
+}
+
+struct PolicyRustlsTransport {
+    buffers: LazyBuffers,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TransportAdapter>,
+}
+
+impl fmt::Debug for PolicyRustlsTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyRustlsTransport")
+            .field("chained", &self.stream.sock.inner())
+            .finish()
+    }
+}
+
+impl Transport for PolicyRustlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
 }
 
 fn parse_json_response<T: DeserializeOwned>(mut resp: Response<Body>) -> Result<T, String> {

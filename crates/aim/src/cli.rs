@@ -407,7 +407,19 @@ pub fn run(cli: Cli) -> Result<i32, String> {
     if matches!(cli.command, Command::Health) {
         let cfg = ResolvedConfig::load(&overrides);
         let res = match cfg {
-            Ok(c) => AimClient::health_unauth(&c.url, &c.ca_cert, c.timeout_secs)?,
+            Ok(c) => {
+                let mtls = match (&c.client_cert, &c.client_key) {
+                    (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+                    _ => None,
+                };
+                AimClient::health_unauth_with_policy(
+                    &c.url,
+                    &c.ca_cert,
+                    mtls,
+                    c.crypto_policy,
+                    c.timeout_secs,
+                )?
+            }
             Err(err) => {
                 let raw_url = overrides.url.clone().or_else(|| {
                     std::env::var("AIM_URL")
@@ -554,6 +566,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                         json!({
                             "name": artifact.name,
                             "sha256": artifact.sha256,
+                            "sha384": artifact.sha384,
                             "raw_bytes": artifact.raw_bytes,
                             "br_bytes": artifact.br_bytes,
                             "encoding": "br-q6"

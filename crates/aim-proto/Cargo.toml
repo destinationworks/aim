@@ -16,6 +16,7 @@ base64.workspace = true
 fips205.workspace = true
 rand.workspace = true
 rustls.workspace = true
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 subtle.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true

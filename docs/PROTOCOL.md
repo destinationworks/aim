@@ -17,7 +17,7 @@ Based on agent communication languages (KQML, FIPA-ACL), distributed causal orde
    - The host is authenticated by its key. `HARNESS:SESSION` is a client-supplied session name within that host and is not a separate credential.
 3. **Pinned PQC / CNSA 2.0 TLS**:
    - `aim` requires `https://`, refuses redirects (`max_redirects = 0`), disables ambient proxies, and validates the server certificate solely against AIM's configured private CA (`ca.crt`, defaulting to `ML-DSA-87`, with optional `SLH-DSA` FIPS 205 co-signed trust manifests and optional mTLS).
-   - Default `crypto_policy = "pqc"` enforces TLS 1.3 only, `TLS_AES_256_GCM_SHA384` only, and post-quantum KEX (`MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`) with fail-closed anti-downgrade; `cnsa2-strict` enforces `MLKEM1024`-only KEX, CNSA 2.0 certificates, and `sha384` keys.
+   - Fresh installations (`aim init`, `aim-server init-config`, `deploy/install-server.sh`) set `crypto_policy = "pqc"` by default, enforcing TLS 1.3 only, `TLS_AES_256_GCM_SHA384` only, and post-quantum KEX (`MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`) with fail-closed anti-downgrade; `cnsa2-strict` enforces `MLKEM1024`-only KEX, CNSA 2.0 certificates, and `sha384` keys. Existing configurations that omit `crypto_policy` default to `legacy-compat` (preferring `MLKEM1024` for PQ peers while maintaining classical compatibility during staged cutover).
 4. **Typed Performatives & Loop Prevention**:
    - Messages carry a `performative`: `ANNOUNCE`, `QUERY`, `REPLY`, `REQUEST`, `REQUEST_VERIFY`, `ACCEPT`, `REJECT`, `PROGRESS`, `RESULT`, `CANCEL`, `ALERT`, `BLOCKER`, `CONFLICT`.
    - `ANNOUNCE` cannot be answered with `REPLY`.

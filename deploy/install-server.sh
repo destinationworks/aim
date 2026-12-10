@@ -12,6 +12,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SANS=()
 HOSTS=()
 LISTEN="${AIM_LISTEN:-0.0.0.0:11460}"
+CA_ALG="${AIM_CA_ALG:-ml-dsa-87}"
+CRYPTO_POLICY="${AIM_CRYPTO_POLICY:-pqc}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -27,8 +29,16 @@ while [[ $# -gt 0 ]]; do
             LISTEN="$2"
             shift 2
             ;;
+        --alg)
+            CA_ALG="$2"
+            shift 2
+            ;;
+        --crypto-policy)
+            CRYPTO_POLICY="$2"
+            shift 2
+            ;;
         *)
-            echo "Usage: $0 [--san <DNS_OR_IP>]... [--host <HOST_NAME>]... [--listen <ADDR:PORT>]" >&2
+            echo "Usage: $0 [--san <DNS_OR_IP>]... [--host <HOST_NAME>]... [--listen <ADDR:PORT>] [--alg ml-dsa-87|ecdsa-p384] [--crypto-policy pqc|cnsa2-strict|legacy-compat]" >&2
             exit 1
             ;;
     esac
@@ -61,10 +71,11 @@ if sudo test -f /etc/aim/ca.key && ! sudo test -f /etc/aim/ca-private/ca.key; th
 fi
 
 if ! sudo test -f /etc/aim/ca.crt || ! sudo test -f /etc/aim/ca-private/ca.key; then
-    echo "==> Initializing AIM private CA..."
+    echo "==> Initializing AIM private CA ($CA_ALG)..."
     sudo /usr/local/bin/aim-server init-ca \
         --ca-cert /etc/aim/ca.crt \
-        --ca-key /etc/aim/ca-private/ca.key
+        --ca-key /etc/aim/ca-private/ca.key \
+        --alg "$CA_ALG"
     sudo chown root:aim /etc/aim/ca.crt
     sudo chmod 0644 /etc/aim/ca.crt
     sudo chown root:root /etc/aim/ca-private/ca.key
@@ -95,13 +106,14 @@ if sudo test -L /etc/aim/server.toml; then
 fi
 
 if ! sudo test -f /etc/aim/server.toml; then
-    echo "==> Writing /etc/aim/server.toml..."
+    echo "==> Writing /etc/aim/server.toml (crypto_policy=$CRYPTO_POLICY)..."
     sudo /usr/local/bin/aim-server init-config \
         --config /etc/aim/server.toml \
         --listen "$LISTEN" \
         --data-dir /var/lib/aim \
         --tls-cert /etc/aim/server.crt \
-        --tls-key /etc/aim/server.key
+        --tls-key /etc/aim/server.key \
+        --crypto-policy "$CRYPTO_POLICY"
 fi
 
 # Keep the non-secret key-hash configuration readable by the service group,

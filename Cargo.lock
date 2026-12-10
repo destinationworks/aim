@@ -57,6 +57,7 @@ dependencies = [
  "rand",
  "regex",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",

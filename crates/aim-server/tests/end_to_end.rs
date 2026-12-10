@@ -3764,4 +3764,608 @@ fn sealed_host_key_with_aes_256_gcm_loads_cleanly() {
     let loaded = cfg.load_key().unwrap();
     assert_eq!(loaded.as_str(), tok);
     std::env::remove_var("AIM_KEY_PASSPHRASE");
+
+    // Corrupt JSON in a sealed key file must surface explicit JSON error instead of falling back.
+    let corrupt_sealed = root.join("corrupt.key.sealed");
+    aim_fs::write_private_atomic(&corrupt_sealed, b"{not valid json", false).unwrap();
+    let corrupt_cfg = ResolvedConfig {
+        key_file: corrupt_sealed,
+        ..cfg
+    };
+    let err = corrupt_cfg.load_key().unwrap_err();
+    assert!(
+        err.contains("JSON"),
+        "expected explicit sealed JSON error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn cnsa2_strict_rejects_classical_p256_leaf_certs_signed_by_p384_ca() {
+    use aim_proto::crypto::{tls_crypto_provider, CryptoPolicy};
+    use aim_server::certs::{init_ca_with_alg, init_client_cert, CertAlgorithm};
+    use rcgen::{
+        CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+        SanType, PKCS_ECDSA_P256_SHA256,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    init_ca_with_alg(
+        &ca_cert,
+        &ca_key,
+        "Test P384 CA",
+        365,
+        false,
+        CertAlgorithm::EcdsaP384,
+    )
+    .unwrap();
+
+    let srv_p384_cert = root.join("server-p384.crt");
+    let srv_p384_key = root.join("server-p384.key");
+    let cli_p384_cert = root.join("client-p384.crt");
+    let cli_p384_key = root.join("client-p384.key");
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_p384_cert,
+        &srv_p384_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_client_cert(
+        &ca_cert,
+        &ca_key,
+        &cli_p384_cert,
+        &cli_p384_key,
+        "macbook",
+        365,
+        false,
+    )
+    .unwrap();
+
+    // Sign classical P-256 server & client leaf certs using the P-384 CA.
+    let ca_cert_pem = std::fs::read_to_string(&ca_cert).unwrap();
+    let ca_key_pem = std::fs::read_to_string(&ca_key).unwrap();
+    let ca_kp = KeyPair::from_pem(&ca_key_pem).unwrap();
+    let ca_params = CertificateParams::from_ca_cert_pem(&ca_cert_pem).unwrap();
+    let ca_issuer = ca_params.self_signed(&ca_kp).unwrap();
+
+    let mut srv_p256_params = CertificateParams::new(Vec::new()).unwrap();
+    srv_p256_params.is_ca = IsCa::ExplicitNoCa;
+    srv_p256_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    srv_p256_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    srv_p256_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    srv_p256_params.subject_alt_names = vec![
+        SanType::IpAddress("127.0.0.1".parse().unwrap()),
+        SanType::DnsName("localhost".to_string().try_into().unwrap()),
+    ];
+    let srv_p256_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let srv_p256_signed = srv_p256_params
+        .signed_by(&srv_p256_kp, &ca_issuer, &ca_kp)
+        .unwrap();
+    let srv_p256_cert = root.join("server-p256.crt");
+    let srv_p256_key = root.join("server-p256.key");
+    aim_fs::write_public_atomic(&srv_p256_cert, srv_p256_signed.pem().as_bytes(), false).unwrap();
+    aim_fs::write_private_atomic(&srv_p256_key, srv_p256_kp.serialize_pem().as_bytes(), false)
+        .unwrap();
+
+    let mut cli_p256_params = CertificateParams::new(Vec::new()).unwrap();
+    cli_p256_params.is_ca = IsCa::ExplicitNoCa;
+    cli_p256_params
+        .distinguished_name
+        .push(DnType::CommonName, "macbook");
+    cli_p256_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    cli_p256_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cli_p256_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let cli_p256_signed = cli_p256_params
+        .signed_by(&cli_p256_kp, &ca_issuer, &ca_kp)
+        .unwrap();
+    let cli_p256_cert = root.join("client-p256.crt");
+    let cli_p256_key = root.join("client-p256.key");
+    aim_fs::write_public_atomic(&cli_p256_cert, cli_p256_signed.pem().as_bytes(), false).unwrap();
+    aim_fs::write_private_atomic(&cli_p256_key, cli_p256_kp.serialize_pem().as_bytes(), false)
+        .unwrap();
+
+    let tok = generate_token();
+    let mac_key = root.join("mac.key");
+    aim_fs::write_private_atomic(&mac_key, tok.as_bytes(), false).unwrap();
+
+    // Part A: Pqc server presenting P-256 leaf cert -> Pqc client accepts, Cnsa2Strict client rejects.
+    let mut pqc_cfg = ServerConfig::defaults_for(root.join("data-a"), srv_p256_cert, srv_p256_key);
+    pqc_cfg.listen = "127.0.0.1:0".into();
+    pqc_cfg.crypto_policy = CryptoPolicy::Pqc;
+    pqc_cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+    let handle_a = Handle::new();
+    let srv_handle_a = handle_a.clone();
+    let addr_a: SocketAddr = pqc_cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(pqc_cfg, addr_a, srv_handle_a, None).await;
+    });
+    let bound_a = handle_a.listening().await.expect("server A bound");
+    let url_a = Url::parse(&format!("https://127.0.0.1:{}/aim", bound_a.port())).unwrap();
+
+    let ok_pqc = tokio::task::spawn_blocking({
+        let url_a = url_a.clone();
+        let ca_cert = ca_cert.clone();
+        move || AimClient::health_unauth_with_policy(&url_a, &ca_cert, None, CryptoPolicy::Pqc, 5)
+    })
+    .await
+    .unwrap();
+    assert!(ok_pqc.is_ok(), "Pqc client should accept P-256 leaf cert");
+
+    let rejected_cnsa2 = tokio::task::spawn_blocking({
+        let url_a = url_a.clone();
+        let ca_cert = ca_cert.clone();
+        move || {
+            AimClient::health_unauth_with_policy(
+                &url_a,
+                &ca_cert,
+                None,
+                CryptoPolicy::Cnsa2Strict,
+                5,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        rejected_cnsa2.is_err(),
+        "Cnsa2Strict client must reject P-256 server leaf cert signed by P-384 CA"
+    );
+    handle_a.shutdown();
+
+    // Part B: Cnsa2Strict mTLS server with valid P-384 server cert rejects P-256 client leaf cert.
+    let mut strict_srv_cfg =
+        ServerConfig::defaults_for(root.join("data-b"), srv_p384_cert, srv_p384_key);
+    strict_srv_cfg.listen = "127.0.0.1:0".into();
+    strict_srv_cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    strict_srv_cfg.client_ca_cert = Some(ca_cert.clone());
+    strict_srv_cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+    let handle_b = Handle::new();
+    let srv_handle_b = handle_b.clone();
+    let addr_b: SocketAddr = strict_srv_cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(strict_srv_cfg, addr_b, srv_handle_b, None).await;
+    });
+    let bound_b = handle_b.listening().await.expect("server B bound");
+    let url_b = Url::parse(&format!("https://127.0.0.1:{}/aim", bound_b.port())).unwrap();
+
+    // Valid P-384 mTLS client succeeds.
+    let valid_mtls_ok = tokio::task::spawn_blocking({
+        let url_b = url_b.clone();
+        let ca_cert = ca_cert.clone();
+        let cli_p384_cert = cli_p384_cert.clone();
+        let cli_p384_key = cli_p384_key.clone();
+        move || {
+            AimClient::health_unauth_with_policy(
+                &url_b,
+                &ca_cert,
+                Some((&cli_p384_cert, &cli_p384_key)),
+                CryptoPolicy::Cnsa2Strict,
+                5,
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        valid_mtls_ok.is_ok(),
+        "valid P-384 client cert should pass Cnsa2Strict mTLS: {:?}",
+        valid_mtls_ok.err()
+    );
+
+    // Local AimClient rejects P-256 client cert in Cnsa2Strict before connecting.
+    let p256_client_cfg = ResolvedConfig {
+        url: url_b,
+        ca_cert: ca_cert.clone(),
+        key_file: mac_key,
+        client_cert: Some(cli_p256_cert.clone()),
+        client_key: Some(cli_p256_key.clone()),
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    assert!(AimClient::from_config(&p256_client_cfg).is_err());
+
+    // Raw TLS client offering MLKEM1024 + AES-256-GCM-SHA384 + P-256 mTLS client cert must be
+    // rejected by the Cnsa2Strict server's PolicyClientCertVerifier.
+    let server_rejects_p256_client = tokio::task::spawn_blocking(move || {
+        use rustls::pki_types::pem::PemObject;
+        let ca_ders: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&ca_cert)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut store = rustls::RootCertStore::empty();
+        store.add(ca_ders[0].clone()).unwrap();
+
+        let cli_chain: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&cli_p256_cert)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let cli_key = rustls::pki_types::PrivateKeyDer::from_pem_file(&cli_p256_key).unwrap();
+
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            tls_crypto_provider(CryptoPolicy::Pqc),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(store)
+        .with_client_auth_cert(cli_chain, cli_key)
+        .unwrap();
+
+        let mut conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tcp = std::net::TcpStream::connect(bound_b).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+        std::io::Write::write_all(
+            &mut tls_stream,
+            b"GET /aim/v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .and_then(|()| {
+            let mut buf = [0u8; 256];
+            let n = std::io::Read::read(&mut tls_stream, &mut buf)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF after handshake alert",
+                ));
+            }
+            Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+        })
+    })
+    .await
+    .unwrap();
+    assert!(
+        server_rejects_p256_client.is_err(),
+        "Cnsa2Strict mTLS server must reject classical P-256 client cert, got: {:?}",
+        server_rejects_p256_client
+    );
+    handle_b.shutdown();
+}
+
+#[tokio::test]
+async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::auth::hash_token_hex;
+    use aim_server::certs::init_client_cert;
+
+    let aim_bin = aim_binary();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let cli_cert = root.join("client.crt");
+    let cli_key = root.join("client.key");
+    init_ca(&ca_cert, &ca_key, "Test ML-DSA CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_client_cert(
+        &ca_cert, &ca_key, &cli_cert, &cli_key, "macbook", 365, false,
+    )
+    .unwrap();
+
+    let tok = generate_token();
+    let mac_key = root.join("mac.key");
+    aim_fs::write_private_atomic(&mac_key, tok.as_bytes(), false).unwrap();
+
+    // 1. Cnsa2Strict mTLS server + aim CLI `health` reading config.toml (honors crypto_policy + mTLS).
+    let mut strict_cfg =
+        ServerConfig::defaults_for(root.join("data-strict"), srv_cert.clone(), srv_key.clone());
+    strict_cfg.listen = "127.0.0.1:0".into();
+    strict_cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    strict_cfg.client_ca_cert = Some(ca_cert.clone());
+    strict_cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+    let handle_s = Handle::new();
+    let srv_handle_s = handle_s.clone();
+    let addr_s: SocketAddr = strict_cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(strict_cfg, addr_s, srv_handle_s, None).await;
+    });
+    let bound_s = handle_s.listening().await.expect("strict server bound");
+    let url_s = Url::parse(&format!("https://127.0.0.1:{}/aim", bound_s.port())).unwrap();
+
+    let cli_cfg_path = root.join("client.toml");
+    let cli_toml = format!(
+        "url = \"{url_s}\"\nca_cert = \"{}\"\nkey_file = \"{}\"\nclient_cert = \"{}\"\nclient_key = \"{}\"\ncrypto_policy = \"cnsa2-strict\"\n",
+        ca_cert.display(),
+        mac_key.display(),
+        cli_cert.display(),
+        cli_key.display(),
+    );
+    aim_fs::write_private_atomic(&cli_cfg_path, cli_toml.as_bytes(), false).unwrap();
+
+    let health_out = tokio::task::spawn_blocking({
+        let cli_cfg_path = cli_cfg_path.clone();
+        move || {
+            Command::new(&aim_bin)
+                .args(["--config", &cli_cfg_path.display().to_string(), "health"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        health_out.status.success(),
+        "`aim health` failed under cnsa2-strict + mTLS: {}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+    let health_json: serde_json::Value = serde_json::from_slice(&health_out.stdout).unwrap();
+    assert_eq!(health_json["status"], "ok");
+
+    // Verify get_artifact_verified enforces X-Aim-Sha384 match and fails on mismatch.
+    let resolved = ResolvedConfig {
+        url: url_s,
+        ca_cert: ca_cert.clone(),
+        key_file: mac_key.clone(),
+        client_cert: Some(cli_cert),
+        client_key: Some(cli_key),
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 10,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    let client = AimClient::from_config(&resolved).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let raw = b"sha384 verified payload bytes";
+        let expected_384 = aim_proto::crypto::sha384_hex(raw);
+        let art = client.put_artifact("agy:cli", "verify.txt", raw).unwrap();
+        assert_eq!(
+            client
+                .get_artifact_verified(&art.sha256, Some(&expected_384))
+                .unwrap(),
+            raw
+        );
+        let bad_384 = "0".repeat(96);
+        let mismatch = client
+            .get_artifact_verified(&art.sha256, Some(&bad_384))
+            .unwrap_err();
+        assert!(mismatch.contains("X-Aim-Sha384"), "got: {mismatch}");
+    })
+    .await
+    .unwrap();
+    handle_s.shutdown();
+
+    // 2. LegacyCompat omitted-field rollout: ServerConfig omitting `crypto_policy` accepts classical
+    // TLS KEX + legacy `aim1_` SHA-256 keys without breaking existing hosts.
+    let legacy_tok = format!("aim1_{}", "a".repeat(48));
+    let omitted_toml = format!(
+        "listen = \"127.0.0.1:0\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\n[[keys]]\nhost = \"legacyhost\"\nsha256 = \"{}\"\nenabled = true\n",
+        root.join("data-legacy").display(),
+        srv_cert.display(),
+        srv_key.display(),
+        hash_token_hex(&legacy_tok),
+    );
+    let legacy_cfg: ServerConfig = toml::from_str(&omitted_toml).unwrap();
+    assert_eq!(legacy_cfg.crypto_policy, CryptoPolicy::LegacyCompat);
+
+    let handle_l = Handle::new();
+    let srv_handle_l = handle_l.clone();
+    let addr_l: SocketAddr = legacy_cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(legacy_cfg, addr_l, srv_handle_l, None).await;
+    });
+    let bound_l = handle_l.listening().await.expect("legacy server bound");
+
+    let legacy_resp = tokio::task::spawn_blocking(move || {
+        use rustls::pki_types::pem::PemObject;
+        let ca_ders: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&ca_cert)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut store = rustls::RootCertStore::empty();
+        store.add(ca_ders[0].clone()).unwrap();
+        let classical_only_provider = std::sync::Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519,
+                rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+            ],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        let cfg = rustls::ClientConfig::builder_with_provider(classical_only_provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(store)
+            .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tcp = std::net::TcpStream::connect(bound_l).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+        let req = format!(
+            "GET /aim/v1/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {legacy_tok}\r\nConnection: close\r\n\r\n"
+        );
+        std::io::Write::write_all(&mut tls_stream, req.as_bytes()).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut tls_stream, &mut out).unwrap();
+        out
+    })
+    .await
+    .unwrap();
+    assert!(
+        legacy_resp.starts_with("HTTP/1.1 200"),
+        "omitted crypto_policy should allow classical TLS + aim1_ rollout: {legacy_resp}"
+    );
+    handle_l.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_atomically_reloads_tls_and_crypto_policy() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::auth::hash_token_hex;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let srv_bin = PathBuf::from(env!("CARGO_BIN_EXE_aim-server"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    init_ca(&ca_cert, &ca_key, "Test Reload CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    // Reserve an unused loopback port briefly so the child server binds a known address.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let tok_v1 = format!("aim1_{}", "b".repeat(48));
+    let tok_v2 = generate_token();
+    let key_v2 = root.join("v2.key");
+    aim_fs::write_private_atomic(&key_v2, tok_v2.as_bytes(), false).unwrap();
+
+    let cfg_path = root.join("server.toml");
+    let data_dir = root.join("data");
+    let initial_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\ncrypto_policy = \"legacy-compat\"\n\n[[keys]]\nhost = \"macbook\"\nsha256 = \"{}\"\nenabled = true\n",
+        data_dir.display(),
+        srv_cert.display(),
+        srv_key.display(),
+        hash_token_hex(&tok_v1),
+    );
+    aim_fs::write_private_atomic(&cfg_path, initial_toml.as_bytes(), false).unwrap();
+
+    let child = ChildGuard(
+        Command::new(&srv_bin)
+            .args(["serve", "--config", &cfg_path.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let url = Url::parse(&format!("https://{listen_addr}/aim")).unwrap();
+    let ready = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let ca_cert = ca_cert.clone();
+        move || {
+            for _ in 0..50 {
+                if AimClient::health_unauth_with_policy(
+                    &url,
+                    &ca_cert,
+                    None,
+                    CryptoPolicy::LegacyCompat,
+                    2,
+                )
+                .is_ok()
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ready, "aim-server child failed to start listening");
+
+    // Promote server to cnsa2-strict + sha384 key and signal SIGHUP.
+    let updated_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\ncrypto_policy = \"cnsa2-strict\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.display(),
+        srv_cert.display(),
+        srv_key.display(),
+        hash_token_sha384_hex(&tok_v2),
+    );
+    aim_fs::write_private_atomic(&cfg_path, updated_toml.as_bytes(), true).unwrap();
+
+    let pid = child.0.id().to_string();
+    let kill_status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+    assert!(kill_status.success());
+
+    let strict_client = AimClient::from_config(&ResolvedConfig {
+        url: url.clone(),
+        ca_cert: ca_cert.clone(),
+        key_file: key_v2,
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    })
+    .unwrap();
+
+    let reloaded = tokio::task::spawn_blocking(move || {
+        for _ in 0..50 {
+            if let Ok(Some(info)) = strict_client.hub_version() {
+                if info.features.iter().any(|f| f == "cnsa2_tls") {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(
+        reloaded,
+        "SIGHUP did not atomically reload cnsa2-strict TLS + sha384 keyring"
+    );
 }

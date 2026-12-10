@@ -613,6 +613,7 @@ fn execute_tool(
                     refs.push(json!({
                         "name": artifact.name,
                         "sha256": artifact.sha256,
+                        "sha384": artifact.sha384,
                         "raw_bytes": artifact.raw_bytes,
                         "br_bytes": artifact.br_bytes,
                         "encoding": "br-q6"
@@ -725,6 +726,7 @@ fn execute_tool(
                 json!({
                     "name": info.name,
                     "sha256": info.sha256,
+                    "sha384": prepared.sha384,
                     "raw_bytes": info.raw_bytes,
                     "br_bytes": info.br_bytes,
                     "encoding": "br-q6",
@@ -735,9 +737,10 @@ fn execute_tool(
         "aim_artifact_get" => {
             let sha256 = opt_str(args, "sha256")?.ok_or("sha256 is required")?;
             check_sha256(&sha256)?;
+            let expected_sha384 = opt_str(args, "sha384")?;
             let output_path = opt_str(args, "output_path")?;
             let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
-            let raw = client.get_artifact(&sha256)?;
+            let raw = client.get_artifact_verified(&sha256, expected_sha384.as_deref())?;
             if let Some(dest) = output_path {
                 aim_fs::write_private_atomic(Path::new(&dest), &raw, overwrite)?;
                 return Ok((
@@ -971,6 +974,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "sha256": { "type": "string", "description": "64-hex SHA-256 digest of the artifact" },
+                    "sha384": { "type": "string", "description": "Optional 96-hex SHA-384 digest to require and verify against X-Aim-Sha384 and content" },
                     "output_path": { "type": "string", "description": "Local destination path (0600 atomic write). Required for binary data or payloads over 32 KiB." },
                     "overwrite": { "type": "boolean", "description": "Allow overwriting an existing output_path file (default false)" }
                 },
