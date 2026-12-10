@@ -103,10 +103,54 @@ impl WakeState {
     }
 
     pub fn serialized_size_ok(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_STATE_BYTES)
+        serde_json::to_vec_pretty(self).is_ok_and(|bytes| bytes.len() <= MAX_STATE_BYTES)
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    pub fn prune_terminal_records_for_budget(&mut self) -> bool {
+        if self.serialized_size_ok() {
+            return false;
+        }
+        let mut pruned_any = false;
+        while !self.serialized_size_ok() {
+            let candidate = self
+                .agents
+                .iter()
+                .filter_map(|(agent_id, st)| {
+                    let cursor = st.cursor?;
+                    st.records
+                        .iter()
+                        .filter(|(seq, rec)| {
+                            **seq <= cursor && rec.status != DispatchStatus::InFlight
+                        })
+                        .min_by_key(|(seq, rec)| {
+                            let priority = u8::from(rec.status == DispatchStatus::Uncertain);
+                            (priority, rec.updated_ms, **seq)
+                        })
+                        .map(|(seq, rec)| {
+                            (
+                                u8::from(rec.status == DispatchStatus::Uncertain),
+                                rec.updated_ms,
+                                *seq,
+                                agent_id.clone(),
+                            )
+                        })
+                })
+                .min();
+            let Some((_, _, seq, agent_id)) = candidate else {
+                break;
+            };
+            if let Some(st) = self.agents.get_mut(&agent_id) {
+                st.records.remove(&seq);
+                pruned_any = true;
+            } else {
+                break;
+            }
+        }
+        pruned_any
+    }
+
+    pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        let _ = self.prune_terminal_records_for_budget();
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("cannot serialize wake state: {e}"))?;
         if json.len() > MAX_STATE_BYTES {
@@ -123,9 +167,13 @@ impl WakeState {
         self.agents.entry(agent_id.to_string()).or_default()
     }
 
-    pub fn earliest_due_ms(&self) -> Option<i64> {
-        self.agents
-            .values()
+    pub fn earliest_due_ms_for<'a>(
+        &self,
+        target_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<i64> {
+        target_ids
+            .into_iter()
+            .filter_map(|id| self.agents.get(id))
             .flat_map(|a| a.deferred.iter().map(|d| d.deliver_at_ms))
             .min()
     }
@@ -182,16 +230,24 @@ impl AgentWakeState {
             deliver_at_ms,
             message: msg,
         });
-        self.deferred.sort_by_key(|d| d.deliver_at_ms);
+        self.deferred
+            .sort_by_key(|d| (d.deliver_at_ms, d.message.seq));
         Ok(())
     }
 
-    pub fn pop_next_due(&mut self, now_ms: i64) -> Option<Message> {
+    pub fn next_due_at(&self, now_ms: i64) -> Option<i64> {
+        self.deferred
+            .iter()
+            .find(|item| item.deliver_at_ms <= now_ms)
+            .map(|item| item.deliver_at_ms)
+    }
+
+    pub fn pop_next_due_entry(&mut self, now_ms: i64) -> Option<DeferredWake> {
         let idx = self
             .deferred
             .iter()
             .position(|item| item.deliver_at_ms <= now_ms)?;
-        Some(self.deferred.remove(idx).message)
+        Some(self.deferred.remove(idx))
     }
 
     pub fn take_due(&mut self, now_ms: i64) -> Vec<Message> {

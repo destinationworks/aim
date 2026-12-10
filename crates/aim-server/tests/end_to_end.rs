@@ -2470,7 +2470,16 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let escaped: Vec<String> = args
         .iter()
-        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")))
+        .map(|a| {
+            format!(
+                "\"{}\"",
+                a.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t")
+            )
+        })
         .collect();
     let line = format!("{{\"cwd\":\"{}\",\"args\":[{}]}}\n", cwd.replace('\\', "\\\\").replace('"', "\\\""), escaped.join(","));
     let mut f = OpenOptions::new().create(true).append(true).open(log).unwrap();
@@ -2898,8 +2907,10 @@ require_group = false
             let args = e["args"].as_array().unwrap();
             args[0] == "exec"
                 && !args.iter().any(|a| a == "-C")
-                && !args.iter().any(|a| a == "--sandbox")
-                && args.iter().any(|a| a == "--approve-for-me")
+                && !args.iter().any(|a| a == "--approve-for-me")
+                && args
+                    .windows(2)
+                    .any(|w| w[0] == "--sandbox" && w[1] == "workspace-write")
                 && args[args.len() - 2] == "--"
                 && args
                     .last()

@@ -290,17 +290,17 @@ pub fn build_spawner_command(
                         argv.push("--sandbox".to_string());
                         argv.push("read-only".to_string());
                     }
-                    Some("accept-edits" | "auto") => {
+                    Some("accept-edits") | None => {
+                        argv.push("--sandbox".to_string());
+                        argv.push("workspace-write".to_string());
+                    }
+                    Some("auto") => {
                         argv.push("--approve-for-me".to_string());
                     }
                     Some(other) => {
                         return Err(format!(
                             "spawner '{spawner_id}' has unsupported mode `{other}`"
                         ));
-                    }
-                    None => {
-                        argv.push("--sandbox".to_string());
-                        argv.push("workspace-write".to_string());
                     }
                 }
             }
@@ -356,14 +356,21 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
         }
     };
 
-    if let Some(stdin_payload) = &prepared.stdin_data {
-        if let Some(mut child_stdin) = child.stdin.take() {
-            let _ = child_stdin.write_all(stdin_payload.as_bytes());
-        }
-    }
-
     let stdout_rx = spawn_output_drainer(child.stdout.take());
     let stderr_rx = spawn_output_drainer(child.stderr.take());
+    let stdin_rx = match (prepared.stdin_data.as_ref(), child.stdin.take()) {
+        (Some(payload), Some(child_stdin)) => {
+            Some(spawn_stdin_writer(child_stdin, payload.clone()))
+        }
+        (Some(_), None) => {
+            terminate_process_tree(&mut child);
+            return DispatchOutcome::Failed {
+                spawned: true,
+                detail: "failed to attach child stdin pipe".to_string(),
+            };
+        }
+        (None, _) => None,
+    };
 
     let deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
     loop {
@@ -371,7 +378,14 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
             Ok(Some(status)) => {
                 let stdout_buf = recv_bounded_output(stdout_rx);
                 let stderr_buf = recv_bounded_output(stderr_rx);
+                let stdin_result = recv_stdin_result(stdin_rx);
                 if status.success() {
+                    if let Err(stdin_err) = stdin_result {
+                        return DispatchOutcome::Failed {
+                            spawned: true,
+                            detail: sanitize_display(&stdin_err, 220),
+                        };
+                    }
                     let summary = sanitize_display(stdout_buf.trim(), 200);
                     return DispatchOutcome::Delivered {
                         detail: (!summary.is_empty()).then_some(summary),
@@ -401,6 +415,7 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
                     terminate_process_tree(&mut child);
                     let _ = recv_bounded_output(stdout_rx);
                     let _ = recv_bounded_output(stderr_rx);
+                    let _ = recv_stdin_result(stdin_rx);
                     return DispatchOutcome::Failed {
                         spawned: true,
                         detail: format!("dispatch timed out after {}s", prepared.timeout_secs),
@@ -410,12 +425,41 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
             }
             Err(err) => {
                 terminate_process_tree(&mut child);
+                let _ = recv_bounded_output(stdout_rx);
+                let _ = recv_bounded_output(stderr_rx);
+                let _ = recv_stdin_result(stdin_rx);
                 return DispatchOutcome::Failed {
                     spawned: true,
                     detail: sanitize_display(&format!("wait failed: {err}"), 240),
                 };
             }
         }
+    }
+}
+
+fn spawn_stdin_writer(
+    mut stdin: std::process::ChildStdin,
+    payload: String,
+) -> mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("failed to write wake prompt to child stdin: {e}"));
+        drop(stdin);
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn recv_stdin_result(rx: Option<mpsc::Receiver<Result<(), String>>>) -> Result<(), String> {
+    match rx {
+        Some(r) => match r.recv_timeout(PIPE_DRAIN_JOIN_TIMEOUT) {
+            Ok(res) => res,
+            Err(_) => Err("timed out flushing wake prompt to child stdin".to_string()),
+        },
+        None => Ok(()),
     }
 }
 
@@ -430,6 +474,18 @@ fn terminate_process_tree(child: &mut Child) {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -441,9 +497,14 @@ fn recv_bounded_output(rx: Option<mpsc::Receiver<String>>) -> String {
 
 pub fn resolve_executable(explicit: Option<&Path>, program_name: &str) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
-        let resolved = absolutize_path(path);
-        if is_executable_file(&resolved) {
-            return Ok(resolved);
+        if !path.is_absolute() {
+            return Err(format!(
+                "configured `{program_name}` binary must be an absolute path: {}",
+                path.display()
+            ));
+        }
+        if is_executable_file(path) {
+            return Ok(path.to_path_buf());
         }
         return Err(format!(
             "configured `{program_name}` binary does not exist or is not executable: {}",
@@ -464,16 +525,6 @@ pub fn resolve_executable(explicit: Option<&Path>, program_name: &str) -> Result
     Err(format!(
         "cannot locate `{program_name}` executable (configure `{program_name}_bin` in wake.toml or add it to PATH)"
     ))
-}
-
-fn absolutize_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    }
 }
 
 fn has_windows_batch_ext(path: &Path) -> bool {
@@ -576,7 +627,9 @@ fn spawn_output_drainer<R: Read + Send + 'static>(
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(n) => {
                     if captured.len() < MAX_CHILD_OUTPUT_BYTES {
                         let take = n.min(MAX_CHILD_OUTPUT_BYTES - captured.len());
@@ -723,8 +776,66 @@ pub fn format_prompt(
 }
 
 fn neutralize_fence(text: &str) -> String {
-    text.replace("[AIM MESSAGE ", "[aim message ")
-        .replace("[AIM WAKE ", "[aim wake ")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('[') {
+        out.push_str(&rest[..pos]);
+        let candidate = &rest[pos..];
+        if let Some((tag, after_tag_ws_len)) = match_aim_fence_prefix(candidate) {
+            out.push_str("[aim ");
+            out.push_str(tag);
+            out.push(' ');
+            rest = &candidate[after_tag_ws_len..];
+        } else {
+            out.push('[');
+            rest = &candidate[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn match_aim_fence_prefix(s: &str) -> Option<(&'static str, usize)> {
+    let mut idx = 1usize; // skip '['
+    let aim_slice = s.get(idx..)?;
+    let aim_len = "aim".len();
+    let aim_prefix = aim_slice.get(..aim_len)?;
+    if !aim_prefix.eq_ignore_ascii_case("aim") {
+        return None;
+    }
+    idx += aim_len;
+
+    let mut ws1 = 0usize;
+    for ch in s[idx..].chars() {
+        if ch.is_whitespace() {
+            ws1 += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if ws1 == 0 {
+        return None;
+    }
+    idx += ws1;
+
+    let (tag, tag_len) = ["message", "wake"].into_iter().find_map(|kw| {
+        let slice = s.get(idx..idx + kw.len())?;
+        slice.eq_ignore_ascii_case(kw).then_some((kw, kw.len()))
+    })?;
+    idx += tag_len;
+
+    let mut ws2 = 0usize;
+    for ch in s[idx..].chars() {
+        if ch.is_whitespace() {
+            ws2 += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if ws2 == 0 {
+        return None;
+    }
+    Some((tag, idx + ws2))
 }
 
 fn sanitize_multiline(text: &str, max_chars: usize) -> String {
