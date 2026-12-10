@@ -2,6 +2,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use aim_proto::crypto::{
+    open_envelope_mlkem1024, seal_envelope_mlkem1024, seal_with_passphrase, sign_manifest,
+    verify_manifest, CryptoPolicy, DualPublicKeyBundle, DualSecretKeyBundle, EncryptedEnvelope,
+    MlKem1024PublicKeyBundle, MlKem1024SecretKeyBundle, SignedManifest,
+};
+use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::check_name;
 use aim_proto::wire::{
     check_sha256, AckRequest, ClaimRequest, DeregisterRequest, InboxResponse, RegisterRequest,
@@ -96,6 +102,98 @@ pub enum Command {
     Mcp,
     /// Wake existing agy/claude/codex/orust sessions or auto-spawn new ones from trusted AIM requests
     Wake(WakeArgs),
+    /// Post-quantum CNSA 2.0 & SLH-DSA (FIPS 205) envelope/manifest/key-sealing tools
+    Crypto {
+        #[command(subcommand)]
+        action: CryptoCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum CryptoCommand {
+    /// Generate an ML-KEM-1024 keypair for CNSA 2.0 envelope encryption
+    KemKeygen {
+        #[arg(long)]
+        out_sec: PathBuf,
+        #[arg(long)]
+        out_pub: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a lattice-independent ML-DSA-87 + SLH-DSA-SHA2-256f (FIPS 205) signing keypair
+    SignKeygen {
+        #[arg(long)]
+        out_sec: PathBuf,
+        #[arg(long)]
+        out_pub: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Seal a file into an ML-KEM-1024 + HKDF-SHA384 + AES-256-GCM envelope
+    Seal {
+        #[arg(long)]
+        recipient_pub: PathBuf,
+        #[arg(long, name = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        sender: Option<String>,
+        #[arg(long, default_value = "aim-envelope")]
+        context: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open and authenticate an ML-KEM-1024 + AES-256-GCM encrypted envelope
+    Open {
+        #[arg(long)]
+        sec: PathBuf,
+        #[arg(long, name = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        expected_sender: Option<String>,
+        #[arg(long, default_value = "aim-envelope")]
+        context: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Sign a payload with both ML-DSA-87 (FIPS 204) and SLH-DSA-SHA2-256f (FIPS 205)
+    SignManifest {
+        #[arg(long)]
+        sec: PathBuf,
+        #[arg(long, default_value = "aim-artifact-v1")]
+        domain: String,
+        #[arg(long, name = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify a dual-signed (ML-DSA-87 + SLH-DSA FIPS 205) manifest fail-closed
+    VerifyManifest {
+        #[arg(long, name = "pub")]
+        pub_bundle: PathBuf,
+        #[arg(long, default_value = "aim-artifact-v1")]
+        domain: String,
+        #[arg(long, name = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        out_payload: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Encrypt an AIM host bearer key at rest using AES-256-GCM + PBKDF2-HMAC-SHA384 (reads AIM_KEY_PASSPHRASE)
+    SealKey {
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Args)]
@@ -122,6 +220,15 @@ pub struct InitArgs {
     /// Extra capability tags (comma-separated or repeated)
     #[arg(long, value_delimiter = ',')]
     pub cap: Vec<String>,
+    /// Optional mTLS client certificate PEM path
+    #[arg(long)]
+    pub client_cert: Option<PathBuf>,
+    /// Optional mTLS client private key PEM path
+    #[arg(long)]
+    pub client_key: Option<PathBuf>,
+    /// Cryptographic policy: pqc (default), cnsa2-strict, or legacy-compat
+    #[arg(long, default_value = "pqc")]
+    pub crypto_policy: String,
     /// Overwrite an existing config.toml
     #[arg(long)]
     pub force: bool,
@@ -286,6 +393,9 @@ pub fn run(cli: Cli) -> Result<i32, String> {
     if let Command::Init(args) = cli.command {
         return run_init(cli.config.as_deref(), args, pretty);
     }
+    if let Command::Crypto { action } = cli.command {
+        return run_crypto(action, pretty);
+    }
 
     let overrides = Overrides {
         config_path: cli.config,
@@ -358,7 +468,11 @@ pub fn run(cli: Cli) -> Result<i32, String> {
     let agent_arg = cli.agent.as_deref();
 
     match cli.command {
-        Command::Init(_) | Command::Health | Command::Version(_) | Command::Mcp => unreachable!(),
+        Command::Init(_)
+        | Command::Health
+        | Command::Version(_)
+        | Command::Mcp
+        | Command::Crypto { .. } => unreachable!(),
         Command::Wake(args) => return wake::run(&cfg, &client, &args, pretty),
         Command::Register(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
@@ -612,6 +726,30 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         check_name("capability", c)?;
     }
 
+    let crypto_policy = match args.crypto_policy.trim().to_ascii_lowercase().as_str() {
+        "pqc" => CryptoPolicy::Pqc,
+        "cnsa2-strict" | "cnsa2" => CryptoPolicy::Cnsa2Strict,
+        "legacy-compat" | "compat" => CryptoPolicy::LegacyCompat,
+        other => {
+            return Err(format!(
+            "unsupported --crypto-policy '{other}' (expected pqc, cnsa2-strict, or legacy-compat)"
+        ))
+        }
+    };
+
+    let (client_cert, client_key) = match (&args.client_cert, &args.client_key) {
+        (Some(c), Some(k)) => (
+            Some(std::path::absolute(c).map_err(|e| format!("cannot resolve client_cert: {e}"))?),
+            Some(std::path::absolute(k).map_err(|e| format!("cannot resolve client_key: {e}"))?),
+        ),
+        (None, None) => (None, None),
+        _ => {
+            return Err(
+                "--client-cert and --client-key must both be provided together for mTLS".into(),
+            )
+        }
+    };
+
     let caps = if args.cap.is_empty() {
         default_os_caps()
     } else {
@@ -621,6 +759,9 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         url: Some(url.to_string()),
         ca_cert: Some(ca_cert.clone()),
         key_file: Some(key_file.clone()),
+        client_cert,
+        client_key,
+        crypto_policy,
         default_agent: args.default_agent,
         caps,
         timeout_secs: Some(15),
@@ -766,4 +907,195 @@ fn run_watch(
     } else {
         Err(last_err.unwrap_or_else(|| "AIM watch timed out".into()))
     }
+}
+
+fn run_crypto(action: CryptoCommand, pretty: bool) -> Result<i32, String> {
+    match action {
+        CryptoCommand::KemKeygen {
+            out_sec,
+            out_pub,
+            force,
+        } => {
+            let sec = MlKem1024SecretKeyBundle::generate()?;
+            let pub_b = sec.public_bundle()?;
+            let sec_json =
+                Zeroizing::new(serde_json::to_string_pretty(&sec).map_err(|e| e.to_string())?);
+            let pub_json = serde_json::to_string_pretty(&pub_b).map_err(|e| e.to_string())?;
+            aim_fs::write_private_atomic(&out_sec, sec_json.as_bytes(), force)?;
+            aim_fs::write_public_atomic(&out_pub, pub_json.as_bytes(), force)?;
+            print_json(
+                &json!({
+                    "alg": "ML-KEM-1024",
+                    "ek_sha384": pub_b.ek_sha384,
+                    "out_sec": out_sec.display().to_string(),
+                    "out_pub": out_pub.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::SignKeygen {
+            out_sec,
+            out_pub,
+            force,
+        } => {
+            let sec = DualSecretKeyBundle::generate()?;
+            let pub_b = sec.public_bundle()?;
+            let sec_json =
+                Zeroizing::new(serde_json::to_string_pretty(&sec).map_err(|e| e.to_string())?);
+            let pub_json = serde_json::to_string_pretty(&pub_b).map_err(|e| e.to_string())?;
+            aim_fs::write_private_atomic(&out_sec, sec_json.as_bytes(), force)?;
+            aim_fs::write_public_atomic(&out_pub, pub_json.as_bytes(), force)?;
+            print_json(
+                &json!({
+                    "algorithms": ["ML-DSA-87", "SLH-DSA-SHA2-256f"],
+                    "fingerprint_sha384": pub_b.fingerprint_sha384,
+                    "out_sec": out_sec.display().to_string(),
+                    "out_pub": out_pub.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::Seal {
+            recipient_pub,
+            input,
+            out,
+            sender,
+            context,
+            force,
+        } => {
+            let pub_bytes = aim_fs::read_trusted_config_bytes(&recipient_pub, 256 * 1024)?;
+            let pub_b: MlKem1024PublicKeyBundle = serde_json::from_slice(&pub_bytes)
+                .map_err(|e| format!("invalid KEM pub bundle: {e}"))?;
+            let ek = pub_b.encapsulation_key_bytes()?;
+            let pt = aim_fs::read_public_bytes(&input, aim_proto::MAX_ARTIFACT_RAW_BYTES)?;
+            if let Some(rule) = artifact_content_issue(&pt) {
+                return Err(format!(
+                    "input rejected by secret guard before sealing ({rule})"
+                ));
+            }
+            let env = seal_envelope_mlkem1024(&ek, &pt, sender.as_deref(), &context)?;
+            let env_json = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
+            aim_fs::write_public_atomic(&out, env_json.as_bytes(), force)?;
+            print_json(
+                &json!({
+                    "version": env.version,
+                    "kem": env.kem,
+                    "aead": env.aead,
+                    "recipient_ek_sha384": env.recipient_ek_sha384,
+                    "out": out.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::Open {
+            sec,
+            input,
+            out,
+            expected_sender,
+            context,
+            force,
+        } => {
+            let sec_bytes = Zeroizing::new(aim_fs::read_private_bytes(&sec, 256 * 1024)?);
+            let sec_b: MlKem1024SecretKeyBundle = serde_json::from_slice(&sec_bytes)
+                .map_err(|e| format!("invalid KEM sec bundle: {e}"))?;
+            let env_bytes =
+                aim_fs::read_public_bytes(&input, aim_proto::MAX_ARTIFACT_RAW_BYTES * 2)?;
+            let env: EncryptedEnvelope = serde_json::from_slice(&env_bytes)
+                .map_err(|e| format!("invalid envelope JSON: {e}"))?;
+            let pt = open_envelope_mlkem1024(&sec_b, &env, expected_sender.as_deref(), &context)?;
+            aim_fs::write_private_atomic(&out, &pt, force)?;
+            print_json(
+                &json!({
+                    "opened": true,
+                    "bytes": pt.len(),
+                    "out": out.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::SignManifest {
+            sec,
+            domain,
+            input,
+            out,
+            force,
+        } => {
+            let sec_bytes = Zeroizing::new(aim_fs::read_private_bytes(&sec, 256 * 1024)?);
+            let sec_b: DualSecretKeyBundle = serde_json::from_slice(&sec_bytes)
+                .map_err(|e| format!("invalid signing sec bundle: {e}"))?;
+            let payload = aim_fs::read_public_bytes(&input, aim_proto::MAX_ARTIFACT_RAW_BYTES)?;
+            let manifest = sign_manifest(&sec_b, &domain, &payload)?;
+            let man_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            aim_fs::write_public_atomic(&out, man_json.as_bytes(), force)?;
+            print_json(
+                &json!({
+                    "version": manifest.version,
+                    "domain": manifest.domain,
+                    "algorithms": manifest.algorithms,
+                    "payload_sha384": manifest.payload_sha384,
+                    "signer_fingerprint_sha384": manifest.signer_fingerprint_sha384,
+                    "out": out.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::VerifyManifest {
+            pub_bundle,
+            domain,
+            input,
+            out_payload,
+            force,
+        } => {
+            let pub_bytes = aim_fs::read_trusted_config_bytes(&pub_bundle, 256 * 1024)?;
+            let pub_b: DualPublicKeyBundle = serde_json::from_slice(&pub_bytes)
+                .map_err(|e| format!("invalid signing pub bundle: {e}"))?;
+            let man_bytes =
+                aim_fs::read_public_bytes(&input, aim_proto::MAX_ARTIFACT_RAW_BYTES * 2)?;
+            let manifest: SignedManifest = serde_json::from_slice(&man_bytes)
+                .map_err(|e| format!("invalid manifest JSON: {e}"))?;
+            let payload = verify_manifest(&manifest, &pub_b, &domain)?;
+            if let Some(out_path) = &out_payload {
+                aim_fs::write_public_atomic(out_path, &payload, force)?;
+            }
+            print_json(
+                &json!({
+                    "verified": true,
+                    "domain": domain,
+                    "algorithms": manifest.algorithms,
+                    "payload_sha384": manifest.payload_sha384,
+                    "bytes": payload.len(),
+                }),
+                pretty,
+            )?;
+        }
+        CryptoCommand::SealKey {
+            key_file,
+            out,
+            force,
+        } => {
+            let passphrase = Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
+                "set AIM_KEY_PASSPHRASE environment variable to seal a key".to_string()
+            })?);
+            let raw = Zeroizing::new(aim_fs::read_private_string(&key_file, 4096)?);
+            let secret = crate::config::SecretKey::from_raw(raw)?;
+            let blob = seal_with_passphrase(
+                passphrase.as_bytes(),
+                secret.as_str().as_bytes(),
+                b"aim-host-key-v1",
+            )?;
+            let blob_json = serde_json::to_string_pretty(&blob).map_err(|e| e.to_string())?;
+            aim_fs::write_private_atomic(&out, blob_json.as_bytes(), force)?;
+            print_json(
+                &json!({
+                    "sealed": true,
+                    "version": blob.version,
+                    "kdf": blob.kdf,
+                    "aead": blob.aead,
+                    "out": out.display().to_string(),
+                }),
+                pretty,
+            )?;
+        }
+    }
+    Ok(0)
 }

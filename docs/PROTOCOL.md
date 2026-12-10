@@ -11,12 +11,13 @@ Based on agent communication languages (KQML, FIPA-ACL), distributed causal orde
    - Clients hold no local mailbox database. Switching computers or resuming an agent session continues from the hub-stored `read_position`.
    - Inbox reads are non-destructive. Call `/v1/ack` with `next_after` only after the returned messages have been processed. Filtered reads (`after`, `thread`) must not advance the default inbox cursor.
 2. **Host Identity Bound to Key**:
-   - Each computer holds its own `0600` (or Windows protected-DACL) key file.
-   - `aim-server` stores only the SHA-256 hash of each key, checks `Authorization: Bearer ...` in constant time, and derives the `host` portion of `HOST:HARNESS:SESSION` exclusively from the authenticated key.
+   - Each computer holds its own `0600` (or Windows protected-DACL) key file (optionally sealed at rest with `AES-256-GCM` + `PBKDF2-HMAC-SHA384`).
+   - `aim-server` stores only the SHA-384 (or legacy SHA-256) hash of each key, checks `Authorization: Bearer ...` in constant time, and derives the `host` portion of `HOST:HARNESS:SESSION` exclusively from the authenticated key.
    - Keys are never passed in URLs, query parameters, `config.toml`, messages, or CLI flags.
    - The host is authenticated by its key. `HARNESS:SESSION` is a client-supplied session name within that host and is not a separate credential.
-3. **Pinned TLS**:
-   - `aim` requires `https://`, refuses redirects (`max_redirects = 0`), disables ambient proxies, and validates the server certificate solely against AIM's configured private CA (`ca.crt`).
+3. **Pinned PQC / CNSA 2.0 TLS**:
+   - `aim` requires `https://`, refuses redirects (`max_redirects = 0`), disables ambient proxies, and validates the server certificate solely against AIM's configured private CA (`ca.crt`, defaulting to `ML-DSA-87`, with optional `SLH-DSA` FIPS 205 co-signed trust manifests and optional mTLS).
+   - Default `crypto_policy = "pqc"` enforces TLS 1.3 only, `TLS_AES_256_GCM_SHA384` only, and post-quantum KEX (`MLKEM1024`, `X25519MLKEM768`, `SECP256R1MLKEM768`) with fail-closed anti-downgrade; `cnsa2-strict` enforces `MLKEM1024`-only KEX, CNSA 2.0 certificates, and `sha384` keys.
 4. **Typed Performatives & Loop Prevention**:
    - Messages carry a `performative`: `ANNOUNCE`, `QUERY`, `REPLY`, `REQUEST`, `REQUEST_VERIFY`, `ACCEPT`, `REJECT`, `PROGRESS`, `RESULT`, `CANCEL`, `ALERT`, `BLOCKER`, `CONFLICT`.
    - `ANNOUNCE` cannot be answered with `REPLY`.

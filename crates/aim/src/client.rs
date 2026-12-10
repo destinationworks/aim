@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use aim_proto::artifact::{compress_q6, decompress_verified};
+use std::sync::Arc;
+
+use aim_proto::artifact::{compress_q6, decompress_verified_with_sha384};
+use aim_proto::crypto::{tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy};
 use aim_proto::guard::artifact_content_issue;
 use aim_proto::names::{check_name, sanitize_display};
 use aim_proto::wire::{
@@ -16,9 +19,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use ureq::config::Config;
 use ureq::http::Response;
-use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::config::{ResolvedConfig, SecretKey};
 
@@ -47,7 +51,16 @@ pub(crate) struct PreparedArtifact {
 impl AimClient {
     pub fn from_config(cfg: &ResolvedConfig) -> Result<Self, String> {
         let key = cfg.load_key()?;
-        let agent = build_https_agent(&cfg.ca_cert, Duration::from_secs(cfg.timeout_secs))?;
+        let mtls = match (&cfg.client_cert, &cfg.client_key) {
+            (Some(c), Some(k)) => Some((c.as_path(), k.as_path())),
+            _ => None,
+        };
+        let agent = build_https_agent(
+            &cfg.ca_cert,
+            mtls,
+            cfg.crypto_policy,
+            Duration::from_secs(cfg.timeout_secs),
+        )?;
         Ok(Self {
             agent,
             base_url: cfg.url.clone(),
@@ -61,7 +74,22 @@ impl AimClient {
         ca_cert: &Path,
         timeout_secs: u64,
     ) -> Result<HealthResponse, String> {
-        let agent = build_https_agent(ca_cert, Duration::from_secs(timeout_secs))?;
+        Self::health_unauth_with_policy(base_url, ca_cert, None, CryptoPolicy::Pqc, timeout_secs)
+    }
+
+    pub fn health_unauth_with_policy(
+        base_url: &Url,
+        ca_cert: &Path,
+        client_cert: Option<(&Path, &Path)>,
+        policy: CryptoPolicy,
+        timeout_secs: u64,
+    ) -> Result<HealthResponse, String> {
+        let agent = build_https_agent(
+            ca_cert,
+            client_cert,
+            policy,
+            Duration::from_secs(timeout_secs),
+        )?;
         let url = endpoint_url(base_url, "/v1/health")?;
         let resp = agent
             .get(url.as_str())
@@ -356,13 +384,19 @@ impl AimClient {
         if status >= 400 {
             return Err(extract_error_message(status, &mut resp));
         }
+        let expected_sha384 = resp
+            .headers()
+            .get("X-Aim-Sha384")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let br = resp
             .body_mut()
             .with_config()
             .limit(MAX_ARTIFACT_BR_BYTES as u64)
             .read_to_vec()
             .map_err(|e| format!("failed reading artifact body: {e}"))?;
-        decompress_verified(&br, sha256)
+        let (raw, _) = decompress_verified_with_sha384(&br, sha256, expected_sha384.as_deref())?;
+        Ok(raw)
     }
 
     fn endpoint(&self, suffix: &str) -> Result<Url, String> {
@@ -407,7 +441,12 @@ fn endpoint_url(base: &Url, suffix: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn build_https_agent(ca_cert_path: &Path, timeout: Duration) -> Result<Agent, String> {
+fn build_https_agent(
+    ca_cert_path: &Path,
+    client_cert: Option<(&Path, &Path)>,
+    policy: CryptoPolicy,
+    timeout: Duration,
+) -> Result<Agent, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let pem = aim_fs::read_trusted_config_bytes(ca_cert_path, 1024 * 1024)?;
     use rustls::pki_types::pem::PemObject;
@@ -424,16 +463,58 @@ fn build_https_agent(ca_cert_path: &Path, timeout: Duration) -> Result<Agent, St
     let mut store = rustls::RootCertStore::empty();
     let mut certs: Vec<Certificate<'static>> = Vec::with_capacity(raw_certs.len());
     for der in raw_certs {
+        if policy.requires_cnsa2_certs() {
+            validate_cnsa2_certificate_der(der.as_ref()).map_err(|e| {
+                format!(
+                    "CA certificate {} rejected by {} policy: {e}",
+                    ca_cert_path.display(),
+                    policy.as_str()
+                )
+            })?;
+        }
         store
             .add(der.clone())
             .map_err(|e| format!("invalid CA certificate in {}: {e}", ca_cert_path.display()))?;
         certs.push(Certificate::from_der(der.as_ref()).to_owned());
     }
 
-    let tls = TlsConfig::builder()
+    let provider = Arc::new(tls_crypto_provider(policy));
+    let mut tls_builder = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::new_with_certs(&certs))
-        .build();
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(RootCerts::new_with_certs(&certs));
+
+    if let Some((cert_path, key_path)) = client_cert {
+        let cert_pem = aim_fs::read_trusted_config_bytes(cert_path, 1024 * 1024)?;
+        let raw_client_certs = rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid client cert PEM {}: {e}", cert_path.display()))?;
+        if raw_client_certs.is_empty() {
+            return Err(format!(
+                "client cert file {} contains no certificates",
+                cert_path.display()
+            ));
+        }
+        let mut chain = Vec::with_capacity(raw_client_certs.len());
+        for der in raw_client_certs {
+            if policy.requires_cnsa2_certs() {
+                validate_cnsa2_certificate_der(der.as_ref()).map_err(|e| {
+                    format!(
+                        "client certificate {} rejected by {} policy: {e}",
+                        cert_path.display(),
+                        policy.as_str()
+                    )
+                })?;
+            }
+            chain.push(Certificate::from_der(der.as_ref()).to_owned());
+        }
+        let key_pem = Zeroizing::new(aim_fs::read_private_bytes(key_path, 1024 * 1024)?);
+        let ureq_key = PrivateKey::from_pem(&key_pem)
+            .map_err(|e| format!("invalid client key PEM {}: {e}", key_path.display()))?;
+        tls_builder = tls_builder.client_cert(Some(ClientCert::new_with_certs(&chain, ureq_key)));
+    }
+
+    let tls = tls_builder.build();
 
     let cfg = Config::builder()
         .https_only(true)

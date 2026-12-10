@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aim_proto::crypto::{tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy};
 use axum_server::tls_rustls::RustlsConfig;
 
 use crate::auth::{AuthRateLimiter, AuthState, KeyRing};
@@ -30,7 +31,7 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         agent_retention_ms: (cfg.agent_retention_secs as i64) * 1000,
         groups: cfg.groups.clone(),
     };
-    let keyring = KeyRing::from_config(&cfg.keys, &cfg.groups)?;
+    let keyring = KeyRing::from_config_with_policy(&cfg.keys, &cfg.groups, cfg.crypto_policy)?;
     let store = Store::open_with_keyring(&cfg.data_dir, store_cfg, keyring.clone())?;
     let limiter = AuthRateLimiter::new(cfg.auth_failures_per_minute);
     let auth = AuthState { keyring, limiter };
@@ -50,6 +51,16 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
 }
 
 pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<RustlsConfig, String> {
+    load_tls_config_with_policy(cert_path, key_path, None, CryptoPolicy::Pqc).await
+}
+
+pub async fn load_tls_config_with_policy(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_cert: Option<&Path>,
+    policy: CryptoPolicy,
+) -> Result<RustlsConfig, String> {
+    let provider = Arc::new(tls_crypto_provider(policy));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_bytes = aim_fs::read_trusted_config_bytes(cert_path, 1024 * 1024)?;
     let key_bytes = zeroize::Zeroizing::new(aim_fs::read_private_bytes(key_path, 1024 * 1024)?);
@@ -64,10 +75,74 @@ pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Rustls
             cert_path.display()
         ));
     }
+    if policy.requires_cnsa2_certs() {
+        for cert in &certs {
+            validate_cnsa2_certificate_der(cert.as_ref()).map_err(|e| {
+                format!(
+                    "TLS certificate {} rejected by {} policy: {e}",
+                    cert_path.display(),
+                    policy.as_str()
+                )
+            })?;
+        }
+    }
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("invalid TLS private key PEM {}: {e}", key_path.display()))?;
-    let mut tls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if policy.requires_tls13_only() {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::ALL_VERSIONS
+    };
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("invalid TLS protocol configuration: {e}"))?;
+
+    let builder = if let Some(client_ca_path) = client_ca_cert {
+        let ca_bytes = aim_fs::read_trusted_config_bytes(client_ca_path, 1024 * 1024)?;
+        let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(&ca_bytes)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    format!(
+                        "invalid client CA certificate PEM {}: {e}",
+                        client_ca_path.display()
+                    )
+                })?;
+        if ca_certs.is_empty() {
+            return Err(format!(
+                "client CA certificate {} contains no certificates",
+                client_ca_path.display()
+            ));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ca_certs {
+            if policy.requires_cnsa2_certs() {
+                validate_cnsa2_certificate_der(der.as_ref()).map_err(|e| {
+                    format!(
+                        "client CA {} rejected by {} policy: {e}",
+                        client_ca_path.display(),
+                        policy.as_str()
+                    )
+                })?;
+            }
+            roots.add(der).map_err(|e| {
+                format!(
+                    "invalid client CA certificate {}: {e}",
+                    client_ca_path.display()
+                )
+            })?;
+        }
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| format!("failed building mTLS client verifier: {e}"))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let mut tls_cfg = builder
         .with_single_cert(certs, key)
         .map_err(|e| format!("invalid TLS cert/key pair: {e}"))?;
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -94,7 +169,13 @@ pub async fn serve_with_handle(
     handle: axum_server::Handle<SocketAddr>,
     config_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let tls = load_tls_config(&cfg.tls_cert, &cfg.tls_key).await?;
+    let tls = load_tls_config_with_policy(
+        &cfg.tls_cert,
+        &cfg.tls_key,
+        cfg.client_ca_cert.as_deref(),
+        cfg.crypto_policy,
+    )
+    .await?;
     let state = build_hub_state(&cfg)?;
 
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
@@ -127,7 +208,11 @@ pub async fn serve_with_handle(
                 while sighup.recv().await.is_some() {
                     match ServerConfig::load(&cfg_path) {
                         Ok(new_cfg) => {
-                            match keyring.reload_config(&new_cfg.keys, &new_cfg.groups) {
+                            match keyring.reload_config_with_policy(
+                                &new_cfg.keys,
+                                &new_cfg.groups,
+                                new_cfg.crypto_policy,
+                            ) {
                                 Ok(n) => eprintln!(
                                     "aim-server: SIGHUP: reloaded {n} keys and {} groups from {}",
                                     new_cfg.groups.len(),

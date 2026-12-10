@@ -10,7 +10,7 @@ use aim_proto::wire::{
     AckRequest, ClaimRequest, DeregisterRequest, RegisterRequest, ReleaseRequest, SendRequest,
 };
 use aim_proto::{Performative, PROTOCOL};
-use aim_server::auth::{generate_token, hash_token_hex};
+use aim_server::auth::{generate_token, hash_token_sha384_hex};
 use aim_server::certs::{init_ca, init_server_cert};
 use aim_server::config::{
     GroupConfig, GroupMemberConfig, GroupPostingPermission, GroupRole, KeyEntry, ServerConfig,
@@ -44,6 +44,9 @@ impl Harness {
             url: self.base_url.clone(),
             ca_cert: self.ca_cert.clone(),
             key_file: key_file.to_path_buf(),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: aim_proto::crypto::CryptoPolicy::default(),
             default_agent: None,
             caps: vec!["test".into()],
             timeout_secs: 10,
@@ -128,26 +131,10 @@ async fn start_harness_with(
     cfg.listen = "127.0.0.1:0".into();
     cfg.base_path = "/aim".into();
     cfg.keys = vec![
-        KeyEntry {
-            host: "macbook".into(),
-            sha256: hash_token_hex(&mac_tok),
-            enabled: true,
-        },
-        KeyEntry {
-            host: "workstation".into(),
-            sha256: hash_token_hex(&wks_tok),
-            enabled: true,
-        },
-        KeyEntry {
-            host: "win-dev".into(),
-            sha256: hash_token_hex(&win_tok),
-            enabled: true,
-        },
-        KeyEntry {
-            host: "revoked".into(),
-            sha256: hash_token_hex(&dis_tok),
-            enabled: false,
-        },
+        KeyEntry::with_sha384("macbook", hash_token_sha384_hex(&mac_tok), true),
+        KeyEntry::with_sha384("workstation", hash_token_sha384_hex(&wks_tok), true),
+        KeyEntry::with_sha384("win-dev", hash_token_sha384_hex(&win_tok), true),
+        KeyEntry::with_sha384("revoked", hash_token_sha384_hex(&dis_tok), false),
     ];
     cfg.groups = groups;
     tweak(&mut cfg);
@@ -3476,4 +3463,305 @@ async fn write_rate_limiter_enforces_per_host_429_without_blocking_reads_or_othe
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cnsa2_strict_tls_ml_dsa_87_ml_kem_1024_mtls_and_anti_downgrade() {
+    use aim_proto::crypto::{
+        open_envelope_mlkem1024, seal_envelope_mlkem1024, sign_manifest, verify_manifest,
+        CryptoPolicy, DualSecretKeyBundle, MlKem1024SecretKeyBundle,
+    };
+    use aim_server::certs::{init_ca_with_alg, init_client_cert, init_server_cert, CertAlgorithm};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let cli_cert = root.join("client.crt");
+    let cli_key = root.join("client.key");
+
+    // 1. Issue CNSA 2.0 ML-DSA-87 CA, server cert, and mTLS client cert.
+    init_ca_with_alg(
+        &ca_cert,
+        &ca_key,
+        "AIM CNSA2 CA",
+        365,
+        false,
+        CertAlgorithm::MlDsa87,
+    )
+    .unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_client_cert(
+        &ca_cert, &ca_key, &cli_cert, &cli_key, "macbook", 365, false,
+    )
+    .unwrap();
+
+    let mac_tok = generate_token();
+    assert!(mac_tok.starts_with("aim2_"));
+    let mac_key = root.join("macbook.key");
+    aim_fs::write_private_atomic(&mac_key, mac_tok.as_bytes(), false).unwrap();
+
+    let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert, srv_key);
+    cfg.listen = "127.0.0.1:0".into();
+    cfg.base_path = "/aim".into();
+    cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    cfg.client_ca_cert = Some(ca_cert.clone());
+    cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&mac_tok),
+        true,
+    )];
+
+    let handle = Handle::new();
+    let srv_handle = handle.clone();
+    let addr: SocketAddr = cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(cfg, addr, srv_handle, None).await;
+    });
+
+    let bound = handle.listening().await.expect("server bound");
+    let base_url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
+
+    // 2. Client with Cnsa2Strict + mTLS succeeds over ML-KEM-1024 + TLS_AES_256_GCM_SHA384 + ML-DSA-87.
+    let strict_cfg = ResolvedConfig {
+        url: base_url.clone(),
+        ca_cert: ca_cert.clone(),
+        key_file: mac_key.clone(),
+        client_cert: Some(cli_cert.clone()),
+        client_key: Some(cli_key.clone()),
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: vec!["cnsa2".into()],
+        timeout_secs: 10,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    let client = AimClient::from_config(&strict_cfg).unwrap();
+    tokio::task::spawn_blocking({
+        let client = client.clone();
+        move || {
+            let health = client.health().unwrap();
+            assert_eq!(health.status, "ok");
+            let info = client.hub_version().unwrap().unwrap();
+            assert!(info.features.iter().any(|f| f == "cnsa2_tls"));
+            assert!(info.features.iter().any(|f| f == "slh_dsa_fips205"));
+
+            // Upload and download artifact verifying both SHA-256 and X-Aim-Sha384.
+            let payload = b"CNSA 2.0 verified artifact bytes";
+            let art = client
+                .put_artifact("agy:cnsa2", "cnsa2.txt", payload)
+                .unwrap();
+            assert!(art.sha384.as_ref().is_some_and(|s| s.len() == 96));
+            let fetched = client.get_artifact(&art.sha256).unwrap();
+            assert_eq!(fetched, payload);
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Client WITHOUT mTLS client cert fails closed.
+    let no_mtls_cfg = ResolvedConfig {
+        url: base_url.clone(),
+        ca_cert: ca_cert.clone(),
+        key_file: mac_key.clone(),
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    let no_mtls_client = AimClient::from_config(&no_mtls_cfg).unwrap();
+    let mtls_err = tokio::task::spawn_blocking(move || no_mtls_client.status())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        mtls_err.contains("HTTPS"),
+        "expected TLS mTLS failure, got: {mtls_err}"
+    );
+
+    // 4. Classical-only TLS client (X25519 / SECP256R1, no PQ KEM) fails closed against server.
+    let classical_only_provider = std::sync::Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        ],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
+    let pem = std::fs::read(&ca_cert).unwrap();
+    let handshake_res = tokio::task::spawn_blocking(move || {
+        use rustls::pki_types::pem::PemObject;
+        let ca_ders: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut store = rustls::RootCertStore::empty();
+        store.add(ca_ders[0].clone()).unwrap();
+        let classical_client_cfg =
+            rustls::ClientConfig::builder_with_provider(classical_only_provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(store)
+                .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(
+            std::sync::Arc::new(classical_client_cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tcp = std::net::TcpStream::connect(bound).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+        std::io::Write::write_all(&mut tls_stream, b"GET /aim/v1/health HTTP/1.1\r\n\r\n").and_then(
+            |()| {
+                let mut buf = [0u8; 64];
+                std::io::Read::read(&mut tls_stream, &mut buf).map(|_| ())
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        handshake_res.is_err(),
+        "classical-only KEX must be rejected fail-closed by PQC/CNSA2 hub"
+    );
+
+    // 5. E2E ML-KEM-1024 + AES-256-GCM envelope & SLH-DSA + ML-DSA-87 manifest over live hub message.
+    let recipient_kem = MlKem1024SecretKeyBundle::generate().unwrap();
+    let recipient_ek = recipient_kem
+        .public_bundle()
+        .unwrap()
+        .encapsulation_key_bytes()
+        .unwrap();
+    let dual_signer = DualSecretKeyBundle::generate().unwrap();
+    let dual_pub = dual_signer.public_bundle().unwrap();
+
+    let envelope = seal_envelope_mlkem1024(
+        &recipient_ek,
+        b"end-to-end encrypted CNSA 2.0 payload",
+        Some("macbook:agy:cnsa2"),
+        "thr-cnsa2",
+    )
+    .unwrap();
+    let manifest = sign_manifest(&dual_signer, "aim-message-v1", b"canonical-attestation").unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+    let (sent, manifest_sha) = tokio::task::spawn_blocking({
+        let client = client.clone();
+        let envelope = envelope.clone();
+        move || {
+            let man_art = client
+                .put_artifact("agy:cnsa2", "dual-manifest.json", &manifest_bytes)
+                .unwrap();
+            let sent = client
+                .send(&SendRequest {
+                    agent: "agy:cnsa2".into(),
+                    to: vec!["macbook:agy:cnsa2".into()],
+                    performative: Performative::Announce,
+                    thread: None,
+                    reply_to: None,
+                    body: "Delivered CNSA 2.0 encrypted envelope + dual PQC manifest artifact"
+                        .into(),
+                    payload: Some(serde_json::json!({
+                        "encrypted_envelope": envelope,
+                        "artifacts": [man_art.sha256],
+                    })),
+                    idempotency_key: None,
+                    expires_in_secs: None,
+                    lease_secs: None,
+                    task_category: None,
+                    not_before_ms: None,
+                })
+                .unwrap();
+            (sent, man_art.sha256)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!sent.msg_id.is_empty());
+
+    let (inbox, downloaded_manifest) = tokio::task::spawn_blocking(move || {
+        let inbox = client
+            .inbox("agy:cnsa2", Some(0), Some(0), None, None, true)
+            .unwrap();
+        let downloaded = client.get_artifact(&manifest_sha).unwrap();
+        (inbox, downloaded)
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    let payload_val = inbox.messages[0].payload.as_ref().unwrap();
+    let recv_env: aim_proto::crypto::EncryptedEnvelope =
+        serde_json::from_value(payload_val["encrypted_envelope"].clone()).unwrap();
+    let opened = open_envelope_mlkem1024(
+        &recipient_kem,
+        &recv_env,
+        Some("macbook:agy:cnsa2"),
+        "thr-cnsa2",
+    )
+    .unwrap();
+    assert_eq!(&*opened, b"end-to-end encrypted CNSA 2.0 payload");
+
+    let recv_man: aim_proto::crypto::SignedManifest =
+        serde_json::from_slice(&downloaded_manifest).unwrap();
+    let verified = verify_manifest(&recv_man, &dual_pub, "aim-message-v1").unwrap();
+    assert_eq!(verified, b"canonical-attestation");
+
+    handle.shutdown();
+}
+
+#[test]
+fn sealed_host_key_with_aes_256_gcm_loads_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    aim_server::certs::init_ca(&ca_cert, &ca_key, "Test CA", 365, false).unwrap();
+
+    let plain_key = root.join("plain.key");
+    let sealed_key = root.join("sealed.key");
+    let tok = generate_token();
+    aim_fs::write_private_atomic(&plain_key, tok.as_bytes(), false).unwrap();
+
+    let pass = "synthetic-test-passphrase-for-ci";
+    let blob = aim_proto::crypto::seal_with_passphrase(
+        pass.as_bytes(),
+        tok.as_bytes(),
+        b"aim-host-key-v1",
+    )
+    .unwrap();
+    let blob_json = serde_json::to_string_pretty(&blob).unwrap();
+    aim_fs::write_private_atomic(&sealed_key, blob_json.as_bytes(), false).unwrap();
+
+    let cfg = ResolvedConfig {
+        url: Url::parse("https://127.0.0.1:11460/aim").unwrap(),
+        ca_cert,
+        key_file: sealed_key,
+        client_cert: None,
+        client_key: None,
+        crypto_policy: aim_proto::crypto::CryptoPolicy::Pqc,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 10,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    std::env::set_var("AIM_KEY_PASSPHRASE", pass);
+    let loaded = cfg.load_key().unwrap();
+    assert_eq!(loaded.as_str(), tok);
+    std::env::remove_var("AIM_KEY_PASSPHRASE");
 }

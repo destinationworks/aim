@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use aim_proto::crypto::{decode_hex_48, sha384_hex, CryptoPolicy};
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -14,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,7 +27,8 @@ pub struct AuthenticatedHost(pub String);
 #[derive(Clone)]
 struct HashedKey {
     host: String,
-    digest: [u8; 32],
+    sha384: Option<[u8; 48]>,
+    sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -37,17 +39,28 @@ pub struct KeyRing {
 struct AuthSnapshot {
     entries: Vec<HashedKey>,
     groups: Vec<GroupConfig>,
+    requires_sha384_keys: bool,
 }
 
 impl KeyRing {
     pub fn from_entries(entries: &[KeyEntry]) -> Result<Self, String> {
-        Self::from_config(entries, &[])
+        Self::from_config_with_policy(entries, &[], CryptoPolicy::Pqc)
     }
 
     pub fn from_config(entries: &[KeyEntry], groups: &[GroupConfig]) -> Result<Self, String> {
+        Self::from_config_with_policy(entries, groups, CryptoPolicy::Pqc)
+    }
+
+    pub fn from_config_with_policy(
+        entries: &[KeyEntry],
+        groups: &[GroupConfig],
+        policy: CryptoPolicy,
+    ) -> Result<Self, String> {
+        let requires_sha384_keys = policy.requires_sha384_keys();
         let parsed = AuthSnapshot {
-            entries: parse_entries(entries)?,
+            entries: parse_entries(entries, requires_sha384_keys)?,
             groups: groups.to_vec(),
+            requires_sha384_keys,
         };
         Ok(Self {
             snapshot: Arc::new(ArcSwap::from_pointee(parsed)),
@@ -56,8 +69,10 @@ impl KeyRing {
 
     /// Hot-reload keys from a new config. Returns the number of enabled keys.
     pub fn reload(&self, entries: &[KeyEntry]) -> Result<usize, String> {
-        let groups = self.snapshot.load().groups.clone();
-        self.reload_config(entries, &groups)
+        let snap = self.snapshot.load();
+        let groups = snap.groups.clone();
+        let requires_sha384_keys = snap.requires_sha384_keys;
+        self.reload_config_internal(entries, &groups, requires_sha384_keys)
     }
 
     /// Atomically reload keys and group policy from one validated server config.
@@ -66,9 +81,29 @@ impl KeyRing {
         entries: &[KeyEntry],
         groups: &[GroupConfig],
     ) -> Result<usize, String> {
+        let requires_sha384_keys = self.snapshot.load().requires_sha384_keys;
+        self.reload_config_internal(entries, groups, requires_sha384_keys)
+    }
+
+    pub fn reload_config_with_policy(
+        &self,
+        entries: &[KeyEntry],
+        groups: &[GroupConfig],
+        policy: CryptoPolicy,
+    ) -> Result<usize, String> {
+        self.reload_config_internal(entries, groups, policy.requires_sha384_keys())
+    }
+
+    fn reload_config_internal(
+        &self,
+        entries: &[KeyEntry],
+        groups: &[GroupConfig],
+        requires_sha384_keys: bool,
+    ) -> Result<usize, String> {
         let parsed = AuthSnapshot {
-            entries: parse_entries(entries)?,
+            entries: parse_entries(entries, requires_sha384_keys)?,
             groups: groups.to_vec(),
+            requires_sha384_keys,
         };
         let count = parsed.entries.len();
         self.snapshot.store(Arc::new(parsed));
@@ -100,13 +135,27 @@ impl KeyRing {
         if !bytes.iter().all(|b| b.is_ascii_graphic()) {
             return None;
         }
-        let candidate: [u8; 32] = Sha256::digest(bytes).into();
+        let cand_384: [u8; 48] = Sha384::digest(bytes).into();
+        let cand_256: [u8; 32] = Sha256::digest(bytes).into();
         let guard = self.snapshot.load();
         let entries = &guard.entries;
+        let allow_sha256 = !guard.requires_sha384_keys;
         let mut matched_idx: usize = 0;
         let mut found: u8 = 0;
         for (idx, entry) in entries.iter().enumerate() {
-            let eq = candidate.ct_eq(&entry.digest).unwrap_u8();
+            let eq_384 = entry
+                .sha384
+                .as_ref()
+                .map_or(0u8, |digest| cand_384.ct_eq(digest).unwrap_u8());
+            let eq_256 = if allow_sha256 {
+                entry
+                    .sha256
+                    .as_ref()
+                    .map_or(0u8, |digest| cand_256.ct_eq(digest).unwrap_u8())
+            } else {
+                0u8
+            };
+            let eq = eq_384 | eq_256;
             let mask = (eq as usize).wrapping_neg();
             matched_idx = (matched_idx & !mask) | (idx & mask);
             found |= eq;
@@ -119,27 +168,58 @@ impl KeyRing {
     }
 }
 
-fn parse_entries(entries: &[KeyEntry]) -> Result<Vec<HashedKey>, String> {
+fn parse_entries(
+    entries: &[KeyEntry],
+    requires_sha384_keys: bool,
+) -> Result<Vec<HashedKey>, String> {
     let mut parsed = Vec::new();
     for entry in entries {
         if !entry.enabled {
             continue;
         }
-        let digest = decode_hex_32(&entry.sha256)?;
+        let sha384 = entry.sha384.as_deref().map(decode_hex_48).transpose()?;
+        let sha256 = entry.sha256.as_deref().map(decode_hex_32).transpose()?;
+        if sha384.is_none() && sha256.is_none() {
+            return Err(format!(
+                "enabled key for host '{}' has neither sha384 nor sha256",
+                entry.host
+            ));
+        }
+        if requires_sha384_keys && sha384.is_none() {
+            return Err(format!(
+                "enabled key for host '{}' requires sha384 under cnsa2-strict",
+                entry.host
+            ));
+        }
         parsed.push(HashedKey {
             host: entry.host.clone(),
-            digest,
+            sha384,
+            sha256,
         });
     }
     Ok(parsed)
 }
 
+/// Generates a CNSA 2.0 384-bit CSPRNG bearer token (`aim2_...`).
 pub fn generate_token() -> String {
+    let mut raw = Zeroizing::new([0u8; 48]);
+    rand::rngs::OsRng.fill_bytes(&mut *raw);
+    let encoded = URL_SAFE_NO_PAD.encode(*raw);
+    raw.zeroize();
+    format!("aim2_{encoded}")
+}
+
+/// Generates a legacy 256-bit v1 bearer token (`aim1_...`).
+pub fn generate_token_v1() -> String {
     let mut raw = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(&mut *raw);
     let encoded = URL_SAFE_NO_PAD.encode(*raw);
     raw.zeroize();
     format!("aim1_{encoded}")
+}
+
+pub fn hash_token_sha384_hex(token: &str) -> String {
+    sha384_hex(token.as_bytes())
 }
 
 pub fn hash_token_hex(token: &str) -> String {
@@ -353,38 +433,49 @@ mod tests {
     fn token_generation_and_constant_time_auth() {
         let tok_a = generate_token();
         let tok_b = generate_token();
-        assert!(tok_a.starts_with("aim1_"));
+        let tok_legacy = generate_token_v1();
+        assert!(tok_a.starts_with("aim2_"));
+        assert!(tok_legacy.starts_with("aim1_"));
         assert_ne!(tok_a, tok_b);
 
         let ring = KeyRing::from_entries(&[
-            KeyEntry {
-                host: "host-a".into(),
-                sha256: hash_token_hex(&tok_a),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "host-b".into(),
-                sha256: hash_token_hex(&tok_b),
-                enabled: false,
-            },
+            KeyEntry::with_sha384("host-a", hash_token_sha384_hex(&tok_a), true),
+            KeyEntry::with_sha384("host-b", hash_token_sha384_hex(&tok_b), false),
+            KeyEntry::with_sha256("host-legacy", hash_token_hex(&tok_legacy), true),
         ])
         .unwrap();
 
         assert_eq!(ring.authenticate(&tok_a).as_deref(), Some("host-a"));
         assert_eq!(ring.authenticate(&tok_b), None); // disabled
-        assert_eq!(ring.authenticate("aim1_wrong"), None);
+        assert_eq!(
+            ring.authenticate(&tok_legacy).as_deref(),
+            Some("host-legacy")
+        );
+        assert_eq!(ring.authenticate("aim2_wrong"), None);
         assert_eq!(ring.authenticate(""), None);
+
+        // cnsa2-strict refuses sha256-only legacy keys fail-closed.
+        assert!(KeyRing::from_config_with_policy(
+            &[KeyEntry::with_sha256(
+                "host-legacy",
+                hash_token_hex(&tok_legacy),
+                true
+            )],
+            &[],
+            CryptoPolicy::Cnsa2Strict,
+        )
+        .is_err());
     }
 
     #[test]
     fn reload_adds_and_removes_keys() {
         let tok_a = generate_token();
         let tok_b = generate_token();
-        let ring = KeyRing::from_entries(&[KeyEntry {
-            host: "host-a".into(),
-            sha256: hash_token_hex(&tok_a),
-            enabled: true,
-        }])
+        let ring = KeyRing::from_entries(&[KeyEntry::with_sha384(
+            "host-a",
+            hash_token_sha384_hex(&tok_a),
+            true,
+        )])
         .unwrap();
         assert_eq!(ring.authenticate(&tok_a).as_deref(), Some("host-a"));
         assert_eq!(ring.authenticate(&tok_b), None);
@@ -392,16 +483,8 @@ mod tests {
         // Reload: revoke A, add B.
         let count = ring
             .reload(&[
-                KeyEntry {
-                    host: "host-a".into(),
-                    sha256: hash_token_hex(&tok_a),
-                    enabled: false,
-                },
-                KeyEntry {
-                    host: "host-b".into(),
-                    sha256: hash_token_hex(&tok_b),
-                    enabled: true,
-                },
+                KeyEntry::with_sha384("host-a", hash_token_sha384_hex(&tok_a), false),
+                KeyEntry::with_sha384("host-b", hash_token_sha384_hex(&tok_b), true),
             ])
             .unwrap();
         assert_eq!(count, 1);
@@ -428,11 +511,11 @@ mod tests {
             }],
         };
         let ring = KeyRing::from_config(
-            &[KeyEntry {
-                host: "host-a".into(),
-                sha256: hash_token_hex(&tok_a),
-                enabled: true,
-            }],
+            &[KeyEntry::with_sha384(
+                "host-a",
+                hash_token_sha384_hex(&tok_a),
+                true,
+            )],
             &[first_group],
         )
         .unwrap();
@@ -452,11 +535,11 @@ mod tests {
             }],
         };
         ring.reload_config(
-            &[KeyEntry {
-                host: "host-b".into(),
-                sha256: hash_token_hex(&tok_b),
-                enabled: true,
-            }],
+            &[KeyEntry::with_sha384(
+                "host-b",
+                hash_token_sha384_hex(&tok_b),
+                true,
+            )],
             &[second_group],
         )
         .unwrap();
@@ -472,16 +555,16 @@ mod tests {
     #[test]
     fn rejects_oversized_and_non_graphic_tokens() {
         let tok = generate_token();
-        let ring = KeyRing::from_entries(&[KeyEntry {
-            host: "host-a".into(),
-            sha256: hash_token_hex(&tok),
-            enabled: true,
-        }])
+        let ring = KeyRing::from_entries(&[KeyEntry::with_sha384(
+            "host-a",
+            hash_token_sha384_hex(&tok),
+            true,
+        )])
         .unwrap();
         // Token with control char.
-        assert_eq!(ring.authenticate("aim1_good\x01bad"), None);
+        assert_eq!(ring.authenticate("aim2_good\x01bad"), None);
         // Token with space.
-        assert_eq!(ring.authenticate("aim1 bad"), None);
+        assert_eq!(ring.authenticate("aim2 bad"), None);
         // Over 256 bytes.
         let long = "a".repeat(257);
         assert_eq!(ring.authenticate(&long), None);

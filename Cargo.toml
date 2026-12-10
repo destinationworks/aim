@@ -23,6 +23,17 @@ clap = { version = "4", features = ["derive"] }
 subtle = "2.6"
 zeroize = { version = "1", features = ["derive"] }
 arc-swap = "1"
+aws-lc-rs = "1.19"
+fips205 = { version = "0.5", default-features = false, features = ["default-rng", "slh-dsa-sha2-256f"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
+x509-parser = "0.16"
+yasna = { version = "0.5", features = ["time", "std"] }
 
 [profile.release]
 strip = true
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

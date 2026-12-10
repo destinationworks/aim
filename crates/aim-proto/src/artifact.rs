@@ -4,6 +4,7 @@ use brotli::enc::{BrotliEncoderParams, StandardAlloc};
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::sha384_hex;
 use crate::{MAX_ARTIFACT_BR_BYTES, MAX_ARTIFACT_RAW_BYTES};
 
 /// Computes lowercase hex SHA-256 of `bytes`.
@@ -41,6 +42,26 @@ pub fn compress_q6(raw: &[u8]) -> Result<(String, Vec<u8>), String> {
         ));
     }
     Ok((hash, compressed))
+}
+
+/// Decompresses a Brotli payload with a strict upper bound, rejects any
+/// trailing bytes past the Brotli stream end, and checks SHA-256 against
+/// `expected_sha256` (and SHA-384 against `expected_sha384` when provided).
+pub fn decompress_verified_with_sha384(
+    compressed: &[u8],
+    expected_sha256: &str,
+    expected_sha384: Option<&str>,
+) -> Result<(Vec<u8>, String), String> {
+    let raw = decompress_verified(compressed, expected_sha256)?;
+    let actual_384 = sha384_hex(&raw);
+    if let Some(exp_384) = expected_sha384 {
+        if actual_384 != exp_384 {
+            return Err(format!(
+                "artifact sha384 mismatch: expected {exp_384}, got {actual_384}"
+            ));
+        }
+    }
+    Ok((raw, actual_384))
 }
 
 /// Decompresses a Brotli payload with a strict upper bound, rejects any

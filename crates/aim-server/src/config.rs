@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use aim_proto::crypto::{check_sha384, CryptoPolicy};
 use aim_proto::names::{check_name, valid_name};
 use aim_proto::wire::{check_sha256, MAX_CLAIM_TTL_SECS, MAX_EXPIRY_SECS, MAX_LEASE_SECS};
 use aim_proto::AgentId;
@@ -11,9 +12,32 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct KeyEntry {
     pub host: String,
-    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha384: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl KeyEntry {
+    pub fn with_sha384(host: impl Into<String>, sha384: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            host: host.into(),
+            sha256: None,
+            sha384: Some(sha384.into()),
+            enabled,
+        }
+    }
+
+    pub fn with_sha256(host: impl Into<String>, sha256: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            host: host.into(),
+            sha256: Some(sha256.into()),
+            sha384: None,
+            enabled,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +103,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub crypto_policy: CryptoPolicy,
     #[serde(default = "default_agent_ttl")]
     pub agent_ttl_secs: u64,
     #[serde(default = "default_message_ttl")]
@@ -185,6 +213,8 @@ impl ServerConfig {
             data_dir,
             tls_cert,
             tls_key,
+            client_ca_cert: None,
+            crypto_policy: CryptoPolicy::default(),
             agent_ttl_secs: default_agent_ttl(),
             default_message_ttl_secs: default_message_ttl(),
             default_claim_ttl_secs: default_claim_ttl(),
@@ -226,6 +256,7 @@ impl ServerConfig {
         cfg.data_dir = resolve_rel(base_dir, cfg.data_dir);
         cfg.tls_cert = resolve_rel(base_dir, cfg.tls_cert);
         cfg.tls_key = resolve_rel(base_dir, cfg.tls_key);
+        cfg.client_ca_cert = cfg.client_ca_cert.map(|p| resolve_rel(base_dir, p));
         cfg.base_path = normalize_base_path(&cfg.base_path)?;
         cfg.validate()?;
         Ok(cfg)
@@ -301,14 +332,38 @@ impl ServerConfig {
                 return Err(format!("{name} must be > 0"));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen_256 = HashSet::new();
+        let mut seen_384 = HashSet::new();
         let known_hosts: HashSet<&str> = self.keys.iter().map(|key| key.host.as_str()).collect();
         for key in &self.keys {
             check_name("key host", &key.host)?;
-            check_sha256(&key.sha256)?;
-            if !seen.insert(key.sha256.to_ascii_lowercase()) {
+            if key.sha256.is_none() && key.sha384.is_none() {
                 return Err(format!(
-                    "duplicate key sha256 in keys (host '{}'); every key must be unique",
+                    "key entry for host '{}' must specify sha384 or sha256",
+                    key.host
+                ));
+            }
+            if let Some(sha384) = &key.sha384 {
+                check_sha384(sha384)?;
+                if !seen_384.insert(sha384.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "duplicate key sha384 in keys (host '{}'); every key must be unique",
+                        key.host
+                    ));
+                }
+            }
+            if let Some(sha256) = &key.sha256 {
+                check_sha256(sha256)?;
+                if !seen_256.insert(sha256.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "duplicate key sha256 in keys (host '{}'); every key must be unique",
+                        key.host
+                    ));
+                }
+            }
+            if key.enabled && self.crypto_policy.requires_sha384_keys() && key.sha384.is_none() {
+                return Err(format!(
+                    "key for host '{}' uses legacy sha256 only, which is refused under crypto_policy = 'cnsa2-strict'",
                     key.host
                 ));
             }
@@ -506,18 +561,18 @@ mod tests {
         cfg.max_messages = 10;
         let sha = "ab".repeat(32);
         cfg.keys = vec![
-            KeyEntry {
-                host: "host-a".into(),
-                sha256: sha.clone(),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "host-b".into(),
-                sha256: sha.clone(),
-                enabled: true,
-            },
+            KeyEntry::with_sha256("host-a", sha.clone(), true),
+            KeyEntry::with_sha256("host-b", sha.clone(), true),
         ];
         assert!(cfg.validate().unwrap_err().contains("duplicate"));
+
+        // cnsa2-strict refuses sha256-only keys fail-closed.
+        cfg.keys = vec![KeyEntry::with_sha256("host-a", sha, true)];
+        cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+        assert!(cfg.validate().unwrap_err().contains("cnsa2-strict"));
+
+        cfg.keys = vec![KeyEntry::with_sha384("host-a", "cd".repeat(48), true)];
+        cfg.validate().unwrap();
     }
 
     #[test]
@@ -538,21 +593,9 @@ mod tests {
             }],
         }];
         cfg.keys = vec![
-            KeyEntry {
-                host: "macbook".into(),
-                sha256: "ab".repeat(32),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "workstation".into(),
-                sha256: "cd".repeat(32),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "win-dev".into(),
-                sha256: "ef".repeat(32),
-                enabled: true,
-            },
+            KeyEntry::with_sha384("macbook", "ab".repeat(48), true),
+            KeyEntry::with_sha384("workstation", "cd".repeat(48), true),
+            KeyEntry::with_sha384("win-dev", "ef".repeat(48), true),
         ];
         cfg.validate().unwrap();
 
@@ -572,16 +615,8 @@ mod tests {
     fn rejects_group_categories_without_a_matching_worker_responsibility() {
         let mut cfg = ServerConfig::defaults_for("d".into(), "c".into(), "k".into());
         cfg.keys = vec![
-            KeyEntry {
-                host: "macbook".into(),
-                sha256: "ab".repeat(32),
-                enabled: true,
-            },
-            KeyEntry {
-                host: "workstation".into(),
-                sha256: "cd".repeat(32),
-                enabled: true,
-            },
+            KeyEntry::with_sha384("macbook", "ab".repeat(48), true),
+            KeyEntry::with_sha384("workstation", "cd".repeat(48), true),
         ];
         cfg.groups = vec![GroupConfig {
             name: "reviewers".into(),

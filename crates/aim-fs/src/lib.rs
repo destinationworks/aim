@@ -218,7 +218,7 @@ fn write_atomic_inner(
     }
 
     let mut suffix = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut suffix);
+    rand::rngs::OsRng.fill_bytes(&mut suffix);
     let tmp_name = format!(
         ".{}.tmp.{:016x}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("aim"),

@@ -16,7 +16,11 @@ const RULES: &[(&str, &str)] = &[
         "private key block",
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?:\s+BLOCK)?-----",
     ),
-    ("AIM key", r"aim1_[A-Za-z0-9_-]{20,}"),
+    ("AIM key", r"aim[12]_[A-Za-z0-9_-]{20,}"),
+    (
+        "AIM PQC secret key bundle",
+        r"(?:aim-kem-sec-v1|aim-sig-sec-v1|dk_b64|ml_dsa_87_pkcs8_b64|slh_dsa_sha2_256f_sk_b64)",
+    ),
     (
         "OpenAI/Anthropic-style API key",
         r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}",
@@ -183,6 +187,9 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----",
             "-----BEGIN PGP PRIVATE KEY BLOCK-----",
             "key is aim1_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+            "key is aim2_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij",
+            r#"{"version":"aim-kem-sec-v1","dk_b64":"abc"}"#,
+            r#"{"version":"aim-sig-sec-v1","ml_dsa_87_pkcs8_b64":"abc","slh_dsa_sha2_256f_sk_b64":"xyz"}"#,
             "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
             "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
             "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
@@ -247,6 +254,29 @@ mod tests {
             artifact_content_issue(&[0x89, b'P', b'N', b'G', 0x00, 0xfe, 0x90, 0x9b]),
             None
         );
+    }
+
+    #[test]
+    fn public_pqc_bundles_and_envelopes_do_not_trip_secret_guard() {
+        let kem_sec = crate::crypto::MlKem1024SecretKeyBundle::generate().unwrap();
+        let kem_pub = kem_sec.public_bundle().unwrap();
+        let ek = kem_pub.encapsulation_key_bytes().unwrap();
+        let env = crate::crypto::seal_envelope_mlkem1024(
+            &ek,
+            b"synthetic non-secret verification message",
+            Some("macbook:agy:s1"),
+            "ctx-1",
+        )
+        .unwrap();
+
+        let kem_pub_json = serde_json::to_string(&kem_pub).unwrap();
+        let env_json = serde_json::to_string(&env).unwrap();
+        assert_eq!(find_secret(&kem_pub_json), None);
+        assert_eq!(find_secret(&env_json), None);
+
+        // Secret bundles MUST trip the guard if someone tries to send them.
+        let kem_sec_json = serde_json::to_string(&kem_sec).unwrap();
+        assert!(find_secret(&kem_sec_json).is_some());
     }
 
     #[test]
