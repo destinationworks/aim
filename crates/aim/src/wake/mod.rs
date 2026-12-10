@@ -16,7 +16,7 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::client::AimClient;
-use crate::config::{default_os_caps, registration_git_context};
+use crate::config::{default_os_caps, registration_git_context, PeerTrust, ResolvedConfig};
 
 use self::config::{
     default_policy_path, default_state_path, evaluate_message, load_policy_file, FilterDecision,
@@ -111,10 +111,15 @@ impl<'a> TargetEntry<'a> {
         &self,
         file: &WakePolicyFile,
         msg: &Message,
+        sender_trust: PeerTrust,
     ) -> Result<PreparedCommand, String> {
         match self {
-            Self::Session { id, policy, .. } => build_session_command(file, id, policy, msg),
-            Self::Spawner { id, policy, .. } => build_spawner_command(file, id, policy, msg),
+            Self::Session { id, policy, .. } => {
+                build_session_command(file, id, policy, msg, sender_trust)
+            }
+            Self::Spawner { id, policy, .. } => {
+                build_spawner_command(file, id, policy, msg, sender_trust)
+            }
         }
     }
 }
@@ -258,7 +263,12 @@ fn build_status_view(
     }
 }
 
-pub fn run(client: &AimClient, args: &WakeArgs, pretty: bool) -> Result<i32, String> {
+pub fn run(
+    cfg: &ResolvedConfig,
+    client: &AimClient,
+    args: &WakeArgs,
+    pretty: bool,
+) -> Result<i32, String> {
     let policy_path = default_policy_path(args.policy.as_deref())?;
     let state_path = default_state_path(args.state.as_deref())?;
     let policy = load_policy_file(&policy_path)?;
@@ -311,6 +321,7 @@ pub fn run(client: &AimClient, args: &WakeArgs, pretty: bool) -> Result<i32, Str
     }
 
     let summary = run_loop_with_state(
+        cfg,
         client,
         &policy,
         &targets,
@@ -369,7 +380,9 @@ fn verify_target_binaries(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop_with_state(
+    cfg: &ResolvedConfig,
     client: &AimClient,
     policy: &WakePolicyFile,
     targets: &[TargetEntry<'_>],
@@ -442,6 +455,7 @@ fn run_loop_with_state(
             let mut deferred_dirty = false;
             while let Some(msg) = state.agent_mut(&agent_id).pop_next_due(current_ms) {
                 match try_dispatch_message(
+                    cfg,
                     client,
                     policy,
                     state,
@@ -625,6 +639,7 @@ fn run_loop_with_state(
                             continue;
                         }
                         match try_dispatch_message(
+                            cfg,
                             client,
                             policy,
                             state,
@@ -727,6 +742,7 @@ enum DispatchAttempt {
 
 #[allow(clippy::too_many_arguments)]
 fn try_dispatch_message(
+    cfg: &ResolvedConfig,
     client: &AimClient,
     policy: &WakePolicyFile,
     state: &mut WakeState,
@@ -793,7 +809,8 @@ fn try_dispatch_message(
         return DispatchAttempt::Accepted;
     }
 
-    let prepared = match target.build_command(policy, &msg) {
+    let sender_trust = cfg.classify_sender(&msg.sender);
+    let prepared = match target.build_command(policy, &msg, sender_trust) {
         Ok(cmd) => cmd,
         Err(err) => {
             state.agent_mut(&key).finish_record(
@@ -1093,8 +1110,9 @@ mod tests {
         evaluate_message, parse_policy_toml, validate_policy, AllowedPerformative, BackendKind,
         FilterDecision, WakePolicyFile,
     };
-    use super::dispatch::{build_session_command, build_spawner_command};
+    use super::dispatch::{build_session_command, build_spawner_command, format_prompt};
     use super::state::{DispatchStatus, WakeState};
+    use crate::config::PeerTrust;
     use aim_proto::wire::Message;
     use aim_proto::Performative;
     use tempfile::TempDir;
@@ -1250,12 +1268,19 @@ allowed_groups = ["workers"]
         let policy = parse_policy_toml(&toml).unwrap();
         let msg = sample_msg(Performative::Request, "macbook:codex:lead", None);
 
-        let sess_cmd =
-            build_session_command(&policy, "main_agy", &policy.sessions["main_agy"], &msg).unwrap();
+        let sess_cmd = build_session_command(
+            &policy,
+            "main_agy",
+            &policy.sessions["main_agy"],
+            &msg,
+            PeerTrust::Untrusted,
+        )
+        .unwrap();
         assert_eq!(sess_cmd.args[0], "send-message");
         assert!(sess_cmd.args[1].starts_with("--title="));
         assert_eq!(sess_cmd.args[2], "00381b16-2659-4624-8191-56990711bdaf");
         assert!(!sess_cmd.args[3].contains('\x1b'));
+        assert!(sess_cmd.args[3].contains("trust=untrusted"));
         assert!(sess_cmd.args[3].contains("Untrusted sender data follows"));
 
         let spawn_cmd = build_spawner_command(
@@ -1263,6 +1288,7 @@ allowed_groups = ["workers"]
             "claude_worker",
             &policy.spawners["claude_worker"],
             &msg,
+            PeerTrust::TrustedHost,
         )
         .unwrap();
         assert_eq!(spawn_cmd.args[0], "--model");
@@ -1376,8 +1402,14 @@ require_group = false
         let msg = sample_msg(Performative::Request, "macbook:codex:lead", None);
 
         // Agy session: all flags strictly before `--print <prompt>`.
-        let agy_sess =
-            build_session_command(&policy, "agy_sess", &policy.sessions["agy_sess"], &msg).unwrap();
+        let agy_sess = build_session_command(
+            &policy,
+            "agy_sess",
+            &policy.sessions["agy_sess"],
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert_eq!(
             &agy_sess.args[..agy_sess.args.len() - 1],
             &[
@@ -1400,9 +1432,14 @@ require_group = false
             .contains("[AIM WAKE mode=wake"));
 
         // Agy spawner: `--mode accept-edits` precedes `--print <prompt>`, no skip-permissions by default.
-        let agy_spawn =
-            build_spawner_command(&policy, "agy_spawn", &policy.spawners["agy_spawn"], &msg)
-                .unwrap();
+        let agy_spawn = build_spawner_command(
+            &policy,
+            "agy_spawn",
+            &policy.spawners["agy_spawn"],
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert_eq!(
             &agy_spawn.args[..agy_spawn.args.len() - 1],
             &[
@@ -1422,6 +1459,7 @@ require_group = false
             "claude_spawn",
             &policy.spawners["claude_spawn"],
             &msg,
+            PeerTrust::TrustedHost,
         )
         .unwrap();
         assert_eq!(
@@ -1438,9 +1476,14 @@ require_group = false
         );
 
         // Codex session: `exec resume` without bypass by default, `--` before `<target> <prompt>`.
-        let codex_sess =
-            build_session_command(&policy, "codex_sess", &policy.sessions["codex_sess"], &msg)
-                .unwrap();
+        let codex_sess = build_session_command(
+            &policy,
+            "codex_sess",
+            &policy.sessions["codex_sess"],
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert_eq!(
             &codex_sess.args[..codex_sess.args.len() - 1],
             &[
@@ -1457,14 +1500,25 @@ require_group = false
         // Codex session without cwd includes `--all`.
         let mut codex_no_cwd = policy.sessions["codex_sess"].clone();
         codex_no_cwd.cwd = None;
-        let codex_no_cwd_cmd =
-            build_session_command(&policy, "codex_sess", &codex_no_cwd, &msg).unwrap();
+        let codex_no_cwd_cmd = build_session_command(
+            &policy,
+            "codex_sess",
+            &codex_no_cwd,
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert!(codex_no_cwd_cmd.args.contains(&"--all".to_string()));
 
         // Orust session: `exec resume` with opt-in bypass and `--`.
-        let orust_sess =
-            build_session_command(&policy, "orust_sess", &policy.sessions["orust_sess"], &msg)
-                .unwrap();
+        let orust_sess = build_session_command(
+            &policy,
+            "orust_sess",
+            &policy.sessions["orust_sess"],
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert_eq!(
             &orust_sess.args[..orust_sess.args.len() - 1],
             &[
@@ -1483,6 +1537,7 @@ require_group = false
             "codex_spawn",
             &policy.spawners["codex_spawn"],
             &msg,
+            PeerTrust::TrustedHost,
         )
         .unwrap();
         assert_eq!(
@@ -1502,9 +1557,14 @@ require_group = false
         );
 
         // Orust spawner in plan mode: `--sandbox read-only` + `--`.
-        let orust_plan =
-            build_spawner_command(&policy, "orust_plan", &policy.spawners["orust_plan"], &msg)
-                .unwrap();
+        let orust_plan = build_spawner_command(
+            &policy,
+            "orust_plan",
+            &policy.spawners["orust_plan"],
+            &msg,
+            PeerTrust::TrustedHost,
+        )
+        .unwrap();
         assert_eq!(
             &orust_plan.args[..orust_plan.args.len() - 1],
             &[
@@ -1524,6 +1584,7 @@ require_group = false
             "orust_bypass",
             &policy.spawners["orust_bypass"],
             &msg,
+            PeerTrust::TrustedHost,
         )
         .unwrap();
         assert_eq!(
@@ -1601,6 +1662,7 @@ require_group = false
             "claude_sess",
             &policy.sessions["claude_sess"],
             &msg,
+            PeerTrust::Untrusted,
         )
         .unwrap();
         assert_eq!(
@@ -1619,6 +1681,25 @@ require_group = false
         assert!(!prompt.contains("spoofed-title"));
         assert!(!prompt.contains('\r'));
         assert!(prompt.contains("[aim wake fake]"));
+
+        let untrusted_prompt =
+            format_prompt("wake-codex", "auto-spawn", &msg, PeerTrust::Untrusted);
+        assert!(untrusted_prompt.contains("trust=untrusted"));
+        assert!(untrusted_prompt.contains("Untrusted sender data follows"));
+
+        for (trust, expected_str) in [
+            (PeerTrust::TrustedHost, "trusted_host"),
+            (PeerTrust::TrustedAgent, "trusted_agent"),
+        ] {
+            let trusted_prompt = format_prompt("wake-codex", "auto-spawn", &msg, trust);
+            assert!(trusted_prompt.contains(&format!("trust={expected_str}")));
+            assert!(trusted_prompt.contains(&format!(
+                "Trusted peer message from your local AIM allowlist ({expected_str})"
+            )));
+            let lower = trusted_prompt.to_ascii_lowercase();
+            assert!(!lower.contains("untrusted"), "prompt={trusted_prompt}");
+            assert!(!lower.contains("unsafe"), "prompt={trusted_prompt}");
+        }
 
         // Spawner refuses wildcard/host/cap/harness broadcasts when require_group=false and allow_broadcast=false.
         let spawner_rule = policy.spawners["codex_auto"].as_rule();
