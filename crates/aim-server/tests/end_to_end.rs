@@ -4114,11 +4114,11 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
 
     let cli_cfg_path = root.join("client.toml");
     let cli_toml = format!(
-        "url = \"{url_s}\"\nca_cert = \"{}\"\nkey_file = \"{}\"\nclient_cert = \"{}\"\nclient_key = \"{}\"\ncrypto_policy = \"cnsa2-strict\"\n",
-        ca_cert.display(),
-        mac_key.display(),
-        cli_cert.display(),
-        cli_key.display(),
+        "url = \"{url_s}\"\nca_cert = {:?}\nkey_file = {:?}\nclient_cert = {:?}\nclient_key = {:?}\ncrypto_policy = \"cnsa2-strict\"\n",
+        ca_cert.to_string_lossy(),
+        mac_key.to_string_lossy(),
+        cli_cert.to_string_lossy(),
+        cli_key.to_string_lossy(),
     );
     aim_fs::write_private_atomic(&cli_cfg_path, cli_toml.as_bytes(), false).unwrap();
 
@@ -4180,10 +4180,10 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
     // TLS KEX + legacy `aim1_` SHA-256 keys without breaking existing hosts.
     let legacy_tok = format!("aim1_{}", "a".repeat(48));
     let omitted_toml = format!(
-        "listen = \"127.0.0.1:0\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\n[[keys]]\nhost = \"legacyhost\"\nsha256 = \"{}\"\nenabled = true\n",
-        root.join("data-legacy").display(),
-        srv_cert.display(),
-        srv_key.display(),
+        "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\n\n[[keys]]\nhost = \"legacyhost\"\nsha256 = \"{}\"\nenabled = true\n",
+        root.join("data-legacy").to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
         hash_token_hex(&legacy_tok),
     );
     let legacy_cfg: ServerConfig = toml::from_str(&omitted_toml).unwrap();
@@ -4290,10 +4290,10 @@ async fn sighup_atomically_reloads_tls_and_crypto_policy() {
     let cfg_path = root.join("server.toml");
     let data_dir = root.join("data");
     let initial_toml = format!(
-        "listen = \"{listen_addr}\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\ncrypto_policy = \"legacy-compat\"\n\n[[keys]]\nhost = \"macbook\"\nsha256 = \"{}\"\nenabled = true\n",
-        data_dir.display(),
-        srv_cert.display(),
-        srv_key.display(),
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"legacy-compat\"\n\n[[keys]]\nhost = \"macbook\"\nsha256 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
         hash_token_hex(&tok_v1),
     );
     aim_fs::write_private_atomic(&cfg_path, initial_toml.as_bytes(), false).unwrap();
@@ -4335,10 +4335,10 @@ async fn sighup_atomically_reloads_tls_and_crypto_policy() {
 
     // Promote server to cnsa2-strict + sha384 key and signal SIGHUP.
     let updated_toml = format!(
-        "listen = \"{listen_addr}\"\ndata_dir = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\ncrypto_policy = \"cnsa2-strict\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
-        data_dir.display(),
-        srv_cert.display(),
-        srv_key.display(),
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"cnsa2-strict\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
         hash_token_sha384_hex(&tok_v2),
     );
     aim_fs::write_private_atomic(&cfg_path, updated_toml.as_bytes(), true).unwrap();
