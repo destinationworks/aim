@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::GroupRole;
 use aim_proto::address::{deliverable, AgentId, Recipient, Selector};
@@ -17,6 +17,14 @@ use super::{
     explicit_artifact_refs, host_can_view_message, now_ms, CachedAgentMeta, HostVisibility,
     SendNotify, Store, StoreError, VISIBLE_MESSAGE_LIMIT,
 };
+
+fn estimate_message_bytes(msg: &Message) -> usize {
+    let payload_bytes = msg
+        .payload
+        .as_ref()
+        .map_or(0, |p| serde_json::to_string(p).map_or(0, |s| s.len()));
+    msg.msg_id.len() + msg.sender.len() + msg.thread.len() + msg.body.len() + payload_bytes + 256
+}
 
 struct ExistingSendRequest {
     seq: i64,
@@ -351,6 +359,19 @@ impl Store {
 
         // Existing idempotent messages remain retryable when the storage quota
         // has since filled.
+        let host_start = format!("{host}:");
+        let host_end = format!("{host};");
+        let host_msg_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE sender >= ?1 AND sender < ?2",
+            params![host_start, host_end],
+            |r| r.get(0),
+        )?;
+        if host_msg_count as usize >= self.cfg.max_messages_per_host {
+            return Err(StoreError::StorageFull(format!(
+                "message storage full for host '{host}' (max {} messages)",
+                self.cfg.max_messages_per_host
+            )));
+        }
         let msg_count: i64 = tx.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         if msg_count as usize >= self.cfg.max_messages {
             return Err(StoreError::StorageFull(format!(
@@ -790,7 +811,7 @@ impl Store {
             })?;
         let seq_head = seq_head.max(0) as u64;
 
-        let (messages, next_after) = Self::inbox_in_tx(
+        let (messages, next_after, _) = Self::inbox_in_tx(
             &tx,
             &agent_id,
             &meta,
@@ -800,6 +821,7 @@ impl Store {
             include_self,
             now,
             seq_head,
+            None,
         )?;
 
         tx.commit()?;
@@ -821,6 +843,9 @@ impl Store {
         host: &str,
         req: &MultiInboxRequest,
     ) -> Result<MultiInboxResponse, StoreError> {
+        const MAX_MULTI_INBOX_TOTAL_MESSAGES: usize = 500;
+        const MAX_MULTI_INBOX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
         req.validate().map_err(StoreError::BadRequest)?;
         let max_rows = req.limit.unwrap_or(100).clamp(1, MAX_INBOX_LIMIT) as usize;
         let now = now_ms();
@@ -835,6 +860,7 @@ impl Store {
         }
 
         let mut resolved = Vec::with_capacity(req.agents.len());
+        let mut seen = HashSet::with_capacity(req.agents.len());
         for q in &req.agents {
             let id = AgentId::from_local(host, &q.agent).map_err(StoreError::BadRequest)?;
             let id_str = id.to_string();
@@ -845,6 +871,11 @@ impl Store {
                 ),
                 None => None,
             };
+            if !seen.insert((id_str.clone(), q.thread.clone(), after_i64, q.include_self)) {
+                return Err(StoreError::BadRequest(
+                    "duplicate agent inbox query in multi-inbox request".into(),
+                ));
+            }
             resolved.push(ResolvedQuery {
                 id,
                 id_str,
@@ -867,6 +898,8 @@ impl Store {
         let mut meta_cache: HashMap<String, CachedAgentMeta> = HashMap::new();
         let mut stale_candidates = Vec::new();
         let mut inboxes = Vec::with_capacity(resolved.len());
+        let mut remaining_messages = MAX_MULTI_INBOX_TOTAL_MESSAGES;
+        let mut remaining_bytes = MAX_MULTI_INBOX_TOTAL_BYTES;
 
         for q in &resolved {
             if !meta_cache.contains_key(&q.id_str) {
@@ -875,17 +908,21 @@ impl Store {
                 meta_cache.insert(q.id_str.clone(), meta);
             }
             let meta = &meta_cache[&q.id_str];
-            let (messages, next_after) = Self::inbox_in_tx(
+            let entry_limit = max_rows.min(remaining_messages);
+            let (messages, next_after, used_bytes) = Self::inbox_in_tx(
                 &tx,
                 &q.id,
                 meta,
                 q.after_i64,
-                max_rows,
+                entry_limit,
                 q.thread,
                 q.include_self,
                 now,
                 seq_head,
+                Some(remaining_bytes),
             )?;
+            remaining_messages = remaining_messages.saturating_sub(messages.len());
+            remaining_bytes = remaining_bytes.saturating_sub(used_bytes);
             inboxes.push(MultiInboxEntry {
                 agent: q.raw_agent.to_string(),
                 thread: q.thread.map(str::to_string),
@@ -919,7 +956,8 @@ impl Store {
         include_self: bool,
         now: i64,
         seq_head: u64,
-    ) -> Result<(Vec<Message>, u64), StoreError> {
+        remaining_bytes: Option<usize>,
+    ) -> Result<(Vec<Message>, u64, usize), StoreError> {
         use rusqlite::types::Value as SqlValue;
 
         let recipient = Recipient {
@@ -983,6 +1021,7 @@ impl Store {
         }
 
         let mut messages = Vec::new();
+        let mut used_bytes = 0usize;
         let mut hit_limit = false;
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
@@ -1002,7 +1041,16 @@ impl Store {
                     hit_limit = true;
                     break;
                 }
-                messages.push(decode_message_row(row)?);
+                let msg = decode_message_row(row)?;
+                let msg_bytes = estimate_message_bytes(&msg);
+                if let Some(budget) = remaining_bytes {
+                    if used_bytes.saturating_add(msg_bytes) > budget {
+                        hit_limit = true;
+                        break;
+                    }
+                }
+                used_bytes = used_bytes.saturating_add(msg_bytes);
+                messages.push(msg);
             }
         }
         drop(rows);
@@ -1017,7 +1065,7 @@ impl Store {
             last_seq
         };
 
-        Ok((messages, next_after))
+        Ok((messages, next_after, used_bytes))
     }
 
     pub fn ack(&self, host: &str, req: AckRequest) -> Result<AckResponse, StoreError> {

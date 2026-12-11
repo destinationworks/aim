@@ -7,10 +7,10 @@ use aim_proto::wire::{
     MultiInboxResponse, RegisterRequest, ReleaseRequest, SendRequest,
 };
 use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_WAIT_SECS, PROTOCOL};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{CONNECTION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -20,8 +20,10 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 
-use crate::auth::{require_bearer, AuthState, AuthenticatedHost};
+use crate::auth::{require_bearer, resolve_client_ip, AuthState, AuthenticatedHost, IpRateLimiter};
 use crate::store::{SendNotify, Store, StoreError};
+
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct WaiterTracker {
     max_concurrent: usize,
@@ -160,15 +162,21 @@ pub struct HubState {
     pub auth: AuthState,
     pub notifier: Arc<SeqNotifier>,
     pub waiter_tracker: Arc<WaiterTracker>,
-    pub write_limiter: Arc<WriteRateLimiter>,
+    pub write_limiter: Arc<HostRateLimiter>,
+    pub ack_limiter: Arc<HostRateLimiter>,
+    pub read_limiter: Arc<HostRateLimiter>,
+    pub health_limiter: IpRateLimiter,
+    pub body_read_timeout: Duration,
 }
 
-pub struct WriteRateLimiter {
+pub struct HostRateLimiter {
     max_per_minute: u32,
     hits: Mutex<HashMap<String, VecDeque<std::time::Instant>>>,
 }
 
-impl WriteRateLimiter {
+pub type WriteRateLimiter = HostRateLimiter;
+
+impl HostRateLimiter {
     pub fn new(max_per_minute: u32) -> Self {
         Self {
             max_per_minute,
@@ -208,24 +216,139 @@ impl WriteRateLimiter {
     }
 }
 
+fn rate_limited_response(retry_after: u64, msg: &str) -> Response {
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp
+}
+
+async fn enforce_host_limiter(
+    limiter: &HostRateLimiter,
+    host: &str,
+    msg: &str,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Err(retry_after) = limiter.check_and_record(host) {
+        return rate_limited_response(retry_after, msg);
+    }
+    next.run(req).await
+}
+
 async fn enforce_write_rate_limit(
     State(state): State<HubState>,
     Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if let Err(retry_after) = state.write_limiter.check_and_record(&host) {
-        let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "write rate limit exceeded for host" })),
-        )
-            .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(RETRY_AFTER, val);
+    enforce_host_limiter(
+        &state.write_limiter,
+        &host,
+        "write rate limit exceeded for host",
+        req,
+        next,
+    )
+    .await
+}
+
+async fn enforce_ack_rate_limit(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    enforce_host_limiter(
+        &state.ack_limiter,
+        &host,
+        "ack/release rate limit exceeded for host",
+        req,
+        next,
+    )
+    .await
+}
+
+async fn enforce_read_rate_limit(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    enforce_host_limiter(
+        &state.read_limiter,
+        &host,
+        "read rate limit exceeded for host",
+        req,
+        next,
+    )
+    .await
+}
+
+async fn throttle_health(
+    State(state): State<HubState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Some(ip) = resolve_client_ip(&req, &state.auth.trusted_proxies) {
+        if let Err(retry_after) = state.health_limiter.check_and_record(ip) {
+            return rate_limited_response(retry_after, "too many health checks");
         }
-        return resp;
     }
     next.run(req).await
+}
+
+async fn body_read_timeout(
+    State(state): State<HubState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let is_artifact_put =
+        req.method() == Method::PUT && req.uri().path().starts_with("/v1/artifacts/");
+    let max_bytes = if is_artifact_put {
+        MAX_ARTIFACT_BR_BYTES + 16 * 1024
+    } else {
+        64 * 1024
+    };
+    let timeout_dur = if is_artifact_put {
+        state.body_read_timeout.saturating_mul(3)
+    } else {
+        state.body_read_timeout
+    };
+
+    let (parts, body) = req.into_parts();
+    if body.is_end_stream() {
+        return next
+            .run(axum::extract::Request::from_parts(parts, body))
+            .await;
+    }
+
+    match tokio::time::timeout(timeout_dur, axum::body::to_bytes(body, max_bytes)).await {
+        Ok(Ok(bytes)) => {
+            let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
+            next.run(req).await
+        }
+        Ok(Err(_)) => {
+            let mut resp = (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "request body exceeds size limit or failed to read" })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            resp
+        }
+        Err(_) => {
+            let mut resp = (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({ "error": "request body read timed out" })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            resp
+        }
+    }
 }
 
 async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
@@ -257,26 +380,59 @@ pub fn build_router(base_path: &str, state: HubState) -> Router {
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            body_read_timeout,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             enforce_write_rate_limit,
         ));
 
-    let authed = Router::new()
-        .merge(write_limited)
-        .route("/v1/inbox", get(inbox_handler))
-        .route("/v1/inbox/multi", post(inbox_multi_handler))
+    let ack_limited = Router::new()
         .route("/v1/ack", post(ack_handler))
         .route("/v1/release", post(release_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            body_read_timeout,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_ack_rate_limit,
+        ));
+
+    let read_limited = Router::new()
+        .route("/v1/inbox", get(inbox_handler))
+        .route("/v1/inbox/multi", post(inbox_multi_handler))
         .route("/v1/status", get(status_handler))
         .route("/v1/version", get(version_handler))
         .route("/v1/thread/{thread}", get(thread_handler))
         .route("/v1/artifacts/{sha256}", get(get_artifact_handler))
         .layer(middleware::from_fn_with_state(
+            state.clone(),
+            body_read_timeout,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_read_rate_limit,
+        ));
+
+    let authed = Router::new()
+        .merge(write_limited)
+        .merge(ack_limited)
+        .merge(read_limited)
+        .layer(middleware::from_fn_with_state(
             state.auth.clone(),
             require_bearer,
         ));
 
-    let v1 = Router::new()
+    let health = Router::new()
         .route("/v1/health", get(health_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            throttle_health,
+        ));
+
+    let v1 = Router::new()
+        .merge(health)
         .merge(authed)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(security_headers))
