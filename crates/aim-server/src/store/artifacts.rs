@@ -1,11 +1,45 @@
+use std::path::PathBuf;
+
 use aim_proto::address::AgentId;
 use aim_proto::artifact::{compress_q6, decompress_verified_with_sha384};
 use aim_proto::guard::artifact_content_issue;
 use aim_proto::wire::{check_artifact_name, check_sha256, ArtifactInfo};
 use aim_proto::MAX_ARTIFACT_BR_BYTES;
+use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 
 use super::{now_ms, HostVisibility, Store, StoreError};
+
+struct StagingFileGuard(Option<PathBuf>);
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn promote_staging_file(staging_path: &PathBuf, blob_path: &PathBuf) -> Result<(), StoreError> {
+    if let Ok(meta) = std::fs::symlink_metadata(blob_path) {
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::Internal(format!(
+                "refusing to overwrite symlink {}",
+                blob_path.display()
+            )));
+        }
+    }
+    #[cfg(windows)]
+    if blob_path.exists() {
+        let _ = std::fs::remove_file(blob_path);
+    }
+    std::fs::rename(staging_path, blob_path).map_err(|e| {
+        StoreError::Internal(format!(
+            "cannot place artifact {}: {e}",
+            blob_path.display()
+        ))
+    })
+}
 
 impl Store {
     pub fn put_artifact(
@@ -34,19 +68,49 @@ impl Store {
             )));
         }
 
+        // Perform CPU-heavy compression and disk staging + fsync before
+        // acquiring SQLite write locks so concurrent DB writers are never starved.
+        // Canonical Q6 storage prevents alternate encodings of the same content
+        // from replacing a small accounted blob with a much larger one.
+        let (_, canonical_br) = compress_q6(&raw).map_err(StoreError::BadRequest)?;
+        let canonical_len = canonical_br.len() as u64;
+        if canonical_len > self.cfg.max_artifacts_total_bytes {
+            return Err(StoreError::StorageFull(format!(
+                "artifact storage quota exceeded (max {} bytes)",
+                self.cfg.max_artifacts_total_bytes
+            )));
+        }
+        if canonical_len > self.cfg.max_artifacts_bytes_per_host {
+            return Err(StoreError::StorageFull(format!(
+                "per-host artifact storage quota exceeded for host '{host}' (max {} bytes)",
+                self.cfg.max_artifacts_bytes_per_host
+            )));
+        }
+
+        let mut suffix = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let staging_path = self.artifacts_dir.join(format!(
+            ".staging.{sha256}.{:016x}.tmp",
+            u64::from_le_bytes(suffix)
+        ));
+        aim_fs::write_private_atomic(&staging_path, &canonical_br, false)
+            .map_err(StoreError::Internal)?;
+        let mut staging_guard = StagingFileGuard(Some(staging_path.clone()));
+
         // Lock file IO before DB connection to enforce consistent lock order with prune_expired
         let _io_guard = self
             .artifact_io_lock
             .lock()
             .map_err(|_| StoreError::Internal("artifact lock poisoned".into()))?;
 
-        let db = self
+        let mut db = self
             .conn
             .lock()
             .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_ms();
 
-        let existing_exp: Option<i64> = db
+        let existing_exp: Option<i64> = tx
             .query_row(
                 "SELECT expires_ms FROM artifacts WHERE sha256 = ?1",
                 [sha256],
@@ -58,14 +122,11 @@ impl Store {
         if !already_unexpired {
             // A previous share must not become live again if the same digest
             // is uploaded after expiry while its old message still exists.
-            db.execute("DELETE FROM artifact_shares WHERE sha256=?1", [sha256])?;
-            db.execute("DELETE FROM artifact_owners WHERE sha256=?1", [sha256])?;
+            tx.execute("DELETE FROM artifact_shares WHERE sha256=?1", [sha256])?;
+            tx.execute("DELETE FROM artifact_owners WHERE sha256=?1", [sha256])?;
         }
 
-        // Canonical Q6 storage prevents alternate encodings of the same content
-        // from replacing a small accounted blob with a much larger one.
-        let (_, canonical_br) = compress_q6(&raw).map_err(StoreError::BadRequest)?;
-        let old_bytes: i64 = db
+        let old_bytes: i64 = tx
             .query_row(
                 "SELECT br_bytes FROM artifacts WHERE sha256=?1",
                 [sha256],
@@ -74,14 +135,14 @@ impl Store {
             .optional()?
             .unwrap_or(0);
         // Expired files occupy disk until pruning actually removes them.
-        let current_bytes: i64 = db.query_row(
+        let current_bytes: i64 = tx.query_row(
             "SELECT COALESCE(SUM(br_bytes), 0) FROM artifacts",
             [],
             |r| r.get(0),
         )?;
         let next_bytes = (current_bytes as u64)
             .saturating_sub(old_bytes as u64)
-            .saturating_add(canonical_br.len() as u64);
+            .saturating_add(canonical_len);
         if next_bytes > self.cfg.max_artifacts_total_bytes {
             return Err(StoreError::StorageFull(format!(
                 "artifact storage quota exceeded (max {} bytes)",
@@ -89,9 +150,33 @@ impl Store {
             )));
         }
 
-        let blob_path = self.artifacts_dir.join(format!("{sha256}.br"));
-        aim_fs::write_private_atomic(&blob_path, &canonical_br, true)
-            .map_err(StoreError::Internal)?;
+        let host_owns_existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM artifact_owners WHERE sha256=?1 AND host=?2)",
+            params![sha256, host],
+            |r| r.get(0),
+        )?;
+        let host_current_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(a.br_bytes), 0)
+             FROM artifacts a
+             JOIN artifact_owners o ON o.sha256 = a.sha256
+             WHERE o.host = ?1",
+            [host],
+            |r| r.get(0),
+        )?;
+        let old_host_bytes = if host_owns_existing {
+            old_bytes as u64
+        } else {
+            0
+        };
+        let next_host_bytes = (host_current_bytes as u64)
+            .saturating_sub(old_host_bytes)
+            .saturating_add(canonical_len);
+        if next_host_bytes > self.cfg.max_artifacts_bytes_per_host {
+            return Err(StoreError::StorageFull(format!(
+                "per-host artifact storage quota exceeded for host '{host}' (max {} bytes)",
+                self.cfg.max_artifacts_bytes_per_host
+            )));
+        }
 
         let expires_ms = now.saturating_add(self.cfg.default_message_ttl_ms);
         let info = ArtifactInfo {
@@ -99,13 +184,13 @@ impl Store {
             sha384: Some(sha384.clone()),
             name: name.to_string(),
             raw_bytes: raw.len() as u64,
-            br_bytes: canonical_br.len() as u64,
+            br_bytes: canonical_len,
             sender: agent_id.to_string(),
             created_ms: now,
             expires_ms,
         };
 
-        db.execute(
+        tx.execute(
             "INSERT INTO artifacts(sha256, sha384, name, sender, host, raw_bytes, br_bytes, created_ms, expires_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(sha256) DO UPDATE SET
@@ -129,13 +214,18 @@ impl Store {
                 info.expires_ms,
             ],
         )?;
-        db.execute(
+        tx.execute(
             "INSERT INTO artifact_owners(sha256, host, expires_ms)
              VALUES(?1, ?2, ?3)
              ON CONFLICT(sha256, host) DO UPDATE SET
                expires_ms = MAX(artifact_owners.expires_ms, excluded.expires_ms)",
             params![&info.sha256, host, info.expires_ms],
         )?;
+
+        let blob_path = self.artifacts_dir.join(format!("{sha256}.br"));
+        promote_staging_file(&staging_path, &blob_path)?;
+        staging_guard.0 = None;
+        tx.commit()?;
 
         Ok(info)
     }
