@@ -1,14 +1,16 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aim_proto::address::AgentId;
 use aim_proto::wire::{
-    AckRequest, BuildInfo, ClaimRequest, DeregisterRequest, HealthResponse, MultiInboxRequest,
-    MultiInboxResponse, RegisterRequest, ReleaseRequest, SendRequest,
+    check_sha256, AckRequest, BuildInfo, ClaimRequest, DeregisterRequest, HealthResponse,
+    MultiInboxRequest, MultiInboxResponse, RegisterRequest, ReleaseRequest, SendRequest,
 };
 use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_WAIT_SECS, PROTOCOL};
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{CONNECTION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -20,6 +22,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 
+use crate::audit::{is_authz_denial, store_error_reason, AuditLogger};
 use crate::auth::{require_bearer, resolve_client_ip, AuthState, AuthenticatedHost, IpRateLimiter};
 use crate::store::{SendNotify, Store, StoreError};
 
@@ -167,6 +170,7 @@ pub struct HubState {
     pub read_limiter: Arc<HostRateLimiter>,
     pub health_limiter: IpRateLimiter,
     pub body_read_timeout: Duration,
+    pub audit: Arc<AuditLogger>,
 }
 
 pub struct HostRateLimiter {
@@ -367,6 +371,25 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     resp
 }
 
+async fn audit_auth_middleware(
+    State(state): State<HubState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string());
+    let method = req.method().as_str().to_string();
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        state
+            .audit
+            .record_auth_deny(peer_ip.as_deref(), &method, "unauthorized");
+    }
+    resp
+}
+
 pub fn build_router(base_path: &str, state: HubState) -> Router {
     let write_limited = Router::new()
         .route("/v1/register", post(register_handler))
@@ -435,6 +458,10 @@ pub fn build_router(base_path: &str, state: HubState) -> Router {
         .merge(health)
         .merge(authed)
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            audit_auth_middleware,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
@@ -501,9 +528,34 @@ async fn register_handler(
     Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<aim_proto::wire::RegisterResponse>, ApiError> {
+    let validated_agent = AgentId::from_local(&host, &req.agent)
+        .ok()
+        .map(|id| id.to_string());
     let store = state.store.clone();
-    let res = blocking(move || store.register(&host, req)).await?;
-    Ok(Json(res))
+    let audit_host = host.clone();
+    match blocking(move || store.register(&host, req)).await {
+        Ok(res) => {
+            state
+                .audit
+                .record_register(&audit_host, Some(&res.agent), "allow", None);
+            Ok(Json(res))
+        }
+        Err(ApiError(err)) => {
+            let reason = store_error_reason(&err);
+            state.audit.record_register(
+                &audit_host,
+                validated_agent.as_deref(),
+                "deny",
+                Some(reason),
+            );
+            if is_authz_denial(&err) {
+                state
+                    .audit
+                    .record_authz_deny(&audit_host, "register", reason);
+            }
+            Err(ApiError(err))
+        }
+    }
 }
 
 async fn deregister_handler(
@@ -511,9 +563,34 @@ async fn deregister_handler(
     Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
     Json(req): Json<DeregisterRequest>,
 ) -> Result<Json<aim_proto::wire::DeregisterResponse>, ApiError> {
+    let validated_agent = AgentId::from_local(&host, &req.agent)
+        .ok()
+        .map(|id| id.to_string());
     let store = state.store.clone();
-    let res = blocking(move || store.deregister(&host, req)).await?;
-    Ok(Json(res))
+    let audit_host = host.clone();
+    match blocking(move || store.deregister(&host, req)).await {
+        Ok(res) => {
+            state
+                .audit
+                .record_deregister(&audit_host, Some(&res.agent), "allow", None);
+            Ok(Json(res))
+        }
+        Err(ApiError(err)) => {
+            let reason = store_error_reason(&err);
+            state.audit.record_deregister(
+                &audit_host,
+                validated_agent.as_deref(),
+                "deny",
+                Some(reason),
+            );
+            if is_authz_denial(&err) {
+                state
+                    .audit
+                    .record_authz_deny(&audit_host, "deregister", reason);
+            }
+            Err(ApiError(err))
+        }
+    }
 }
 
 async fn send_handler(
@@ -521,12 +598,47 @@ async fn send_handler(
     Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
     Json(req): Json<SendRequest>,
 ) -> Result<Json<aim_proto::wire::SendResponse>, ApiError> {
+    let perf = req.performative.as_str().to_string();
+    let validated_agent = AgentId::from_local(&host, &req.agent)
+        .ok()
+        .map(|id| id.to_string());
     let store = state.store.clone();
-    let (res, notify) = blocking(move || store.send(&host, req)).await?;
-    if let Some(event) = notify {
-        state.notifier.notify(&event);
+    let audit_host = host.clone();
+    match blocking(move || store.send(&host, req)).await {
+        Ok((res, notify)) => {
+            state.audit.record_send(
+                &audit_host,
+                validated_agent.as_deref(),
+                &perf,
+                Some(res.seq),
+                Some(&res.thread),
+                Some(res.duplicate),
+                "allow",
+                None,
+            );
+            if let Some(event) = notify {
+                state.notifier.notify(&event);
+            }
+            Ok(Json(res))
+        }
+        Err(ApiError(err)) => {
+            let reason = store_error_reason(&err);
+            state.audit.record_send(
+                &audit_host,
+                validated_agent.as_deref(),
+                &perf,
+                None,
+                None,
+                None,
+                "deny",
+                Some(reason),
+            );
+            if is_authz_denial(&err) || matches!(err, StoreError::Conflict(_)) {
+                state.audit.record_authz_deny(&audit_host, "send", reason);
+            }
+            Err(ApiError(err))
+        }
     }
-    Ok(Json(res))
 }
 
 #[derive(Deserialize)]
@@ -757,8 +869,18 @@ async fn thread_handler(
     Query(q): Query<ThreadQuery>,
 ) -> Result<Json<aim_proto::wire::ThreadResponse>, ApiError> {
     let store = state.store.clone();
-    let res = blocking(move || store.thread_after(&host, &thread, q.after)).await?;
-    Ok(Json(res))
+    let audit_host = host.clone();
+    match blocking(move || store.thread_after(&host, &thread, q.after)).await {
+        Ok(res) => Ok(Json(res)),
+        Err(ApiError(err)) => {
+            if is_authz_denial(&err) {
+                state
+                    .audit
+                    .record_authz_deny(&audit_host, "thread_get", store_error_reason(&err));
+            }
+            Err(ApiError(err))
+        }
+    }
 }
 
 async fn put_artifact_handler(
@@ -768,20 +890,38 @@ async fn put_artifact_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<aim_proto::wire::ArtifactInfo>, ApiError> {
+    let safe_sha = check_sha256(&sha256).ok().map(|_| sha256.clone());
     let Some(agent) = headers
         .get("X-Aim-Agent")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
     else {
+        state.audit.record_artifact_put(
+            &host,
+            None,
+            safe_sha.as_deref(),
+            "deny",
+            Some("missing_agent_header"),
+        );
         return Err(ApiError(StoreError::BadRequest(
             "missing X-Aim-Agent header".into(),
         )));
     };
+    let validated_agent = AgentId::from_local(&host, &agent)
+        .ok()
+        .map(|id| id.to_string());
     let Some(name) = headers
         .get("X-Aim-Name")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
     else {
+        state.audit.record_artifact_put(
+            &host,
+            validated_agent.as_deref(),
+            safe_sha.as_deref(),
+            "deny",
+            Some("missing_name_header"),
+        );
         return Err(ApiError(StoreError::BadRequest(
             "missing X-Aim-Name header".into(),
         )));
@@ -791,13 +931,47 @@ async fn put_artifact_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("br-q6");
     if encoding != "br-q6" {
+        state.audit.record_artifact_put(
+            &host,
+            validated_agent.as_deref(),
+            safe_sha.as_deref(),
+            "deny",
+            Some("invalid_encoding"),
+        );
         return Err(ApiError(StoreError::BadRequest(
             "X-Aim-Encoding must be br-q6".into(),
         )));
     }
     let store = state.store.clone();
-    let info = blocking(move || store.put_artifact(&host, &agent, &sha256, &name, &body)).await?;
-    Ok(Json(info))
+    let audit_host = host.clone();
+    match blocking(move || store.put_artifact(&host, &agent, &sha256, &name, &body)).await {
+        Ok(info) => {
+            state.audit.record_artifact_put(
+                &audit_host,
+                Some(&info.sender),
+                Some(&info.sha256),
+                "allow",
+                None,
+            );
+            Ok(Json(info))
+        }
+        Err(ApiError(err)) => {
+            let reason = store_error_reason(&err);
+            state.audit.record_artifact_put(
+                &audit_host,
+                validated_agent.as_deref(),
+                safe_sha.as_deref(),
+                "deny",
+                Some(reason),
+            );
+            if is_authz_denial(&err) {
+                state
+                    .audit
+                    .record_authz_deny(&audit_host, "artifact_put", reason);
+            }
+            Err(ApiError(err))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -812,9 +986,33 @@ async fn get_artifact_handler(
     Query(q): Query<ArtifactQuery>,
 ) -> Result<Response, ApiError> {
     let as_br = q.encoding.as_deref() == Some("br");
+    let safe_sha = check_sha256(&sha256).ok().map(|_| sha256.clone());
     let store = state.store.clone();
-    let (name, sha384, data) =
-        blocking(move || store.get_artifact_with_digest(&host, &sha256, as_br)).await?;
+    let audit_host = host.clone();
+    let (name, sha384, data) = match blocking(move || {
+        store.get_artifact_with_digest(&host, &sha256, as_br)
+    })
+    .await
+    {
+        Ok(res) => {
+            state
+                .audit
+                .record_artifact_get(&audit_host, safe_sha.as_deref(), "allow", None);
+            res
+        }
+        Err(ApiError(err)) => {
+            let reason = store_error_reason(&err);
+            state
+                .audit
+                .record_artifact_get(&audit_host, safe_sha.as_deref(), "deny", Some(reason));
+            if is_authz_denial(&err) {
+                state
+                    .audit
+                    .record_authz_deny(&audit_host, "artifact_get", reason);
+            }
+            return Err(ApiError(err));
+        }
+    };
 
     let mut resp = Response::new(axum::body::Body::from(data));
     resp.headers_mut().insert(

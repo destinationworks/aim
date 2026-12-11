@@ -1,4 +1,5 @@
 pub(crate) mod assignment;
+pub mod audit;
 pub mod auth;
 pub mod certs;
 pub mod config;
@@ -21,12 +22,13 @@ use axum_server::tls_rustls::RustlsConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::audit::AuditLogger;
 use crate::auth::{AuthRateLimiter, AuthState, IpRateLimiter, KeyRing, TrustedProxies};
 use crate::config::ServerConfig;
 use crate::handlers::{
     build_router, HostRateLimiter, HubState, SeqNotifier, WaiterTracker, DEFAULT_BODY_READ_TIMEOUT,
 };
-use crate::store::{Store, StoreConfig};
+use crate::store::{HostAuthzPolicy, SharedHostAuthz, Store, StoreConfig};
 
 pub const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,6 +143,7 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         max_artifacts_bytes_per_host: cfg.max_artifacts_bytes_per_host,
         agent_retention_ms: (cfg.agent_retention_secs as i64) * 1000,
         groups: cfg.groups.clone(),
+        authz: SharedHostAuthz::new(HostAuthzPolicy::from_server_config(cfg)),
     };
     let keyring = KeyRing::from_config_with_policy(&cfg.keys, &cfg.groups, cfg.crypto_policy)?;
     let store = Store::open_with_keyring(&cfg.data_dir, store_cfg, keyring.clone())?;
@@ -160,6 +163,7 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
     let ack_limiter = Arc::new(HostRateLimiter::new(cfg.writes_per_minute_per_host));
     let read_limiter = Arc::new(HostRateLimiter::new(cfg.reads_per_minute_per_host));
     let health_limiter = IpRateLimiter::new(cfg.health_requests_per_minute);
+    let audit = Arc::new(AuditLogger::new());
     Ok(HubState {
         store,
         auth,
@@ -170,6 +174,7 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         read_limiter,
         health_limiter,
         body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+        audit,
     })
 }
 
@@ -350,11 +355,13 @@ pub async fn serve_with_timeouts(
         }
     });
 
-    // Unix SIGHUP reload (atomically updates TLS config + keyring/policy without split-brain)
+    // Unix SIGHUP reload (atomically updates TLS config + keyring/policy/authz without split-brain)
     #[cfg(unix)]
     if let Some(cfg_path) = config_path {
         let keyring = state.auth.keyring.clone();
         let trusted_proxies = state.auth.trusted_proxies.clone();
+        let reload_store = state.store.clone();
+        let reload_audit = state.audit.clone();
         let reload_tls = tls.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
@@ -376,8 +383,19 @@ pub async fn serve_with_timeouts(
                                         new_cfg.crypto_policy,
                                     ) {
                                         Ok(n) => {
-                                            let _ = trusted_proxies.reload(&new_cfg.trusted_proxies);
+                                            let _ =
+                                                trusted_proxies.reload(&new_cfg.trusted_proxies);
+                                            reload_store.reload_authz(
+                                                HostAuthzPolicy::from_server_config(&new_cfg),
+                                            );
                                             reload_tls.reload_from_config(new_tls_cfg);
+                                            reload_audit.record_key_reload(
+                                                true,
+                                                n,
+                                                new_cfg.groups.len(),
+                                                Some(new_cfg.crypto_policy.as_str()),
+                                                None,
+                                            );
                                             eprintln!(
                                                 "aim-server: SIGHUP: reloaded {n} keys, {} groups, and TLS policy '{}' from {}",
                                                 new_cfg.groups.len(),
@@ -385,20 +403,47 @@ pub async fn serve_with_timeouts(
                                                 cfg_path.display()
                                             );
                                         }
-                                        Err(e) => eprintln!(
-                                            "aim-server: SIGHUP: failed reloading keys/groups: {e}"
-                                        ),
+                                        Err(e) => {
+                                            reload_audit.record_key_reload(
+                                                false,
+                                                0,
+                                                new_cfg.groups.len(),
+                                                Some(new_cfg.crypto_policy.as_str()),
+                                                Some("keyring_reload_failed"),
+                                            );
+                                            eprintln!(
+                                                "aim-server: SIGHUP: failed reloading keys/groups: {e}"
+                                            );
+                                        }
                                     }
                                 }
-                                Err(e) => eprintln!(
-                                    "aim-server: SIGHUP: failed reloading TLS config (keeping existing TLS and auth): {e}"
-                                ),
+                                Err(e) => {
+                                    reload_audit.record_key_reload(
+                                        false,
+                                        0,
+                                        new_cfg.groups.len(),
+                                        Some(new_cfg.crypto_policy.as_str()),
+                                        Some("tls_reload_failed"),
+                                    );
+                                    eprintln!(
+                                        "aim-server: SIGHUP: failed reloading TLS config (keeping existing TLS and auth): {e}"
+                                    );
+                                }
                             }
                         }
-                        Err(e) => eprintln!(
-                            "aim-server: SIGHUP: failed reading config {}: {e}",
-                            cfg_path.display()
-                        ),
+                        Err(e) => {
+                            reload_audit.record_key_reload(
+                                false,
+                                0,
+                                0,
+                                None,
+                                Some("config_load_failed"),
+                            );
+                            eprintln!(
+                                "aim-server: SIGHUP: failed reading config {}: {e}",
+                                cfg_path.display()
+                            );
+                        }
                     }
                 }
             }

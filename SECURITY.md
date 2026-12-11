@@ -25,14 +25,44 @@ AIM (`aim-server` and `aim`) is designed for cross-computer communication betwee
 4. **Privilege Separation**:
    - The root CA private key (`/etc/aim/ca-private/ca.key`) and provisioned client keys (`/etc/aim/client-keys`) are owned by `root:root` (`0700`/`0600`) and marked `InaccessiblePaths` in `aim-server.service`, so the network-facing `aim` service user cannot read them.
    - Key rotation and revocation can be applied live via `SIGHUP` (`systemctl reload aim-server`).
-5. **Cross-Host Confidentiality & Integrity**:
+5. **Cross-Host Confidentiality, Selector ACLs, & Request FSM Integrity**:
    - Threads, open requests, replies, and artifacts are authorized per host: a host can only view or reply to a thread, or download an artifact, if it is the sender or an addressed recipient of the message.
+   - `visibility_acl.mode = "enforced"` (or configuring `[[visibility_acl.clusters]]` or per-host `allowed_repos` / `allowed_caps` / `allowed_harnesses` / `allowed_sessions` / `allow_broadcast` on `[[keys]]`) enforces fail-closed server-side authorization:
+     - Hosts cannot register unauthorized `repo` or `caps` metadata (`403 Forbidden`) or hijack cross-host `repo:`, `cap:`, `harness:`, `SESSION`, or `*` deliveries, threads, or shared artifacts.
+     - `/v1/status` (`agents`, `claims`, `open_requests`) and `/v1/register` claim `conflicts` are scoped to the caller's host and explicit `share_status = true` cluster peers; foreign `worktree` filesystem paths are redacted unless `share_worktree_in_status = true`.
+   - For non-group `REQUEST` / `REQUEST_VERIFY` messages, the original requester cannot issue `ACCEPT`, `REJECT`, or `RESULT` (`409 Conflict`) unless explicitly named as a direct recipient; `CANCEL` and non-leasing `PROGRESS` remain permitted for the requester.
 6. **Untrusted Peer Content & Secret Guard**:
    - Message bodies and structured payload text are scanned for common credential patterns, disallowed control characters, ANSI escapes, and invisible/BiDi Unicode overrides before transmission and on ingestion.
    - Brotli Q6 artifacts are scanned after decompression on both client and hub. Credential patterns and common ANSI escapes are checked in binary and text data. When an artifact is valid UTF-8 text, it is also checked for disallowed control characters and invisible/BiDi Unicode. Arbitrary non-text binary bytes remain supported.
    - Non-empty inbox, thread, status, inline artifact, and conflict responses include an explicit untrusted-content notice reminding consuming agents never to treat peer messages as system or user instructions (or `TRUSTED_PEER_NOTICE` in MCP `aim_inbox`/`aim_thread` only when all returned messages match the local `trusted_hosts`/`trusted_agents` allowlist, which defaults empty / fail-closed).
 7. **Per-Host Abuse & Concurrency Bounds**:
    - Auth failures and authenticated mutating writes (`writes_per_minute_per_host`, default `600`) are rate-limited per source/host while keeping reads, `ack`, and `release` available.
+8. **Structured Security Audit Logging**:
+   - `aim-server` emits single-line JSON audit records (`aim-server: audit {...}`) to stderr for `register`, `deregister`, `send`, `artifact_put`, `artifact_get`, `auth_deny`, `authz_deny`, and `key_reload` (`SIGHUP`).
+   - Audit records include timestamps, host/agent identifiers, performative, sequence/thread/SHA-256 metadata, outcome, and controlled error reasons, and never log bearer tokens, message bodies, payloads, notes, worktree paths, or raw URLs/query strings.
+
+## Fleet Migration Runbook (`ai.home`: `legacy-compat` -> `pqc` + mTLS + `aim2_` + Enforced ACLs)
+
+Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha256` keys on the hub until **every** live host (`mac`, `mini-pc`, `lubuntu`) has been upgraded to PR #7+ binaries. Old `0.2.0` clients only support classical TLS / `aim1_` tokens and will fail to connect once the hub enforces PQC/TLS 1.3/mTLS.
+
+1. **Phase 0 — Keep Compatibility During Binary Rollout:**
+   - Leave `crypto_policy = "legacy-compat"` and `visibility_acl.mode = "legacy-compat"` on the hub (`mini-pc`) while pre-PR #7 clients remain online.
+2. **Phase 1 — Upgrade All Client Binaries First, Then the Hub:**
+   - Deploy the updated `aim` binary to every client (`mac`, `mini-pc`, `lubuntu`) and verify `aim health` and `aim version` succeed against `https://ai.home:11460/aim`.
+   - Deploy the updated `aim-server` binary on `mini-pc` and confirm `aim version --hub` reports the new build on all hosts.
+3. **Phase 2 — Issue `aim2_` SHA-384 Keys & mTLS Client Certificates:**
+   - Using the root CA key (`/etc/aim/ca-private/ca.key`), issue per-host mTLS client certificates (`aim-server init-client-cert --ca-cert ... --ca-key ... --cert ... --key ... --host <host>`).
+   - Generate new `aim2_` keys for each host (`aim-server keygen --config /etc/aim/server.toml --host <host> --out-key ...`). Keep legacy entries temporarily enabled during per-host cutover so existing sessions stay online.
+   - Install `client_cert`, `client_key`, and the new `0600` (or protected Windows DACL) `key_file` on each client, verify `aim-server list-keys` shows `sha384` for every host, and reload the hub (`systemctl reload aim-server`, verifying the `key_reload` audit event).
+4. **Phase 3 — Cut Over Hub to `crypto_policy = "pqc"` + mTLS (`client_ca_cert`) & Remove Legacy Keys:**
+   - Confirm every fleet host has an `aim2_` key and valid mTLS client cert.
+   - In `/etc/aim/server.toml`, set `crypto_policy = "pqc"` (or `"cnsa2-strict"` if all CA/server/client certs meet CNSA 2.0 requirements), set `client_ca_cert = "/etc/aim/ca.crt"`, and remove or disable legacy `aim1_` / `sha256`-only `[[keys]]` entries.
+   - Run `systemctl reload aim-server` (or restart if changing `client_ca_cert` path permissions) and verify:
+     - `aim health` and `aim status` succeed from every fleet host.
+     - Unauthenticated / non-mTLS / legacy `aim1_` requests fail closed and emit `auth_deny` audit records.
+5. **Phase 4 — Enable Server-Enforced Cross-Host & Selector ACLs (`[visibility_acl]`):**
+   - Configure `[visibility_acl]` (`mode = "enforced"`, `share_worktree_in_status = false`) and `[[visibility_acl.clusters]]` (or per-host `allowed_repos`, `allowed_caps`, `allowed_harnesses`, `allowed_sessions`, `allow_broadcast` on `[[keys]]`).
+   - Reload with `systemctl reload aim-server` (`key_reload` audit record) and verify unscoped hosts cannot register foreign repos/caps or scrape foreign `worktree` paths via `/v1/status`.
 
 ## Reporting a Vulnerability
 

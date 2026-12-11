@@ -14,8 +14,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    explicit_artifact_refs, host_can_view_message, now_ms, CachedAgentMeta, HostVisibility,
-    SendNotify, Store, StoreError, VISIBLE_MESSAGE_LIMIT,
+    explicit_artifact_refs, host_can_view_message_with_authz, now_ms, CachedAgentMeta,
+    HostAuthzPolicy, HostVisibility, SendNotify, Store, StoreError, VISIBLE_MESSAGE_LIMIT,
 };
 
 fn estimate_message_bytes(msg: &Message) -> usize {
@@ -144,6 +144,10 @@ impl Store {
             .map(|_| send_request_fingerprint(&req))
             .transpose()?;
         let sender_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
+        let authz = self.authz();
+        authz
+            .check_agent_identity(&sender_id)
+            .map_err(StoreError::Forbidden)?;
         let sender_str = sender_id.to_string();
         let now = now_ms();
         let requested_group = selectors.iter().find_map(|selector| match selector {
@@ -507,7 +511,13 @@ impl Store {
             };
 
             // Host isolation: can caller host view this parent message?
-            if !host_can_view_message(&tx, host, &parent_sender, &parent_to_json)? {
+            if !host_can_view_message_with_authz(
+                &tx,
+                host,
+                &parent_sender,
+                &parent_to_json,
+                &authz,
+            )? {
                 return Err(StoreError::NotFound(format!(
                     "parent message seq {parent_seq_u64} not found"
                 )));
@@ -567,6 +577,19 @@ impl Store {
                 {
                     return Err(StoreError::Conflict(
                         "group task controls are limited to the persisted assignee".into(),
+                    ));
+                }
+                if parent_assigned_group.is_none()
+                    && parent_sender == sender_str
+                    && !sender_is_direct_recipient
+                    && matches!(
+                        req.performative,
+                        Performative::Accept | Performative::Reject | Performative::Result
+                    )
+                {
+                    return Err(StoreError::Conflict(
+                        "original requester cannot ACCEPT, REJECT, or send RESULT on own request"
+                            .into(),
                     ));
                 }
                 if sender_requester_progress && req.lease_secs.is_some() {
@@ -811,6 +834,7 @@ impl Store {
             })?;
         let seq_head = seq_head.max(0) as u64;
 
+        let authz = self.authz();
         let (messages, next_after, _) = Self::inbox_in_tx(
             &tx,
             &agent_id,
@@ -822,6 +846,7 @@ impl Store {
             now,
             seq_head,
             None,
+            &authz,
         )?;
 
         tx.commit()?;
@@ -895,6 +920,7 @@ impl Store {
             })?;
         let seq_head = seq_head.max(0) as u64;
 
+        let authz = self.authz();
         let mut meta_cache: HashMap<String, CachedAgentMeta> = HashMap::new();
         let mut stale_candidates = Vec::new();
         let mut inboxes = Vec::with_capacity(resolved.len());
@@ -920,6 +946,7 @@ impl Store {
                 now,
                 seq_head,
                 Some(remaining_bytes),
+                &authz,
             )?;
             remaining_messages = remaining_messages.saturating_sub(messages.len());
             remaining_bytes = remaining_bytes.saturating_sub(used_bytes);
@@ -957,13 +984,24 @@ impl Store {
         now: i64,
         seq_head: u64,
         remaining_bytes: Option<usize>,
+        authz: &HostAuthzPolicy,
     ) -> Result<(Vec<Message>, u64, usize), StoreError> {
         use rusqlite::types::Value as SqlValue;
 
+        let effective_repo = meta
+            .repo
+            .as_deref()
+            .filter(|repo| authz.host_allows_repo(&agent_id.host, repo));
+        let effective_caps: Vec<String> = meta
+            .caps
+            .iter()
+            .filter(|cap| authz.host_allows_cap(&agent_id.host, cap))
+            .cloned()
+            .collect();
         let recipient = Recipient {
             id: agent_id,
-            repo: meta.repo.as_deref(),
-            caps: &meta.caps,
+            repo: effective_repo,
+            caps: &effective_caps,
         };
         let effective_after = after_i64.unwrap_or(meta.read_position as i64);
 
@@ -974,10 +1012,10 @@ impl Store {
             agent_id.to_string(),
             agent_id.session.clone(),
         ];
-        if let Some(ref repo) = meta.repo {
+        if let Some(repo) = effective_repo {
             candidate_selectors.push(format!("repo:{repo}"));
         }
-        for cap in &meta.caps {
+        for cap in &effective_caps {
             candidate_selectors.push(format!("cap:{cap}"));
         }
 
@@ -1035,6 +1073,7 @@ impl Store {
             let selectors: Vec<Selector> = to_strings
                 .iter()
                 .filter_map(|s| Selector::parse(s).ok())
+                .filter(|sel| authz.selector_visible_to_host(sel, &sender_id.host, &agent_id.host))
                 .collect();
             if deliverable(&selectors, &sender_id, &recipient, include_self) {
                 if messages.len() >= max_rows {
@@ -1139,7 +1178,8 @@ impl Store {
         let mut accepted_by = None;
         let mut accept_expires_ms = None;
         let mut closed = false;
-        let mut visibility = HostVisibility::new(&db, caller_host);
+        let authz = self.authz();
+        let mut visibility = HostVisibility::new_with_authz(&db, caller_host, &authz);
         let mut caller_has_visible = false;
         let mut truncated = false;
 
