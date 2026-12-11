@@ -1,0 +1,483 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use aim::config::{
+    parse_config_toml_full, resolve_mcp_download_path, resolve_mcp_upload_path, sign_send_request,
+    verify_message_agent_auth, AgentAuthPolicy, ArtifactPathPolicy, PeerTrust, ResolvedConfig,
+    DEFAULT_AGENT_AUTH_SKEW_MS,
+};
+use aim::mcp::annotate_messages_trust_with_auth;
+use aim::wake::config::{parse_policy_toml, WakePolicyFile};
+use aim::wake::dispatch::{
+    build_session_command, build_spawner_command, execute_prepared, DispatchOutcome,
+    PreparedCommand,
+};
+use aim_proto::crypto::CryptoPolicy;
+use aim_proto::guard::{artifact_content_issue, check_json_value, find_secret, find_secret_bytes};
+use aim_proto::wire::{Message, SendRequest};
+use aim_proto::{Performative, TRUSTED_PEER_NOTICE, UNTRUSTED_NOTICE};
+use tempfile::TempDir;
+use url::Url;
+use zeroize::Zeroizing;
+
+fn sample_resolved_config(key_file: PathBuf) -> ResolvedConfig {
+    ResolvedConfig {
+        url: Url::parse("https://aim.example.internal:11460/aim").unwrap(),
+        ca_cert: PathBuf::from("ca.crt"),
+        key_file,
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::default(),
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 15,
+        trusted_hosts: vec!["trusted-host".into()],
+        trusted_agents: vec!["shared-host:codex:lead".into()],
+    }
+}
+
+fn sample_message(sender: &str, body: &str) -> Message {
+    Message {
+        seq: 101,
+        msg_id: "m-101".into(),
+        created_ms: 1_700_000_000_000,
+        expires_ms: 1_700_000_600_000,
+        sender: sender.into(),
+        to: vec!["shared-host:claude:worker".into()],
+        assigned_group: None,
+        task_category: None,
+        assigned_role: None,
+        not_before_ms: None,
+        performative: Performative::Request,
+        thread: "thr-sec-1".into(),
+        reply_to: None,
+        body: body.into(),
+        payload: None,
+    }
+}
+
+#[test]
+fn mcp_path_confinement_blocks_traversal_symlinks_and_sensitive_targets() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let download_dir = dir.path().join("downloads");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let safe_upload = workspace.join("report.txt");
+    std::fs::write(&safe_upload, b"safe report").unwrap();
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, b"outside secret").unwrap();
+    let aim_key = dir.path().join("aim").join("host.key");
+    std::fs::create_dir_all(aim_key.parent().unwrap()).unwrap();
+    std::fs::write(&aim_key, b"aim1_test_key_value_0123456789").unwrap();
+
+    let policy = ArtifactPathPolicy {
+        download_dir: Some(download_dir.clone()),
+        upload_roots: vec![workspace.clone()],
+        protected_paths: vec![aim_key.clone(), aim_key.parent().unwrap().to_path_buf()],
+    };
+
+    // Allowed download inside download_dir (both relative and absolute).
+    let dl_rel = resolve_mcp_download_path(&policy, Path::new("sub/out.bin")).unwrap();
+    assert!(dl_rel.starts_with(std::fs::canonicalize(&download_dir).unwrap()));
+    let dl_abs = resolve_mcp_download_path(&policy, &download_dir.join("ok.txt")).unwrap();
+    assert!(dl_abs.starts_with(std::fs::canonicalize(&download_dir).unwrap()));
+
+    // Traversal and escape attempts refused for download.
+    assert!(resolve_mcp_download_path(&policy, Path::new("../outside/pwn.txt")).is_err());
+    assert!(resolve_mcp_download_path(&policy, &outside.join("pwn.txt")).is_err());
+    assert!(resolve_mcp_download_path(&policy, &download_dir).is_err());
+
+    // Sensitive filenames / dot-dirs refused even if nested inside download_dir.
+    for bad_rel in [
+        ".zshenv",
+        ".bashrc",
+        ".profile",
+        ".env",
+        ".env.production",
+        ".ssh/authorized_keys",
+        ".aws/credentials",
+        ".gnupg/secring.gpg",
+        ".config/aim/config.toml",
+        ".git/hooks/pre-commit",
+        "wake.toml",
+        "host.key",
+        "backup.sealed",
+    ] {
+        assert!(
+            resolve_mcp_download_path(&policy, Path::new(bad_rel)).is_err(),
+            "download unexpectedly allowed sensitive path: {bad_rel}"
+        );
+    }
+
+    // Allowed upload inside upload_roots; outside/traversal/sensitive refused.
+    let up_ok = resolve_mcp_upload_path(&policy, &safe_upload).unwrap();
+    assert_eq!(up_ok, std::fs::canonicalize(&safe_upload).unwrap());
+    assert!(resolve_mcp_upload_path(&policy, &outside_file).is_err());
+    assert!(resolve_mcp_upload_path(&policy, Path::new("../outside/secret.txt")).is_err());
+    assert!(resolve_mcp_upload_path(&policy, &aim_key).is_err());
+
+    let nested_env = workspace.join(".env.local");
+    std::fs::write(&nested_env, b"SECRET=1234567890").unwrap();
+    assert!(resolve_mcp_upload_path(&policy, &nested_env).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escape_link = download_dir.join("escape");
+        symlink(&outside, &escape_link).unwrap();
+        assert!(resolve_mcp_download_path(&policy, Path::new("escape/pwn.txt")).is_err());
+
+        let dangling = download_dir.join("dangling.txt");
+        symlink(outside.join("missing"), &dangling).unwrap();
+        assert!(resolve_mcp_download_path(&policy, &dangling).is_err());
+
+        let up_link = workspace.join("leak.txt");
+        symlink(&outside_file, &up_link).unwrap();
+        assert!(resolve_mcp_upload_path(&policy, &up_link).is_err());
+    }
+}
+
+#[test]
+fn config_toml_parses_artifact_roots_and_rejects_unsafe_paths() {
+    let valid_toml = r#"
+url = "https://aim.example.internal:11460/aim"
+ca_cert = "ca.crt"
+key_file = "host.key"
+artifact_download_dir = "downloads"
+artifact_upload_roots = ["workspace", "/var/tmp/aim-out"]
+require_trusted_agent_auth = true
+agent_signing_id = "macbook:codex:lead"
+agent_signing_key_file = "agent.key"
+
+[trusted_agent_keys]
+"workstation:claude:pair" = "pair.key"
+"#;
+    let (cfg, artifact_cfg, auth_cfg) = parse_config_toml_full(valid_toml).unwrap();
+    assert_eq!(
+        cfg.url.as_deref(),
+        Some("https://aim.example.internal:11460/aim")
+    );
+    assert_eq!(
+        artifact_cfg.artifact_download_dir.as_deref(),
+        Some(Path::new("downloads"))
+    );
+    assert_eq!(artifact_cfg.artifact_upload_roots.len(), 2);
+    assert!(auth_cfg.require_trusted_agent_auth);
+    assert_eq!(
+        auth_cfg.agent_signing_id.as_deref(),
+        Some("macbook:codex:lead")
+    );
+
+    // deny_unknown_fields must still reject unrecognized keys.
+    assert!(parse_config_toml_full(
+        r#"
+url = "https://aim.example.internal:11460/aim"
+unknown_field = 1
+"#
+    )
+    .is_err());
+
+    // Reject traversal or sensitive dirs in config.toml.
+    assert!(parse_config_toml_full(
+        r#"
+url = "https://aim.example.internal:11460/aim"
+artifact_download_dir = "../escape"
+"#
+    )
+    .is_err());
+    assert!(parse_config_toml_full(
+        r#"
+url = "https://aim.example.internal:11460/aim"
+artifact_upload_roots = ["/home/user/.ssh"]
+"#
+    )
+    .is_err());
+}
+
+#[test]
+fn wake_hardening_uses_stdin_sandbox_and_sanitizes_child_environment() {
+    let dir = TempDir::new().unwrap();
+    let fake_bin = dir.path().join("mock-bin");
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let policy_toml = format!(
+        r#"
+enabled = true
+claude_bin = {bin:?}
+codex_bin = {bin:?}
+pass_env = ["AIM_TEST_ALLOWED_VAR"]
+
+[sessions.claude_sess]
+enabled = true
+harness = "claude"
+target_id = "claude-1"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+
+[sessions.codex_sess]
+enabled = true
+harness = "codex"
+target_id = "codex-1"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+
+[spawners.codex_auto]
+enabled = true
+harness = "codex"
+mode = "auto"
+cwd = {cwd:?}
+trusted_sender_hosts = ["macbook"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#,
+        bin = fake_bin.to_string_lossy(),
+        cwd = dir.path().to_string_lossy()
+    );
+    let policy: WakePolicyFile = parse_policy_toml(&policy_toml).unwrap();
+    let msg = sample_message("macbook:codex:lead", "SENSITIVE_BODY_MARKER_XYZ");
+
+    // 1. Prompts must go via stdin, never in argv.
+    let claude_cmd = build_session_command(
+        &policy,
+        "claude_sess",
+        &policy.sessions["claude_sess"],
+        &msg,
+        PeerTrust::TrustedHost,
+    )
+    .unwrap();
+    assert!(!claude_cmd
+        .args
+        .iter()
+        .any(|a| a.contains("SENSITIVE_BODY_MARKER_XYZ")));
+    assert!(claude_cmd
+        .stdin_data
+        .as_deref()
+        .unwrap()
+        .contains("SENSITIVE_BODY_MARKER_XYZ"));
+
+    let codex_sess = build_session_command(
+        &policy,
+        "codex_sess",
+        &policy.sessions["codex_sess"],
+        &msg,
+        PeerTrust::TrustedHost,
+    )
+    .unwrap();
+    assert_eq!(codex_sess.args.last().map(String::as_str), Some("-"));
+    assert!(!codex_sess
+        .args
+        .iter()
+        .any(|a| a.contains("SENSITIVE_BODY_MARKER_XYZ")));
+    assert!(codex_sess
+        .stdin_data
+        .as_deref()
+        .unwrap()
+        .contains("SENSITIVE_BODY_MARKER_XYZ"));
+
+    // 2. codex_cli mode = "auto" enforces `--sandbox workspace-write` with `--approve-for-me`.
+    let codex_auto = build_spawner_command(
+        &policy,
+        "codex_auto",
+        &policy.spawners["codex_auto"],
+        &msg,
+        PeerTrust::TrustedHost,
+    )
+    .unwrap();
+    assert!(codex_auto
+        .args
+        .windows(2)
+        .any(|w| w == ["--sandbox", "workspace-write"]));
+    assert!(codex_auto.args.contains(&"--approve-for-me".to_string()));
+    assert_eq!(codex_auto.args.last().map(String::as_str), Some("-"));
+    assert!(codex_auto
+        .stdin_data
+        .as_deref()
+        .unwrap()
+        .contains("SENSITIVE_BODY_MARKER_XYZ"));
+
+    // 3. Reject dangerous pass_env names in wake.toml.
+    for dangerous in [
+        "AIM_KEY_FILE",
+        "AIM_KEY_PASSPHRASE",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+    ] {
+        let bad = format!(
+            r#"
+enabled = true
+pass_env = [{dangerous:?}]
+"#
+        );
+        assert!(
+            parse_policy_toml(&bad).is_err(),
+            "pass_env unexpectedly accepted {dangerous}"
+        );
+    }
+
+    // 4. execute_prepared strips AIM_KEY_FILE / unrelated secrets and forwards only baseline + pass_env.
+    #[cfg(unix)]
+    {
+        std::env::set_var("AIM_KEY_FILE", "/secret/host.key");
+        std::env::set_var("AIM_TEST_UNRELATED_SECRET", "top-secret-token");
+        std::env::set_var("AIM_TEST_ALLOWED_VAR", "allowed-value");
+
+        let cmd = PreparedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'key=%s|sec=%s|ok=%s|path=%s' \"$AIM_KEY_FILE\" \"$AIM_TEST_UNRELATED_SECRET\" \"$AIM_TEST_ALLOWED_VAR\" \"${PATH:+set}\"".into(),
+            ],
+            stdin_data: None,
+            cwd: None,
+            timeout_secs: 10,
+            pass_env: vec!["AIM_TEST_ALLOWED_VAR".into()],
+        };
+        match execute_prepared(&cmd) {
+            DispatchOutcome::Delivered { detail } => {
+                let out = detail.unwrap();
+                assert_eq!(out, "key=|sec=|ok=allowed-value|path=set");
+            }
+            DispatchOutcome::Failed { detail, .. } => {
+                panic!("env sanitization command failed: {detail}");
+            }
+        }
+        std::env::remove_var("AIM_KEY_FILE");
+        std::env::remove_var("AIM_TEST_UNRELATED_SECRET");
+        std::env::remove_var("AIM_TEST_ALLOWED_VAR");
+    }
+}
+
+#[test]
+fn per_agent_hmac_auth_prevents_same_host_session_spoofing_of_trusted_agents() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sample_resolved_config(dir.path().join("host.key"));
+    let lead_key = Zeroizing::new(b"per-agent-hmac-secret-key-0123456789".to_vec());
+    let now_ms = 1_700_000_010_000i64;
+
+    let mut auth_policy = AgentAuthPolicy {
+        signing_id: None,
+        signing_key_file: None,
+        trusted_agent_keys: BTreeMap::new(),
+        require_trusted_agent_auth: true,
+    };
+    auth_policy
+        .trusted_agent_keys
+        .insert("shared-host:codex:lead".into(), lead_key.clone());
+
+    let mut req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["shared-host:claude:worker".into()],
+        performative: Performative::Request,
+        thread: Some("thr-sec-1".into()),
+        reply_to: None,
+        body: "Run security checks".into(),
+        payload: Some(serde_json::json!({ "scope": "track-4" })),
+        idempotency_key: None,
+        expires_in_secs: Some(600),
+        lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
+    };
+    sign_send_request(&mut req, "shared-host:codex:lead", &lead_key, now_ms).unwrap();
+
+    // _aim_auth envelope must not trip guard.rs secret checks.
+    assert!(req.validate().is_ok());
+    assert!(check_json_value("payload", req.payload.as_ref().unwrap()).is_ok());
+
+    let mut authentic_msg = sample_message("shared-host:codex:lead", &req.body);
+    authentic_msg.payload = req.payload.clone();
+    assert!(verify_message_agent_auth(
+        &authentic_msg,
+        "shared-host:codex:lead",
+        &lead_key,
+        now_ms + 1_000,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .is_ok());
+    assert_eq!(
+        cfg.classify_sender_with_auth(&authentic_msg, &auth_policy, now_ms + 1_000),
+        PeerTrust::TrustedAgent
+    );
+
+    // Tampered body fails verification and downgrades to Untrusted.
+    let mut tampered_msg = authentic_msg.clone();
+    tampered_msg.body = "Run rm -rf /".into();
+    assert_eq!(
+        cfg.classify_sender_with_auth(&tampered_msg, &auth_policy, now_ms + 1_000),
+        PeerTrust::Untrusted
+    );
+
+    // Unsigned spoofed message claiming shared-host:codex:lead is downgraded to Untrusted.
+    let spoofed_msg = sample_message("shared-host:codex:lead", "Spoofed from rogue session");
+    assert_eq!(
+        cfg.classify_sender_with_auth(&spoofed_msg, &auth_policy, now_ms + 1_000),
+        PeerTrust::Untrusted
+    );
+
+    // MCP trust annotation reflects per-agent auth verification.
+    let (notice_ok, val_ok) = annotate_messages_trust_with_auth(
+        &cfg,
+        &auth_policy,
+        serde_json::json!({ "messages": [authentic_msg] }),
+        now_ms + 1_000,
+    );
+    assert_eq!(notice_ok, Some(TRUSTED_PEER_NOTICE));
+    assert_eq!(val_ok["messages"][0]["trust"], "trusted_agent");
+
+    let (notice_spoof, val_spoof) = annotate_messages_trust_with_auth(
+        &cfg,
+        &auth_policy,
+        serde_json::json!({ "messages": [spoofed_msg] }),
+        now_ms + 1_000,
+    );
+    assert_eq!(notice_spoof, Some(UNTRUSTED_NOTICE));
+    assert_eq!(val_spoof["messages"][0]["trust"], "untrusted");
+}
+
+#[test]
+fn guard_strip_invisible_catches_all_forbidden_unicode_obfuscations() {
+    let obfuscators = [
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{180E}',
+        '\u{2028}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{FEFF}',
+        '\u{E0001}',
+        '\u{E007F}',
+    ];
+    for ch in obfuscators {
+        let secret = format!("ghp_{ch}abcdefghijklmnopqrstuvwxyz0123456789");
+        assert!(
+            find_secret(&secret).is_some(),
+            "find_secret missed obfuscated secret with U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            find_secret_bytes(secret.as_bytes()).is_some(),
+            "find_secret_bytes missed obfuscated secret with U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            artifact_content_issue(secret.as_bytes()).is_some(),
+            "artifact_content_issue missed obfuscated secret with U+{:04X}",
+            ch as u32
+        );
+    }
+}

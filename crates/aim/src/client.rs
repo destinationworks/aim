@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aim_proto::artifact::{compress_q6, decompress_verified_with_sha384};
 use aim_proto::crypto::{
@@ -32,7 +32,7 @@ use ureq::{Agent, Body};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{ResolvedConfig, SecretKey};
+use crate::config::{load_agent_auth_key, sign_send_request, ResolvedConfig, SecretKey};
 
 const MAX_JSON_RESPONSE: u64 = 4 * 1024 * 1024;
 
@@ -46,6 +46,7 @@ pub struct AimClient {
     base_url: Url,
     key: SecretKey,
     timeout: Duration,
+    agent_signer: Option<(String, Zeroizing<Vec<u8>>)>,
 }
 
 pub(crate) struct PreparedArtifact {
@@ -70,11 +71,17 @@ impl AimClient {
             cfg.crypto_policy,
             Duration::from_secs(cfg.timeout_secs),
         )?;
+        let auth_policy = cfg.agent_auth_policy()?;
+        let agent_signer = match (auth_policy.signing_id, auth_policy.signing_key_file) {
+            (Some(id), Some(path)) => Some((id, load_agent_auth_key(&path)?)),
+            _ => None,
+        };
         Ok(Self {
             agent,
             base_url: cfg.url.clone(),
             key,
             timeout: Duration::from_secs(cfg.timeout_secs),
+            agent_signer,
         })
     }
 
@@ -173,6 +180,19 @@ impl AimClient {
 
     pub fn send(&self, req: &SendRequest) -> Result<SendResponse, String> {
         req.validate()?;
+        if let Some((signer_id, signing_key)) = &self.agent_signer {
+            if agent_matches_signer(&req.agent, signer_id) {
+                let mut signed = req.clone();
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_millis()).ok())
+                    .unwrap_or(0);
+                sign_send_request(&mut signed, signer_id, signing_key, now_ms)?;
+                signed.validate()?;
+                return self.post_json("/v1/send", &signed);
+            }
+        }
         self.post_json("/v1/send", req)
     }
 
@@ -465,6 +485,16 @@ pub(crate) fn read_attachment_file(path: &Path) -> Result<(String, Vec<u8>), Str
     check_artifact_name(&name)?;
     let raw = aim_fs::read_public_bytes(path, MAX_ARTIFACT_RAW_BYTES)?;
     Ok((name, raw))
+}
+
+fn agent_matches_signer(req_agent: &str, signer_id: &str) -> bool {
+    if req_agent == signer_id {
+        return true;
+    }
+    if let Ok(parsed) = aim_proto::AgentId::parse_full(signer_id) {
+        return format!("{}:{}", parsed.harness, parsed.session) == req_agent;
+    }
+    false
 }
 
 fn endpoint_url(base: &Url, suffix: &str) -> Result<Url, String> {

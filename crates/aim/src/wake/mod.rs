@@ -16,7 +16,10 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::client::AimClient;
-use crate::config::{default_os_caps, registration_git_context, PeerTrust, ResolvedConfig};
+use crate::config::{
+    default_os_caps, load_agent_auth_key, registration_git_context, AgentAuthPolicy, PeerTrust,
+    ResolvedConfig,
+};
 
 use self::config::{
     default_policy_path, default_state_path, evaluate_message, load_policy_file, FilterDecision,
@@ -104,6 +107,13 @@ impl<'a> TargetEntry<'a> {
         match self {
             Self::Session { policy, .. } => policy.ack_on_dispatch,
             Self::Spawner { policy, .. } => policy.ack_on_dispatch,
+        }
+    }
+
+    fn require_agent_auth(&self) -> bool {
+        match self {
+            Self::Session { policy, .. } => policy.require_agent_auth,
+            Self::Spawner { policy, .. } => policy.require_agent_auth,
         }
     }
 
@@ -326,10 +336,21 @@ pub fn run(
         state.save(&state_path)?;
     }
 
+    let mut auth_policy = cfg.agent_auth_policy()?;
+    if policy.require_trusted_agent_auth {
+        auth_policy.require_trusted_agent_auth = true;
+    }
+    for (agent, key_path) in &policy.trusted_agent_keys {
+        auth_policy
+            .trusted_agent_keys
+            .insert(agent.clone(), load_agent_auth_key(key_path)?);
+    }
+
     let summary = run_loop_with_state(
         cfg,
         client,
         &policy,
+        &auth_policy,
         &targets,
         &state_path,
         &mut state,
@@ -391,6 +412,7 @@ fn run_loop_with_state(
     cfg: &ResolvedConfig,
     client: &AimClient,
     policy: &WakePolicyFile,
+    auth_policy: &AgentAuthPolicy,
     targets: &[TargetEntry<'_>],
     state_path: &Path,
     state: &mut WakeState,
@@ -484,6 +506,7 @@ fn run_loop_with_state(
                     cfg,
                     client,
                     policy,
+                    auth_policy,
                     state,
                     state_path,
                     target,
@@ -671,6 +694,7 @@ fn run_loop_with_state(
                             cfg,
                             client,
                             policy,
+                            auth_policy,
                             state,
                             state_path,
                             target,
@@ -805,6 +829,7 @@ fn try_dispatch_message(
     cfg: &ResolvedConfig,
     client: &AimClient,
     policy: &WakePolicyFile,
+    auth_policy: &AgentAuthPolicy,
     state: &mut WakeState,
     state_path: &Path,
     target: &TargetEntry<'_>,
@@ -855,6 +880,11 @@ fn try_dispatch_message(
         return DispatchAttempt::Busy(Box::new(msg));
     }
 
+    let sender_trust = cfg.classify_sender_with_auth(&msg, auth_policy, current_ms);
+    if target.require_agent_auth() && sender_trust != PeerTrust::TrustedAgent {
+        summary.skipped += 1;
+        return DispatchAttempt::Skipped;
+    }
     if dry_run {
         state.agent_mut(&key).finish_record(
             seq,
@@ -868,7 +898,6 @@ fn try_dispatch_message(
         return DispatchAttempt::Accepted;
     }
 
-    let sender_trust = cfg.classify_sender(&msg.sender);
     let prepared = match target.build_command(policy, &msg, sender_trust) {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -1350,11 +1379,12 @@ allowed_groups = ["workers"]
             PeerTrust::TrustedHost,
         )
         .unwrap();
-        assert_eq!(spawn_cmd.args[0], "--model");
-        assert_eq!(spawn_cmd.args[1], "claude-sonnet-4-5");
-        assert_eq!(spawn_cmd.args[2], "-p");
-        assert_eq!(spawn_cmd.args[3], "--");
-        assert!(spawn_cmd.args[4].contains("[AIM WAKE mode=auto-spawn"));
+        assert_eq!(spawn_cmd.args, &["--model", "claude-sonnet-4-5", "-p"]);
+        assert!(spawn_cmd
+            .stdin_data
+            .as_deref()
+            .unwrap()
+            .contains("[AIM WAKE mode=auto-spawn"));
     }
 
     #[test]
@@ -1512,7 +1542,7 @@ require_group = false
             ]
         );
 
-        // Claude spawner: `--permission-mode acceptEdits`, opt-in `--dangerously-skip-permissions`, and `--` before prompt.
+        // Claude spawner: `--permission-mode acceptEdits`, opt-in `--dangerously-skip-permissions`, prompt via stdin.
         let claude_spawn = build_spawner_command(
             &policy,
             "claude_spawn",
@@ -1522,7 +1552,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &claude_spawn.args[..claude_spawn.args.len() - 1],
+            claude_spawn.args,
             &[
                 "--model",
                 "claude-sonnet-4-5",
@@ -1530,11 +1560,15 @@ require_group = false
                 "acceptEdits",
                 "--dangerously-skip-permissions",
                 "-p",
-                "--",
             ]
         );
+        assert!(claude_spawn
+            .stdin_data
+            .as_deref()
+            .unwrap()
+            .contains("[AIM WAKE mode=auto-spawn"));
 
-        // Codex session: `exec resume` without bypass by default, `--` before `<target> <prompt>`.
+        // Codex session: `exec resume` without bypass by default, `--` before `<target> -` with stdin prompt.
         let codex_sess = build_session_command(
             &policy,
             "codex_sess",
@@ -1544,7 +1578,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &codex_sess.args[..codex_sess.args.len() - 1],
+            codex_sess.args,
             &[
                 "exec",
                 "resume",
@@ -1553,8 +1587,14 @@ require_group = false
                 "gpt-5.4",
                 "--",
                 "019a-codex",
+                "-",
             ]
         );
+        assert!(codex_sess
+            .stdin_data
+            .as_deref()
+            .unwrap()
+            .contains("[AIM WAKE mode=wake"));
 
         // Codex session without cwd includes `--all`.
         let mut codex_no_cwd = policy.sessions["codex_sess"].clone();
@@ -1569,7 +1609,7 @@ require_group = false
         .unwrap();
         assert!(codex_no_cwd_cmd.args.contains(&"--all".to_string()));
 
-        // Orust session: `exec resume` with opt-in bypass and `--`.
+        // Orust session: `exec resume` with opt-in bypass and `-- <target> -`.
         let orust_sess = build_session_command(
             &policy,
             "orust_sess",
@@ -1579,7 +1619,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &orust_sess.args[..orust_sess.args.len() - 1],
+            orust_sess.args,
             &[
                 "exec",
                 "resume",
@@ -1587,10 +1627,11 @@ require_group = false
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--",
                 "019b-orust",
+                "-",
             ]
         );
 
-        // Codex spawner: `exec` relies on cmd.current_dir(cwd) (no duplicate `-C`) and terminates flags with `--`.
+        // Codex spawner: `exec` relies on cmd.current_dir(cwd) (no duplicate `-C`) and reads prompt from stdin via `-`.
         let codex_spawn = build_spawner_command(
             &policy,
             "codex_spawn",
@@ -1600,7 +1641,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &codex_spawn.args[..codex_spawn.args.len() - 1],
+            codex_spawn.args,
             &[
                 "exec",
                 "--skip-git-repo-check",
@@ -1613,6 +1654,7 @@ require_group = false
                 "--sandbox",
                 "workspace-write",
                 "--",
+                "-",
             ]
         );
 
@@ -1627,7 +1669,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &codex_auto_spawn.args[..codex_auto_spawn.args.len() - 1],
+            codex_auto_spawn.args,
             &[
                 "exec",
                 "--skip-git-repo-check",
@@ -1637,12 +1679,15 @@ require_group = false
                 "gpt-5.4",
                 "-p",
                 "fast",
+                "--sandbox",
+                "workspace-write",
                 "--approve-for-me",
                 "--",
+                "-",
             ]
         );
 
-        // Orust spawner in plan mode: `--sandbox read-only` + `--`.
+        // Orust spawner in plan mode: `--sandbox read-only` + `-- -`.
         let orust_plan = build_spawner_command(
             &policy,
             "orust_plan",
@@ -1652,7 +1697,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &orust_plan.args[..orust_plan.args.len() - 1],
+            orust_plan.args,
             &[
                 "exec",
                 "--skip-git-repo-check",
@@ -1661,6 +1706,7 @@ require_group = false
                 "--sandbox",
                 "read-only",
                 "--",
+                "-",
             ]
         );
 
@@ -1674,7 +1720,7 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &orust_bypass.args[..orust_bypass.args.len() - 1],
+            orust_bypass.args,
             &[
                 "exec",
                 "--skip-git-repo-check",
@@ -1682,6 +1728,7 @@ require_group = false
                 "never",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--",
+                "-",
             ]
         );
     }
@@ -1754,17 +1801,16 @@ require_group = false
         )
         .unwrap();
         assert_eq!(
-            &claude_sess.args[..claude_sess.args.len() - 1],
+            claude_sess.args,
             &[
                 "--resume",
                 "claude-sess-1",
                 "--permission-mode",
                 "auto",
                 "-p",
-                "--",
             ]
         );
-        let prompt = claude_sess.args.last().unwrap();
+        let prompt = claude_sess.stdin_data.as_deref().unwrap();
         assert!(!prompt.contains('\x1b'));
         assert!(!prompt.contains("spoofed-title"));
         assert!(!prompt.contains('\r'));
@@ -1929,6 +1975,7 @@ require_group = false
             stdin_data: None,
             cwd: None,
             timeout_secs: 10,
+            pass_env: Vec::new(),
         };
         match execute_prepared(&prepared) {
             DispatchOutcome::Delivered { detail } => {
@@ -2033,6 +2080,7 @@ require_group = false
             stdin_data: Some(payload.clone()),
             cwd: None,
             timeout_secs: 10,
+            pass_env: Vec::new(),
         };
         assert!(matches!(
             execute_prepared(&prepared),
@@ -2046,6 +2094,7 @@ require_group = false
             stdin_data: Some(payload),
             cwd: None,
             timeout_secs: 10,
+            pass_env: Vec::new(),
         };
         assert!(matches!(
             execute_prepared(&ignored_stdin),

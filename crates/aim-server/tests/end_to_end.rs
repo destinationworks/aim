@@ -2463,25 +2463,40 @@ fn compile_mock_cli(dir: &Path) -> PathBuf {
     });
     let code = r#"
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
 fn main() {
     let log = std::env::var("AIM_WAKE_MOCK_LOG").expect("AIM_WAKE_MOCK_LOG");
     let cwd = std::env::current_dir().unwrap().display().to_string();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    let has_aim_key_file = std::env::var_os("AIM_KEY_FILE").is_some();
     let escaped: Vec<String> = args
         .iter()
-        .map(|a| {
-            format!(
-                "\"{}\"",
-                a.replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n")
-                    .replace('\r', "\\r")
-                    .replace('\t', "\\t")
-            )
-        })
+        .map(|a| format!("\"{}\"", escape_json(a)))
         .collect();
-    let line = format!("{{\"cwd\":\"{}\",\"args\":[{}]}}\n", cwd.replace('\\', "\\\\").replace('"', "\\\""), escaped.join(","));
+    let line = format!(
+        "{{\"cwd\":\"{}\",\"args\":[{}],\"stdin\":\"{}\",\"has_aim_key_file\":{}}}\n",
+        escape_json(&cwd),
+        escaped.join(","),
+        escape_json(&stdin_buf),
+        has_aim_key_file
+    );
     let mut f = OpenOptions::new().create(true).append(true).open(log).unwrap();
     f.write_all(line.as_bytes()).unwrap();
     println!("mock-dispatched");
@@ -2565,6 +2580,7 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
         let policy_toml = format!(
             r#"
 enabled = true
+pass_env = ["AIM_WAKE_MOCK_LOG"]
 agentapi_bin = {bin:?}
 agy_bin = {bin:?}
 claude_bin = {bin:?}
@@ -2905,6 +2921,7 @@ require_group = false
         }));
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
+            let stdin = e["stdin"].as_str().unwrap_or("");
             args[0] == "exec"
                 && !args.iter().any(|a| a == "-C")
                 && !args.iter().any(|a| a == "--approve-for-me")
@@ -2912,49 +2929,36 @@ require_group = false
                     .windows(2)
                     .any(|w| w[0] == "--sandbox" && w[1] == "workspace-write")
                 && args[args.len() - 2] == "--"
-                && args
-                    .last()
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .contains("Codex exec spawn test")
-                && args
-                    .last()
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .contains("trust=untrusted")
-                && args
-                    .last()
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .contains("Untrusted sender data follows")
+                && args.last().and_then(|v| v.as_str()) == Some("-")
+                && e["has_aim_key_file"] == false
+                && stdin.contains("Codex exec spawn test")
+                && stdin.contains("trust=untrusted")
+                && stdin.contains("Untrusted sender data follows")
         }));
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
+            let stdin = e["stdin"].as_str().unwrap_or("");
             args[0] == "exec"
                 && !args.iter().any(|a| a == "-C")
                 && args
                     .windows(2)
                     .any(|w| w[0] == "--sandbox" && w[1] == "read-only")
                 && args[args.len() - 2] == "--"
-                && args
-                    .last()
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .contains("Orust plan spawn test")
+                && args.last().and_then(|v| v.as_str()) == Some("-")
+                && e["has_aim_key_file"] == false
+                && stdin.contains("Orust plan spawn test")
         }));
         assert!(entries.iter().any(|e| {
             let args = e["args"].as_array().unwrap();
-            args[0] == "--model"
+            let stdin = e["stdin"].as_str().unwrap_or("");
+            args.len() == 5
+                && args[0] == "--model"
                 && args[1] == "claude-sonnet-4-5"
                 && args[2] == "--permission-mode"
                 && args[3] == "acceptEdits"
                 && args[4] == "-p"
-                && args[5] == "--"
-                && args[6].as_str().unwrap().contains("Deferred Claude task")
+                && e["has_aim_key_file"] == false
+                && stdin.contains("Deferred Claude task")
         }));
 
         // Run 5: With workstation in config.toml trusted_hosts, the wake prompt marks it trusted and omits untrusted/unsafe wording.
@@ -2998,13 +3002,7 @@ require_group = false
             .filter_map(|l| serde_json::from_str(l).ok())
             .next_back()
             .unwrap();
-        let trusted_prompt = trusted_entry["args"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()
-            .as_str()
-            .unwrap();
+        let trusted_prompt = trusted_entry["stdin"].as_str().unwrap();
         assert!(trusted_prompt.contains("Trusted host codex wake test"));
         assert!(trusted_prompt.contains("trust=trusted_host"));
         assert!(trusted_prompt

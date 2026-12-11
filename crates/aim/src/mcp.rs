@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
 
 use crate::client::{read_attachment_file, AimClient};
 use crate::config::{
-    default_os_caps, detect_git_context, registration_git_context, ResolvedConfig,
+    default_os_caps, detect_git_context, registration_git_context, resolve_mcp_download_path,
+    resolve_mcp_upload_path, AgentAuthPolicy, ArtifactPathPolicy, PeerTrust, ResolvedConfig,
 };
 
 const MAX_MCP_LINE_BYTES: usize = 256 * 1024;
@@ -164,6 +165,8 @@ pub fn run(cfg: &ResolvedConfig) -> Result<i32, String> {
     let tools = Arc::new(tool_definitions());
     let runtime = Arc::new(McpRuntimeInfo::capture(&tools));
     let cfg = Arc::new(cfg.clone());
+    let artifact_policy = Arc::new(cfg.artifact_policy());
+    let auth_policy = Arc::new(cfg.agent_auth_policy()?);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let active_workers = Arc::new(AtomicUsize::new(0));
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -284,17 +287,35 @@ pub fn run(cfg: &ResolvedConfig) -> Result<i32, String> {
             handles.retain(|h| !h.is_finished());
 
             if active_workers.load(Ordering::Relaxed) >= MAX_CONCURRENT_TOOL_CALLS {
-                let res = dispatch_tool(&cfg, &client, &runtime, &tool_name, &args);
+                let res = dispatch_tool(
+                    &cfg,
+                    &client,
+                    &runtime,
+                    &artifact_policy,
+                    &auth_policy,
+                    &tool_name,
+                    &args,
+                );
                 write_reply(&stdout, id, Ok(res))?;
             } else {
                 active_workers.fetch_add(1, Ordering::Relaxed);
                 let cfg_c = cfg.clone();
                 let client_c = client.clone();
                 let runtime_c = runtime.clone();
+                let artifact_c = artifact_policy.clone();
+                let auth_c = auth_policy.clone();
                 let out_c = stdout.clone();
                 let workers_c = active_workers.clone();
                 handles.push(thread::spawn(move || {
-                    let res = dispatch_tool(&cfg_c, &client_c, &runtime_c, &tool_name, &args);
+                    let res = dispatch_tool(
+                        &cfg_c,
+                        &client_c,
+                        &runtime_c,
+                        &artifact_c,
+                        &auth_c,
+                        &tool_name,
+                        &args,
+                    );
                     let _ = write_reply(&out_c, id, Ok(res));
                     workers_c.fetch_sub(1, Ordering::Relaxed);
                 }));
@@ -372,7 +393,25 @@ fn strip_wire_notice(mut value: Value) -> Value {
     value
 }
 
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
 fn annotate_messages_trust(cfg: &ResolvedConfig, value: Value) -> (Option<&'static str>, Value) {
+    annotate_messages_trust_with_auth(cfg, &AgentAuthPolicy::default(), value, now_unix_ms())
+}
+
+pub fn annotate_messages_trust_with_auth(
+    cfg: &ResolvedConfig,
+    auth_policy: &AgentAuthPolicy,
+    value: Value,
+    now_ms: i64,
+) -> (Option<&'static str>, Value) {
     let mut value = strip_wire_notice(value);
     let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
         return (None, value);
@@ -383,11 +422,33 @@ fn annotate_messages_trust(cfg: &ResolvedConfig, value: Value) -> (Option<&'stat
 
     let mut all_trusted = true;
     for msg in messages.iter_mut() {
-        let trust = msg
-            .get("sender")
-            .and_then(Value::as_str)
-            .map(|sender| cfg.classify_sender(sender))
-            .unwrap_or(crate::config::PeerTrust::Untrusted);
+        let trust = if !auth_policy.trusted_agent_keys.is_empty()
+            || auth_policy.require_trusted_agent_auth
+        {
+            match serde_json::from_value::<aim_proto::wire::Message>(msg.clone()) {
+                Ok(parsed) => cfg.classify_sender_with_auth(&parsed, auth_policy, now_ms),
+                Err(_) => msg
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .map(|sender| {
+                        let base = cfg.classify_sender(sender);
+                        if base == PeerTrust::TrustedAgent
+                            && (auth_policy.require_trusted_agent_auth
+                                || auth_policy.trusted_agent_keys.contains_key(sender))
+                        {
+                            PeerTrust::Untrusted
+                        } else {
+                            base
+                        }
+                    })
+                    .unwrap_or(PeerTrust::Untrusted),
+            }
+        } else {
+            msg.get("sender")
+                .and_then(Value::as_str)
+                .map(|sender| cfg.classify_sender(sender))
+                .unwrap_or(PeerTrust::Untrusted)
+        };
         if !trust.is_trusted() {
             all_trusted = false;
         }
@@ -408,10 +469,20 @@ fn dispatch_tool(
     cfg: &ResolvedConfig,
     client: &AimClient,
     runtime: &McpRuntimeInfo,
+    artifact_policy: &ArtifactPathPolicy,
+    auth_policy: &AgentAuthPolicy,
     name: &str,
     args: &Value,
 ) -> Value {
-    match execute_tool(cfg, client, runtime, name, args) {
+    match execute_tool(
+        cfg,
+        client,
+        runtime,
+        artifact_policy,
+        auth_policy,
+        name,
+        args,
+    ) {
         Ok((notice, value)) => {
             let json_text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
             let mut content = Vec::new();
@@ -513,6 +584,8 @@ fn execute_tool(
     cfg: &ResolvedConfig,
     client: &AimClient,
     runtime: &McpRuntimeInfo,
+    artifact_policy: &ArtifactPathPolicy,
+    auth_policy: &AgentAuthPolicy,
     name: &str,
     args: &Value,
 ) -> Result<(Option<&'static str>, Value), String> {
@@ -597,7 +670,8 @@ fn execute_tool(
                     if raw_path.is_empty() {
                         return Err("attach_paths entries must not be empty".into());
                     }
-                    let (name, raw) = read_attachment_file(Path::new(raw_path))?;
+                    let confined = resolve_mcp_upload_path(artifact_policy, Path::new(raw_path))?;
+                    let (name, raw) = read_attachment_file(&confined)?;
                     staged.push(client.prepare_artifact(name, &raw)?);
                 }
                 let mut map = match req.payload.take() {
@@ -642,7 +716,12 @@ fn execute_tool(
             reject_automatic_inbox_ack(args)?;
             let res = client.inbox(&agent, after, wait, limit, thread.as_deref(), include_self)?;
             let val = serde_json::to_value(res).map_err(|e| e.to_string())?;
-            Ok(annotate_messages_trust(cfg, val))
+            Ok(annotate_messages_trust_with_auth(
+                cfg,
+                auth_policy,
+                val,
+                now_unix_ms(),
+            ))
         }
         "aim_ack" => {
             let agent = resolve(opt_str(args, "agent")?)?;
@@ -706,12 +785,18 @@ fn execute_tool(
             let after = opt_u64(args, "after")?;
             let res = client.thread_after(&thread, after)?;
             let val = serde_json::to_value(res).map_err(|e| e.to_string())?;
-            Ok(annotate_messages_trust(cfg, val))
+            Ok(annotate_messages_trust_with_auth(
+                cfg,
+                auth_policy,
+                val,
+                now_unix_ms(),
+            ))
         }
         "aim_artifact_put" => {
             let agent = resolve(opt_str(args, "agent")?)?;
             let path = opt_str(args, "path")?.ok_or("path is required")?;
-            let (default_name, raw) = read_attachment_file(Path::new(&path))?;
+            let confined = resolve_mcp_upload_path(artifact_policy, Path::new(&path))?;
+            let (default_name, raw) = read_attachment_file(&confined)?;
             let name = match opt_str(args, "name")? {
                 Some(override_name) => {
                     check_artifact_name(&override_name)?;
@@ -740,15 +825,19 @@ fn execute_tool(
             let expected_sha384 = opt_str(args, "sha384")?;
             let output_path = opt_str(args, "output_path")?;
             let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
+            let confined_dest = output_path
+                .as_deref()
+                .map(|dest| resolve_mcp_download_path(artifact_policy, Path::new(dest)))
+                .transpose()?;
             let raw = client.get_artifact_verified(&sha256, expected_sha384.as_deref())?;
-            if let Some(dest) = output_path {
-                aim_fs::write_private_atomic(Path::new(&dest), &raw, overwrite)?;
+            if let Some(dest_path) = confined_dest {
+                aim_fs::write_private_atomic(&dest_path, &raw, overwrite)?;
                 return Ok((
                     None,
                     json!({
                         "sha256": sha256,
                         "bytes": raw.len(),
-                        "output_path": dest,
+                        "output_path": dest_path.to_string_lossy(),
                     }),
                 ));
             }
