@@ -89,9 +89,25 @@ fn rules() -> &'static RegexSet {
     })
 }
 
+fn is_invisible_or_forbidden(c: char) -> bool {
+    is_forbidden_unicode(c)
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
 fn strip_invisible(text: &str) -> String {
     text.chars()
-        .filter(|&c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}'))
+        .filter(|&c| !is_invisible_or_forbidden(c))
         .collect()
 }
 
@@ -100,10 +116,7 @@ pub fn find_secret(text: &str) -> Option<&'static str> {
     if let Some(m) = rules().matches(text).iter().next() {
         return Some(RULES[m].0);
     }
-    if text
-        .chars()
-        .any(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}'))
-    {
+    if text.chars().any(is_invisible_or_forbidden) {
         let stripped = strip_invisible(text);
         return rules().matches(&stripped).iter().next().map(|i| RULES[i].0);
     }
@@ -235,11 +248,20 @@ mod tests {
             "API_KEY: \"0123456789abcdef\"",
             r#"{"password":"supersecretpassword123"}"#,
             "ghp_\u{200B}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{00AD}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{034F}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{180E}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{202E}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{2060}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{2066}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{FEFF}abcdefghijklmnopqrstuvwxyz0123456789",
+            "ghp_\u{E0001}abcdefghijklmnopqrstuvwxyz0123456789",
         ];
         for sample in samples {
             assert!(find_secret(sample).is_some(), "missed: {sample}");
         }
-        let binary_with_secret = b"\xff\xfe\x00ghp_abcdefghijklmnopqrstuvwxyz0123456789\xff";
+        let binary_with_secret =
+            b"\xff\xfe\x00ghp_\xe2\x81\xa0abcdefghijklmnopqrstuvwxyz0123456789\xff";
         assert!(find_secret_bytes(binary_with_secret).is_some());
     }
 

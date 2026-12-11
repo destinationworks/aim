@@ -1,12 +1,17 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use aim_proto::crypto::{open_with_passphrase, CryptoPolicy, SealedBlob};
 use aim_proto::guard::find_secret;
-use aim_proto::names::{check_name, valid_name};
+use aim_proto::names::{check_name, is_forbidden_unicode, valid_name};
+use aim_proto::wire::{Message, SendRequest};
 use aim_proto::AgentId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -61,6 +66,126 @@ impl fmt::Display for SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPathConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_download_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_upload_roots: Vec<PathBuf>,
+}
+
+/// Optional per-agent HMAC-SHA256 sender authentication configuration.
+///
+/// # Design: Preventing Same-Host Session Spoofing of `trusted_agents`
+///
+/// All agents running under the same OS user typically share a single host bearer
+/// credential (`host.key`), so the AIM hub authenticates the host rather than
+/// individual local sessions. Without per-agent authentication, a compromised or
+/// low-privilege session on a host could claim `agent = "codex:lead"` and match
+/// a recipient's `trusted_agents` allowlist.
+///
+/// To mitigate this, each trusted agent can hold a dedicated `0600` HMAC-SHA256
+/// key file (`agent_signing_key_file`, paired with `agent_signing_id`) while
+/// recipients map canonical `HOST:HARNESS:SESSION` IDs to verification key files
+/// in `trusted_agent_keys` (or set `require_trusted_agent_auth = true`).
+/// Outgoing messages carry a domain-separated `"aim-agent-auth-v1"` tag in
+/// `payload._aim_auth` binding signer, timestamp, nonce, recipients, performative,
+/// reply_to, optional thread, body, and non-auth payload fields. Recipients
+/// downgrade unverified or mismatched `trusted_agents` messages to
+/// `PeerTrust::Untrusted` (fail-closed).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signing_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_agent_keys: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub require_trusted_agent_auth: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtifactPathPolicy {
+    pub download_dir: Option<PathBuf>,
+    pub upload_roots: Vec<PathBuf>,
+    pub protected_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub struct AgentAuthPolicy {
+    pub signing_id: Option<String>,
+    pub signing_key_file: Option<PathBuf>,
+    pub trusted_agent_keys: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    pub require_trusted_agent_auth: bool,
+}
+
+impl fmt::Debug for AgentAuthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentAuthPolicy")
+            .field("signing_id", &self.signing_id)
+            .field(
+                "signing_key_file",
+                &self.signing_key_file.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "trusted_agent_keys",
+                &self.trusted_agent_keys.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "require_trusted_agent_auth",
+                &self.require_trusted_agent_auth,
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedConfigExtras {
+    artifact_policy: ArtifactPathPolicy,
+    auth_config: AgentAuthConfig,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ConfigCacheKey {
+    url: String,
+    ca_cert: PathBuf,
+    key_file: PathBuf,
+}
+
+fn config_extras_cache() -> &'static Mutex<HashMap<ConfigCacheKey, ResolvedConfigExtras>> {
+    static CACHE: OnceLock<Mutex<HashMap<ConfigCacheKey, ResolvedConfigExtras>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const EXTRAS_KEYS: &[&str] = &[
+    "artifact_download_dir",
+    "artifact_upload_roots",
+    "agent_signing_key_file",
+    "agent_signing_id",
+    "trusted_agent_keys",
+    "require_trusted_agent_auth",
+];
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigExtras {
+    #[serde(default)]
+    artifact_download_dir: Option<PathBuf>,
+    #[serde(default)]
+    artifact_upload_roots: Vec<PathBuf>,
+    #[serde(default)]
+    agent_signing_key_file: Option<PathBuf>,
+    #[serde(default)]
+    agent_signing_id: Option<String>,
+    #[serde(default)]
+    trusted_agent_keys: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    require_trusted_agent_auth: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -139,6 +264,144 @@ impl ResolvedConfig {
             }
         }
         PeerTrust::Untrusted
+    }
+
+    pub fn classify_sender_with_auth(
+        &self,
+        msg: &Message,
+        auth_policy: &AgentAuthPolicy,
+        now_ms: i64,
+    ) -> PeerTrust {
+        let base = self.classify_sender(&msg.sender);
+        if base != PeerTrust::TrustedAgent {
+            return base;
+        }
+        if let Some(key) = auth_policy.trusted_agent_keys.get(&msg.sender) {
+            if verify_message_agent_auth(msg, &msg.sender, key, now_ms, DEFAULT_AGENT_AUTH_SKEW_MS)
+                .is_ok()
+            {
+                return PeerTrust::TrustedAgent;
+            }
+            return PeerTrust::Untrusted;
+        }
+        if auth_policy.require_trusted_agent_auth {
+            return PeerTrust::Untrusted;
+        }
+        PeerTrust::TrustedAgent
+    }
+
+    pub fn artifact_policy(&self) -> ArtifactPathPolicy {
+        let cache_key = ConfigCacheKey {
+            url: self.url.as_str().to_string(),
+            ca_cert: self.ca_cert.clone(),
+            key_file: self.key_file.clone(),
+        };
+        if let Ok(guard) = config_extras_cache().lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                return cached.artifact_policy.clone();
+            }
+        }
+        let mut policy = ArtifactPathPolicy::default();
+        if let Ok(cfg_path) = default_config_path() {
+            if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
+                if !meta.file_type().is_symlink() {
+                    if let Ok(bytes) = aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if let Ok((_, artifact_cfg, _)) = parse_config_toml_full(&text) {
+                                let cfg_dir = cfg_path.parent();
+                                policy.download_dir = artifact_cfg
+                                    .artifact_download_dir
+                                    .map(|p| resolve_rel(cfg_dir, p));
+                                policy.upload_roots = artifact_cfg
+                                    .artifact_upload_roots
+                                    .into_iter()
+                                    .map(|p| resolve_rel(cfg_dir, p))
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        policy.protected_paths = self.protected_config_paths(None);
+        policy
+    }
+
+    pub fn agent_auth_policy(&self) -> Result<AgentAuthPolicy, String> {
+        let cache_key = ConfigCacheKey {
+            url: self.url.as_str().to_string(),
+            ca_cert: self.ca_cert.clone(),
+            key_file: self.key_file.clone(),
+        };
+        let auth_cfg = if let Ok(guard) = config_extras_cache().lock() {
+            guard.get(&cache_key).map(|e| e.auth_config.clone())
+        } else {
+            None
+        };
+        let auth_cfg = match auth_cfg {
+            Some(c) => c,
+            None => {
+                let mut loaded = AgentAuthConfig::default();
+                if let Ok(cfg_path) = default_config_path() {
+                    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
+                        if !meta.file_type().is_symlink() {
+                            if let Ok(bytes) =
+                                aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024)
+                            {
+                                if let Ok(text) = String::from_utf8(bytes) {
+                                    if let Ok((_, _, parsed_auth)) = parse_config_toml_full(&text) {
+                                        let cfg_dir = cfg_path.parent();
+                                        loaded = resolve_auth_config_paths(parsed_auth, cfg_dir);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                loaded
+            }
+        };
+        load_agent_auth_policy(&auth_cfg)
+    }
+
+    fn protected_config_paths(&self, cfg_path: Option<&Path>) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        out.push(self.key_file.clone());
+        out.push(self.ca_cert.clone());
+        if let Some(p) = &self.client_cert {
+            out.push(p.clone());
+        }
+        if let Some(p) = &self.client_key {
+            out.push(p.clone());
+        }
+        if let Some(p) = cfg_path {
+            out.push(p.to_path_buf());
+            if let Some(parent) = p.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("aim"))
+                {
+                    out.push(parent.to_path_buf());
+                }
+            }
+        }
+        if let Ok(p) = default_config_path() {
+            out.push(p.clone());
+            if let Some(parent) = p.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("aim"))
+                {
+                    out.push(parent.to_path_buf());
+                }
+            }
+        }
+        if let Some(wake_cfg) = non_empty_env("AIM_WAKE_CONFIG") {
+            out.push(PathBuf::from(wake_cfg));
+        }
+        out
     }
 }
 
@@ -252,18 +515,129 @@ fn validate_trusted_allowlist(
 }
 
 pub fn parse_config_toml(raw: &str) -> Result<ConfigFile, String> {
+    let (cfg, _, _) = parse_config_toml_full(raw)?;
+    Ok(cfg)
+}
+
+pub fn parse_config_toml_full(
+    raw: &str,
+) -> Result<(ConfigFile, ArtifactPathConfig, AgentAuthConfig), String> {
     if let Some(rule) = find_secret(raw) {
         return Err(format!(
             "config.toml looks like it contains a secret ({rule}); store the key only in a 0600 file referenced by key_file"
         ));
     }
-    let val: toml::Value =
+    let mut val: toml::Value =
         toml::from_str(raw).map_err(|_| "invalid config TOML (contents withheld)".to_string())?;
     check_toml_value(&val)?;
-    let cfg: ConfigFile =
-        toml::from_str(raw).map_err(|_| "invalid config schema (contents withheld)".to_string())?;
+
+    let mut extras_table = toml::map::Map::new();
+    if let Some(tbl) = val.as_table_mut() {
+        for &k in EXTRAS_KEYS {
+            if let Some(v) = tbl.remove(k) {
+                extras_table.insert(k.to_string(), v);
+            }
+        }
+    }
+    let raw_extras: RawConfigExtras = toml::Value::Table(extras_table)
+        .try_into()
+        .map_err(|_| "invalid config schema for artifact/agent-auth options".to_string())?;
+    let cfg: ConfigFile = val
+        .try_into()
+        .map_err(|_| "invalid config schema (contents withheld)".to_string())?;
     validate_trusted_allowlist(&cfg.trusted_hosts, &cfg.trusted_agents)?;
-    Ok(cfg)
+
+    let artifact_cfg = ArtifactPathConfig {
+        artifact_download_dir: raw_extras.artifact_download_dir,
+        artifact_upload_roots: raw_extras.artifact_upload_roots,
+    };
+    validate_artifact_path_config(&artifact_cfg)?;
+
+    let auth_cfg = AgentAuthConfig {
+        agent_signing_key_file: raw_extras.agent_signing_key_file,
+        agent_signing_id: raw_extras.agent_signing_id,
+        trusted_agent_keys: raw_extras.trusted_agent_keys,
+        require_trusted_agent_auth: raw_extras.require_trusted_agent_auth,
+    };
+    validate_agent_auth_config(&auth_cfg)?;
+
+    Ok((cfg, artifact_cfg, auth_cfg))
+}
+
+fn validate_configured_path(field: &str, path: &Path) -> Result<(), String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{field} must be valid UTF-8"))?;
+    if text.trim().is_empty() || text != text.trim() {
+        return Err(format!(
+            "{field} must not be empty or have leading/trailing whitespace"
+        ));
+    }
+    if text
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || is_forbidden_unicode(c))
+    {
+        return Err(format!("{field} contains forbidden characters"));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{field} must not contain '..' path traversal"));
+    }
+    if path.parent().is_none() && path.is_absolute() {
+        return Err(format!("{field} must not point to filesystem root"));
+    }
+    if is_sensitive_path_lexically(path) {
+        return Err(format!(
+            "{field} must not point inside a sensitive directory ({})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_artifact_path_config(cfg: &ArtifactPathConfig) -> Result<(), String> {
+    if let Some(dir) = &cfg.artifact_download_dir {
+        validate_configured_path("artifact_download_dir", dir)?;
+    }
+    for root in &cfg.artifact_upload_roots {
+        validate_configured_path("artifact_upload_roots", root)?;
+    }
+    Ok(())
+}
+
+fn validate_agent_auth_config(cfg: &AgentAuthConfig) -> Result<(), String> {
+    if let Some(id) = &cfg.agent_signing_id {
+        let parsed =
+            AgentId::parse_full(id).map_err(|e| format!("invalid agent_signing_id '{id}': {e}"))?;
+        if parsed.to_string() != *id {
+            return Err(format!(
+                "invalid agent_signing_id '{id}': must be canonical HOST:HARNESS:SESSION"
+            ));
+        }
+    }
+    if let Some(path) = &cfg.agent_signing_key_file {
+        validate_configured_path("agent_signing_key_file", path)?;
+    }
+    for (agent, path) in &cfg.trusted_agent_keys {
+        let parsed = AgentId::parse_full(agent)
+            .map_err(|e| format!("invalid trusted_agent_keys entry '{agent}': {e}"))?;
+        if parsed.to_string() != *agent {
+            return Err(format!(
+                "invalid trusted_agent_keys entry '{agent}': must be canonical HOST:HARNESS:SESSION"
+            ));
+        }
+        validate_configured_path(&format!("trusted_agent_keys.{agent}"), path)?;
+    }
+    Ok(())
+}
+
+fn resolve_auth_config_paths(mut cfg: AgentAuthConfig, base_dir: Option<&Path>) -> AgentAuthConfig {
+    cfg.agent_signing_key_file = cfg.agent_signing_key_file.map(|p| resolve_rel(base_dir, p));
+    cfg.trusted_agent_keys = cfg
+        .trusted_agent_keys
+        .into_iter()
+        .map(|(k, p)| (k, resolve_rel(base_dir, p)))
+        .collect();
+    cfg
 }
 
 pub fn normalize_base_url(raw: &str) -> Result<Url, String> {
@@ -310,7 +684,7 @@ impl ResolvedConfig {
         };
         let cfg_dir = cfg_path.parent().map(Path::to_path_buf);
 
-        let file_cfg = match std::fs::symlink_metadata(&cfg_path) {
+        let (file_cfg, artifact_cfg, auth_cfg) = match std::fs::symlink_metadata(&cfg_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(format!("refusing symlinked config {}", cfg_path.display()));
@@ -318,9 +692,14 @@ impl ResolvedConfig {
                 let bytes = aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024)?;
                 let text = String::from_utf8(bytes)
                     .map_err(|_| format!("{} is not valid UTF-8", cfg_path.display()))?;
-                Some(parse_config_toml(&text)?)
+                let (cfg, art, auth) = parse_config_toml_full(&text)?;
+                (Some(cfg), art, auth)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                None,
+                ArtifactPathConfig::default(),
+                AgentAuthConfig::default(),
+            ),
             Err(e) => return Err(format!("cannot read {}: {e}", cfg_path.display())),
         };
 
@@ -404,7 +783,7 @@ impl ResolvedConfig {
             );
         }
 
-        Ok(Self {
+        let resolved = Self {
             url,
             ca_cert,
             key_file,
@@ -416,7 +795,48 @@ impl ResolvedConfig {
             timeout_secs,
             trusted_hosts,
             trusted_agents,
-        })
+        };
+
+        let mut artifact_policy = ArtifactPathPolicy {
+            download_dir: artifact_cfg
+                .artifact_download_dir
+                .map(|p| resolve_rel(cfg_dir.as_deref(), p)),
+            upload_roots: artifact_cfg
+                .artifact_upload_roots
+                .into_iter()
+                .map(|p| resolve_rel(cfg_dir.as_deref(), p))
+                .collect(),
+            protected_paths: resolved.protected_config_paths(Some(&cfg_path)),
+        };
+        if let Some(dir) = &artifact_policy.download_dir {
+            validate_configured_path("artifact_download_dir", dir)?;
+        }
+        for root in &artifact_policy.upload_roots {
+            validate_configured_path("artifact_upload_roots", root)?;
+        }
+        let resolved_auth_cfg = resolve_auth_config_paths(auth_cfg, cfg_dir.as_deref());
+        artifact_policy.protected_paths.extend(
+            resolved_auth_cfg
+                .agent_signing_key_file
+                .iter()
+                .chain(resolved_auth_cfg.trusted_agent_keys.values())
+                .cloned(),
+        );
+        if let Ok(mut guard) = config_extras_cache().lock() {
+            guard.insert(
+                ConfigCacheKey {
+                    url: resolved.url.as_str().to_string(),
+                    ca_cert: resolved.ca_cert.clone(),
+                    key_file: resolved.key_file.clone(),
+                },
+                ResolvedConfigExtras {
+                    artifact_policy,
+                    auth_config: resolved_auth_cfg,
+                },
+            );
+        }
+
+        Ok(resolved)
     }
 
     pub fn load_key(&self) -> Result<SecretKey, String> {
@@ -576,6 +996,654 @@ pub fn default_os_caps() -> Vec<String> {
         std::env::consts::OS.to_string(),
         std::env::consts::ARCH.to_string(),
     ]
+}
+
+pub const DEFAULT_AGENT_AUTH_SKEW_MS: i64 = 300_000;
+const AGENT_AUTH_FIELD: &str = "_aim_auth";
+const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v1\0";
+static AGENT_AUTH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn validate_raw_mcp_path(label: &str, raw_path: &Path) -> Result<(), String> {
+    let text = raw_path
+        .to_str()
+        .ok_or_else(|| format!("{label} must be valid UTF-8"))?;
+    if text.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if text
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || is_forbidden_unicode(c))
+    {
+        return Err(format!(
+            "{label} contains forbidden control or Unicode characters"
+        ));
+    }
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("{label} must not contain '..' path traversal"));
+    }
+    Ok(())
+}
+
+fn canonicalize_non_traversal(path: &Path) -> Result<PathBuf, String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refusing path with '..' traversal: {}",
+            path.display()
+        ));
+    }
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            existing = PathBuf::from(".");
+            break;
+        }
+        existing = parent.to_path_buf();
+    }
+    let mut canon = std::fs::canonicalize(&existing)
+        .map_err(|e| format!("cannot resolve path {}: {e}", existing.display()))?;
+    for seg in suffix.into_iter().rev() {
+        canon.push(seg);
+    }
+    Ok(canon)
+}
+
+fn is_sensitive_path_lexically(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str().map(|t| t.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    const SENSITIVE_DIRS: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".gpg",
+        ".kube",
+        ".docker",
+        ".1password",
+        ".password-store",
+        ".pki",
+        ".git",
+    ];
+    if comps.iter().any(|c| SENSITIVE_DIRS.contains(&c.as_str())) {
+        return true;
+    }
+
+    for w in comps.windows(2) {
+        if matches!(
+            (w[0].as_str(), w[1].as_str()),
+            (".config", "aim")
+                | (".config", "gh")
+                | (".config", "gcloud")
+                | (".config", "op")
+                | ("library", "launchagents")
+                | ("library", "launchdaemons")
+                | ("library", "keychains")
+        ) {
+            return true;
+        }
+    }
+    for w in comps.windows(3) {
+        if matches!(
+            (w[0].as_str(), w[1].as_str(), w[2].as_str()),
+            ("library", "application support", "aim")
+                | (".local", "state", "aim")
+                | (".local", "share", "keyrings")
+        ) {
+            return true;
+        }
+    }
+
+    if let Some(leaf) = comps.last() {
+        const SENSITIVE_FILES: &[&str] = &[
+            ".env",
+            ".zshenv",
+            ".zshrc",
+            ".zprofile",
+            ".zlogin",
+            ".zlogout",
+            ".bashrc",
+            ".bash_profile",
+            ".bash_login",
+            ".bash_logout",
+            ".profile",
+            ".cshrc",
+            ".tcshrc",
+            ".kshrc",
+            ".xinitrc",
+            ".xsession",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".git-credentials",
+            "authorized_keys",
+            "authorized_keys2",
+            "known_hosts",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "wake.toml",
+            "wake-state.json",
+            "host.key",
+        ];
+        if SENSITIVE_FILES.contains(&leaf.as_str())
+            || leaf.starts_with(".env.")
+            || leaf.starts_with("id_rsa.")
+            || leaf.starts_with("id_ed25519.")
+            || leaf.starts_with("id_ecdsa.")
+            || leaf.starts_with("id_dsa.")
+            || leaf.ends_with(".sealed")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_not_sensitive_path(
+    cand_canon: &Path,
+    protected_paths: &[PathBuf],
+    is_write: bool,
+) -> Result<(), String> {
+    if is_sensitive_path_lexically(cand_canon) {
+        return Err(format!(
+            "refusing access to sensitive path {}",
+            cand_canon.display()
+        ));
+    }
+    for prot in protected_paths {
+        if let Ok(prot_canon) = canonicalize_non_traversal(prot) {
+            if cand_canon == prot_canon || cand_canon.starts_with(&prot_canon) {
+                return Err(format!(
+                    "refusing access to protected AIM configuration path {}",
+                    cand_canon.display()
+                ));
+            }
+        }
+    }
+    if is_write {
+        for var in ["HOME", "USERPROFILE"] {
+            if let Some(home) = non_empty_env(var) {
+                if let Ok(home_canon) = std::fs::canonicalize(home) {
+                    if cand_canon.parent() == Some(home_canon.as_path())
+                        && cand_canon
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                    {
+                        return Err(format!(
+                            "refusing to write hidden dotfile directly in home directory: {}",
+                            cand_canon.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Confines `aim_artifact_get(output_path=...)` to the configured `artifact_download_dir`
+/// (or CWD / system temp dir when unset), rejecting traversal, symlinks, and sensitive directories/files.
+pub fn resolve_mcp_download_path(
+    policy: &ArtifactPathPolicy,
+    raw_path: &Path,
+) -> Result<PathBuf, String> {
+    validate_raw_mcp_path("output_path", raw_path)?;
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
+    let (primary_root, fallback_temp_root) = match &policy.download_dir {
+        Some(dir) => (dir.clone(), None),
+        None => (cwd, std::fs::canonicalize(std::env::temp_dir()).ok()),
+    };
+
+    if let Ok(meta) = std::fs::symlink_metadata(&primary_root) {
+        if meta.file_type().is_symlink() && policy.download_dir.is_some() {
+            return Err(format!(
+                "refusing symlinked artifact_download_dir {}",
+                primary_root.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "artifact_download_dir {} is not a directory",
+                primary_root.display()
+            ));
+        }
+    }
+    let primary_canon = canonicalize_non_traversal(&primary_root)?;
+    check_not_sensitive_path(&primary_canon, &policy.protected_paths, true)?;
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        primary_canon.join(raw_path)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink output_path {}",
+                candidate.display()
+            ));
+        }
+    }
+    let cand_canon = canonicalize_non_traversal(&candidate)?;
+    let matched_root = if cand_canon != primary_canon && cand_canon.starts_with(&primary_canon) {
+        Some(primary_canon)
+    } else if raw_path.is_absolute() {
+        fallback_temp_root.filter(|tmp| cand_canon != *tmp && cand_canon.starts_with(tmp))
+    } else {
+        None
+    };
+
+    let Some(root_canon) = matched_root else {
+        return Err(format!(
+            "output_path {} escapes allowed artifact_download_dir",
+            cand_canon.display()
+        ));
+    };
+
+    // Check intermediate relative components for symlinks (including dangling ones).
+    if let Ok(rel) = cand_canon.strip_prefix(&root_canon) {
+        let mut cur = root_canon;
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlink component along output_path {}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+    }
+    check_not_sensitive_path(&cand_canon, &policy.protected_paths, true)?;
+    Ok(cand_canon)
+}
+
+/// Confines `aim_artifact_put` and `aim_send(attach_paths=...)` to configured
+/// `artifact_upload_roots` (or CWD / system temp dir when unset), rejecting traversal, symlinks, and sensitive paths.
+pub fn resolve_mcp_upload_path(
+    policy: &ArtifactPathPolicy,
+    raw_path: &Path,
+) -> Result<PathBuf, String> {
+    validate_raw_mcp_path("path", raw_path)?;
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
+    let raw_roots: Vec<PathBuf> = if policy.upload_roots.is_empty() {
+        vec![cwd.clone(), std::env::temp_dir()]
+    } else {
+        policy.upload_roots.clone()
+    };
+    let mut canon_roots = Vec::new();
+    for r in &raw_roots {
+        if let Ok(c) = std::fs::canonicalize(r) {
+            if c.is_dir() {
+                canon_roots.push(c);
+            }
+        }
+    }
+    if canon_roots.is_empty() {
+        return Err("no accessible artifact_upload_roots exist".into());
+    }
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink upload path {}",
+                candidate.display()
+            ));
+        }
+    }
+    let cand_canon = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("cannot resolve upload path {}: {e}", candidate.display()))?;
+    if !cand_canon.is_file() {
+        return Err(format!(
+            "upload path {} is not a regular file",
+            cand_canon.display()
+        ));
+    }
+    if !canon_roots.iter().any(|root| cand_canon.starts_with(root)) {
+        return Err(format!(
+            "upload path {} is outside allowed artifact_upload_roots",
+            cand_canon.display()
+        ));
+    }
+    check_not_sensitive_path(&cand_canon, &policy.protected_paths, false)?;
+    Ok(cand_canon)
+}
+
+pub fn load_agent_auth_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let raw = Zeroizing::new(aim_fs::read_private_string(path, 16 * 1024)?);
+    let trimmed = raw.trim();
+    if trimmed.len() < 16 {
+        return Err(format!(
+            "agent auth key file {} must contain at least 16 bytes",
+            path.display()
+        ));
+    }
+    Ok(Zeroizing::new(trimmed.as_bytes().to_vec()))
+}
+
+pub fn load_agent_auth_policy(cfg: &AgentAuthConfig) -> Result<AgentAuthPolicy, String> {
+    let mut trusted_agent_keys = BTreeMap::new();
+    for (agent, path) in &cfg.trusted_agent_keys {
+        trusted_agent_keys.insert(agent.clone(), load_agent_auth_key(path)?);
+    }
+    let signing_id = cfg
+        .agent_signing_id
+        .clone()
+        .or_else(|| non_empty_env("AIM_AGENT_SIGNING_ID"));
+    if let Some(id) = &signing_id {
+        let parsed =
+            AgentId::parse_full(id).map_err(|e| format!("invalid agent signing ID '{id}': {e}"))?;
+        if parsed.to_string() != *id {
+            return Err(format!(
+                "invalid agent signing ID '{id}': must be canonical HOST:HARNESS:SESSION"
+            ));
+        }
+    }
+    let signing_key_file = cfg
+        .agent_signing_key_file
+        .clone()
+        .or_else(|| non_empty_env("AIM_AGENT_SIGNING_KEY_FILE").map(PathBuf::from));
+    Ok(AgentAuthPolicy {
+        signing_id,
+        signing_key_file,
+        trusted_agent_keys,
+        require_trusted_agent_auth: cfg.require_trusted_agent_auth,
+    })
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for (i, chunk) in chunks.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonical_payload_without_auth(payload: Option<&serde_json::Value>) -> Result<String, String> {
+    let Some(val) = payload else {
+        return Ok("{}".to_string());
+    };
+    let Some(obj) = val.as_object() else {
+        return Err("payload must be a JSON object".into());
+    };
+    let mut stripped = obj.clone();
+    stripped.remove(AGENT_AUTH_FIELD);
+    let canon = canonicalize_json_value(&serde_json::Value::Object(stripped));
+    serde_json::to_string(&canon).map_err(|e| format!("cannot canonicalize payload: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_auth_transcript(
+    signer_id: &str,
+    performative: &str,
+    reply_to: Option<u64>,
+    to: &[String],
+    bound_thread: Option<&str>,
+    ts_ms: i64,
+    nonce: &str,
+    body: &str,
+    canonical_payload_json: &str,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256 + body.len() + canonical_payload_json.len());
+    let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
+        dst.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        dst.extend_from_slice(bytes);
+    };
+    buf.extend_from_slice(AGENT_AUTH_DOMAIN);
+    push_bytes(&mut buf, signer_id.as_bytes());
+    push_bytes(&mut buf, performative.as_bytes());
+    match reply_to {
+        Some(r) => {
+            buf.push(1);
+            buf.extend_from_slice(&r.to_be_bytes());
+        }
+        None => {
+            buf.push(0);
+            buf.extend_from_slice(&0u64.to_be_bytes());
+        }
+    }
+    buf.extend_from_slice(&(to.len() as u32).to_be_bytes());
+    for sel in to {
+        push_bytes(&mut buf, sel.as_bytes());
+    }
+    match bound_thread {
+        Some(th) => {
+            buf.push(1);
+            push_bytes(&mut buf, th.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&ts_ms.to_be_bytes());
+    push_bytes(&mut buf, nonce.as_bytes());
+    push_bytes(&mut buf, body.as_bytes());
+    push_bytes(&mut buf, canonical_payload_json.as_bytes());
+    buf
+}
+
+fn next_auth_nonce(ts_ms: i64) -> String {
+    let seq = AGENT_AUTH_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = Sha256::new();
+    h.update(b"aim-agent-nonce-v1");
+    h.update(std::process::id().to_be_bytes());
+    h.update(ts_ms.to_be_bytes());
+    h.update(seq.to_be_bytes());
+    let digest = h.finalize();
+    hex_encode(&digest[..16])
+}
+
+/// Signs an outgoing `SendRequest` with a per-agent HMAC-SHA256 envelope in `payload._aim_auth`.
+pub fn sign_send_request(
+    req: &mut SendRequest,
+    signer_id: &str,
+    key: &[u8],
+    ts_ms: i64,
+) -> Result<(), String> {
+    let parsed = AgentId::parse_full(signer_id)
+        .map_err(|e| format!("invalid signer_id '{signer_id}': {e}"))?;
+    if parsed.to_string() != signer_id {
+        return Err(format!(
+            "signer_id '{signer_id}' must be canonical HOST:HARNESS:SESSION"
+        ));
+    }
+    let nonce = next_auth_nonce(ts_ms);
+    let payload_json = canonical_payload_without_auth(req.payload.as_ref())?;
+    let transcript = build_agent_auth_transcript(
+        signer_id,
+        req.performative.as_str(),
+        req.reply_to,
+        &req.to,
+        req.thread.as_deref(),
+        ts_ms,
+        &nonce,
+        &req.body,
+        &payload_json,
+    );
+    let mac = hmac_sha256(key, &transcript);
+    let auth_obj = serde_json::json!({
+        "v": 1,
+        "signer": signer_id,
+        "ts_ms": ts_ms,
+        "bound_thread": req.thread.is_some(),
+        "nonce": nonce,
+        "mac": hex_encode(&mac),
+    });
+    let mut map = match req.payload.take() {
+        Some(serde_json::Value::Object(m)) => m,
+        Some(_) => return Err("SendRequest.payload must be a JSON object".into()),
+        None => serde_json::Map::new(),
+    };
+    map.insert(AGENT_AUTH_FIELD.to_string(), auth_obj);
+    req.payload = Some(serde_json::Value::Object(map));
+    Ok(())
+}
+
+/// Verifies a received `Message`'s per-agent HMAC-SHA256 envelope against `expected_signer` and `key`.
+pub fn verify_message_agent_auth(
+    msg: &Message,
+    expected_signer: &str,
+    key: &[u8],
+    now_ms: i64,
+    max_skew_ms: i64,
+) -> Result<(), String> {
+    if msg.sender != expected_signer {
+        return Err("message sender does not match expected signer".into());
+    }
+    let Some(payload_obj) = msg.payload.as_ref().and_then(|v| v.as_object()) else {
+        return Err("message has no _aim_auth payload".into());
+    };
+    let Some(auth) = payload_obj
+        .get(AGENT_AUTH_FIELD)
+        .and_then(|v| v.as_object())
+    else {
+        return Err("message missing _aim_auth envelope".into());
+    };
+    if auth.get("v").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("unsupported _aim_auth version".into());
+    }
+    let Some(signer) = auth.get("signer").and_then(|v| v.as_str()) else {
+        return Err("_aim_auth missing signer".into());
+    };
+    if signer != expected_signer {
+        return Err("_aim_auth signer mismatch".into());
+    }
+    let Some(ts_ms) = auth.get("ts_ms").and_then(|v| v.as_i64()) else {
+        return Err("_aim_auth missing ts_ms".into());
+    };
+    if max_skew_ms > 0 && now_ms.saturating_sub(ts_ms).abs() > max_skew_ms {
+        return Err("_aim_auth timestamp outside allowed skew window".into());
+    }
+    let Some(bound_thread) = auth.get("bound_thread").and_then(|v| v.as_bool()) else {
+        return Err("_aim_auth missing bound_thread".into());
+    };
+    let Some(nonce) = auth.get("nonce").and_then(|v| v.as_str()) else {
+        return Err("_aim_auth missing nonce".into());
+    };
+    if nonce.is_empty() || nonce.len() > 128 {
+        return Err("_aim_auth invalid nonce".into());
+    }
+    let Some(mac_hex) = auth.get("mac").and_then(|v| v.as_str()) else {
+        return Err("_aim_auth missing mac".into());
+    };
+    let Some(provided_mac) = hex_decode_32(mac_hex) else {
+        return Err("_aim_auth invalid mac hex".into());
+    };
+
+    let payload_json = canonical_payload_without_auth(msg.payload.as_ref())?;
+    let transcript = build_agent_auth_transcript(
+        signer,
+        msg.performative.as_str(),
+        msg.reply_to,
+        &msg.to,
+        bound_thread.then_some(msg.thread.as_str()),
+        ts_ms,
+        nonce,
+        &msg.body,
+        &payload_json,
+    );
+    let expected_mac = hmac_sha256(key, &transcript);
+    if !ct_eq(&provided_mac, &expected_mac) {
+        return Err("_aim_auth HMAC verification failed".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
