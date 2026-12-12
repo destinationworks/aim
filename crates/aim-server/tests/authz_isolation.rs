@@ -491,7 +491,9 @@ async fn enforced_acl_isolates_status_registration_selectors_threads_and_artifac
     .unwrap();
     assert_eq!(wks_inbox.messages.len(), 2);
 
-    // Explicit direct addressing to rogue DOES work across boundaries.
+    // Direct host/agent addressing is also scoped by clusters: rogue shares no
+    // cluster with the sender, so neither the message nor the artifact it
+    // references is visible to it.
     let mut direct_req = send_req(
         "codex:review",
         vec!["rogue:claude:listener"],
@@ -499,7 +501,7 @@ async fn enforced_acl_isolates_status_registration_selectors_threads_and_artifac
         "explicit direct delivery",
     );
     direct_req.payload = Some(serde_json::json!({ "artifact": art_info.sha256 }));
-    let direct_sent = blocking({
+    blocking({
         let c = mac.clone();
         move || c.send(&direct_req)
     })
@@ -512,11 +514,46 @@ async fn enforced_acl_isolates_status_registration_selectors_threads_and_artifac
     })
     .await
     .unwrap();
-    assert_eq!(rogue_inbox.messages.len(), 1);
-    assert_eq!(rogue_inbox.messages[0].seq, direct_sent.seq);
-
-    let downloaded = blocking({
+    assert!(
+        rogue_inbox.messages.is_empty(),
+        "direct addressing crossed a cluster boundary: {:?}",
+        rogue_inbox.messages
+    );
+    let art_err = blocking({
         let c = rogue.clone();
+        let sha = art_info.sha256.clone();
+        move || c.get_artifact(&sha)
+    })
+    .await
+    .unwrap_err();
+    assert!(art_err.contains("404"), "{art_err}");
+
+    // Direct addressing inside a shared cluster still works, with its artifact.
+    let mut in_cluster = send_req(
+        "codex:review",
+        vec!["workstation:codex:worker"],
+        Performative::Announce,
+        "in-cluster direct delivery",
+    );
+    in_cluster.payload = Some(serde_json::json!({ "artifact": art_info.sha256 }));
+    let in_cluster_sent = blocking({
+        let c = mac.clone();
+        move || c.send(&in_cluster)
+    })
+    .await
+    .unwrap();
+    let wks_inbox = blocking({
+        let c = wks.clone();
+        move || c.inbox("codex:worker", Some(0), Some(50), None, None, false)
+    })
+    .await
+    .unwrap();
+    assert!(wks_inbox
+        .messages
+        .iter()
+        .any(|m| m.seq == in_cluster_sent.seq));
+    let downloaded = blocking({
+        let c = wks.clone();
         let sha = art_info.sha256.clone();
         move || c.get_artifact(&sha)
     })

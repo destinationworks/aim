@@ -592,3 +592,137 @@ fn windows_unc_device_and_ads_paths_are_refused_before_any_fs_access() {
         );
     }
 }
+
+fn signed_request(
+    task_category: Option<&str>,
+    not_before_ms: Option<i64>,
+    key: &[u8],
+) -> SendRequest {
+    let mut req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["group:reviewers".into()],
+        performative: Performative::Request,
+        thread: Some("thr-sec-1".into()),
+        reply_to: None,
+        body: "review this".into(),
+        payload: Some(serde_json::json!({ "scope": "track-4" })),
+        idempotency_key: None,
+        expires_in_secs: Some(600),
+        lease_secs: None,
+        task_category: task_category.map(str::to_string),
+        not_before_ms,
+    };
+    sign_send_request(&mut req, "shared-host:codex:lead", key, 1_700_000_000_000).unwrap();
+    req
+}
+
+#[test]
+fn signature_binds_task_category_and_not_before() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sample_resolved_config(dir.path().join("host.key"));
+    let key = Zeroizing::new(b"per-agent-hmac-secret-key-0123456789".to_vec());
+    let mut auth_policy = AgentAuthPolicy::default();
+    auth_policy
+        .trusted_agent_keys
+        .insert("shared-host:codex:lead".into(), key.clone());
+
+    let req = signed_request(Some("review"), Some(1_700_000_005_000), &key);
+    let mut msg = sample_message("shared-host:codex:lead", &req.body);
+    msg.payload = req.payload.clone();
+    msg.task_category = Some("review".into());
+    msg.not_before_ms = Some(1_700_000_005_000);
+    let classify = |m: &Message| cfg.classify_sender_with_auth(m, &auth_policy, m.created_ms);
+    assert_eq!(classify(&msg), PeerTrust::TrustedAgent);
+
+    // The same signed envelope replayed with different routing metadata is rejected.
+    let mut other_category = msg.clone();
+    other_category.task_category = Some("deploy".into());
+    assert_eq!(classify(&other_category), PeerTrust::Untrusted);
+
+    let mut dropped_category = msg.clone();
+    dropped_category.task_category = None;
+    assert_eq!(classify(&dropped_category), PeerTrust::Untrusted);
+
+    let mut other_delay = msg.clone();
+    other_delay.not_before_ms = Some(1_700_000_000_000);
+    assert_eq!(classify(&other_delay), PeerTrust::Untrusted);
+
+    let mut dropped_delay = msg.clone();
+    dropped_delay.not_before_ms = None;
+    assert_eq!(classify(&dropped_delay), PeerTrust::Untrusted);
+}
+
+#[test]
+fn mcp_download_default_root_is_a_dedicated_dir_not_the_cwd() {
+    let policy = ArtifactPathPolicy::default();
+    let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let default_root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join("aim-downloads");
+
+    let dest = resolve_mcp_download_path(&policy, Path::new("report.txt")).unwrap();
+    assert!(
+        dest.starts_with(&default_root),
+        "default download landed outside the dedicated dir: {}",
+        dest.display()
+    );
+    assert!(!dest.starts_with(&cwd) || default_root.starts_with(&cwd));
+
+    // Absolute paths are only accepted inside that dedicated dir, not anywhere in temp.
+    let outside = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join("aim-other-dir")
+        .join("x.txt");
+    assert!(resolve_mcp_download_path(&policy, &outside).is_err());
+}
+
+#[test]
+fn mcp_download_refuses_agent_ci_and_autostart_targets() {
+    let dir = TempDir::new().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let policy = ArtifactPathPolicy {
+        download_dir: Some(download_dir),
+        upload_roots: Vec::new(),
+        protected_paths: Vec::new(),
+    };
+    for bad in [
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".github/workflows/ci.yml",
+        ".vscode/tasks.json",
+        ".mcp.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".config/fish/config.fish",
+        ".config/systemd/user/x.service",
+        ".config/autostart/x.desktop",
+        ".local/bin/tool",
+        ".cargo/credentials.toml",
+        ".azure/accessTokens.json",
+        ".pgpass",
+    ] {
+        assert!(
+            resolve_mcp_download_path(&policy, Path::new(bad)).is_err(),
+            "download unexpectedly allowed {bad}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn protected_paths_are_matched_case_insensitively_on_case_insensitive_platforms() {
+    let dir = TempDir::new().unwrap();
+    let secrets = dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let key = secrets.join("aim.key");
+    std::fs::write(&key, b"aim1_test_key_value_0123456789").unwrap();
+    let policy = ArtifactPathPolicy {
+        download_dir: None,
+        upload_roots: vec![dir.path().to_path_buf()],
+        protected_paths: vec![key.clone()],
+    };
+    let shouty = dir.path().join("SECRETS").join("AIM.KEY");
+    assert!(resolve_mcp_upload_path(&policy, &shouty).is_err());
+    assert!(resolve_mcp_upload_path(&policy, &key).is_err());
+}

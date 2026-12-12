@@ -238,3 +238,48 @@ pub(crate) fn store_error_reason(err: &StoreError) -> &'static str {
 pub(crate) fn is_authz_denial(err: &StoreError) -> bool {
     matches!(err, StoreError::Forbidden(_) | StoreError::NotFound(_))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet() -> AuditLogger {
+        AuditLogger {
+            emit_stderr: false,
+            records: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    #[test]
+    fn routine_traffic_cannot_evict_security_events() {
+        let log = quiet();
+        log.record_auth_deny(Some("203.0.113.9"), "POST", "unauthorized");
+        log.record_authz_deny("rogue", "claim", "forbidden");
+        log.record_key_reload(true, 3, 0, Some("pqc"), None);
+        for i in 0..(MAX_RETAINED_RECORDS * 2) {
+            log.record_register("macbook", Some("macbook:codex:s1"), "allow", None);
+            assert!(i < usize::MAX);
+        }
+        let events: Vec<&str> = log.snapshot().iter().map(|r| r.event).collect();
+        for expected in ["auth_deny", "authz_deny", "key_reload"] {
+            assert!(
+                events.contains(&expected),
+                "security event {expected} evicted by routine traffic"
+            );
+        }
+        assert!(events.len() <= 2 * MAX_RETAINED_RECORDS);
+    }
+
+    #[test]
+    fn snapshot_is_ordered_by_time_across_both_rings() {
+        let log = quiet();
+        log.record_register("a", None, "allow", None);
+        log.record_auth_deny(None, "GET", "unauthorized");
+        log.record_register("b", None, "allow", None);
+        let ts: Vec<i64> = log.snapshot().iter().map(|r| r.ts_ms).collect();
+        let mut sorted = ts.clone();
+        sorted.sort();
+        assert_eq!(ts, sorted);
+        assert_eq!(ts.len(), 3);
+    }
+}
