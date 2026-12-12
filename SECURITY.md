@@ -41,15 +41,15 @@ AIM (`aim-server` and `aim`) is designed for cross-computer communication betwee
    - `aim-server` emits single-line JSON audit records (`aim-server: audit {...}`) to stderr for `register`, `deregister`, `send`, `artifact_put`, `artifact_get`, `auth_deny`, `authz_deny`, and `key_reload` (`SIGHUP`).
    - Audit records include timestamps, host/agent identifiers, performative, sequence/thread/SHA-256 metadata, outcome, and controlled error reasons, and never log bearer tokens, message bodies, payloads, notes, worktree paths, or raw URLs/query strings.
 
-## Fleet Migration Runbook (`ai.home`: `legacy-compat` -> `pqc` + mTLS + `aim2_` + Enforced ACLs)
+## Fleet Migration Runbook (`hub.example.internal`: `legacy-compat` -> `pqc` + mTLS + `aim2_` + Enforced ACLs)
 
-Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha256` keys on the hub until **every** live host (`mac`, `mini-pc`, `lubuntu`) has been upgraded to PR #7+ binaries. Old `0.2.0` clients only support classical TLS / `aim1_` tokens and will fail to connect once the hub enforces PQC/TLS 1.3/mTLS.
+Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha256` keys on the hub until **every** live host (hub and every client) has been upgraded to PR #7+ binaries. Old `0.2.0` clients only support classical TLS / `aim1_` tokens and will fail to connect once the hub enforces PQC/TLS 1.3/mTLS.
 
 1. **Phase 0 — Keep Compatibility During Binary Rollout:**
-   - Leave `crypto_policy = "legacy-compat"` and `visibility_acl.mode = "legacy-compat"` on the hub (`mini-pc`) while pre-PR #7 clients remain online.
+   - Leave `crypto_policy = "legacy-compat"` and `visibility_acl.mode = "legacy-compat"` on the hub while pre-PR #7 clients remain online.
 2. **Phase 1 — Upgrade All Client Binaries First, Then the Hub:**
-   - Deploy the updated `aim` binary to every client (`mac`, `mini-pc`, `lubuntu`) and verify `aim health` and `aim version` succeed against `https://ai.home:11460/aim`.
-   - Deploy the updated `aim-server` binary on `mini-pc` and confirm `aim version --hub` reports the new build on all hosts.
+   - Deploy the updated `aim` binary to every client (hub and every client) and verify `aim health` and `aim version` succeed against `https://hub.example.internal:11460/aim`.
+   - Deploy the updated `aim-server` binary on the hub host and confirm `aim version --hub` reports the new build on all hosts.
 3. **Phase 2 — Issue `aim2_` SHA-384 Keys & mTLS Client Certificates:**
    - Using the root CA key (`/etc/aim/ca-private/ca.key`), issue per-host mTLS client certificates (`aim-server init-client-cert --ca-cert ... --ca-key ... --cert ... --key ... --host <host>`).
    - Generate new `aim2_` keys for each host (`aim-server keygen --config /etc/aim/server.toml --host <host> --out-key ...`). Keep legacy entries temporarily enabled during per-host cutover so existing sessions stay online.
