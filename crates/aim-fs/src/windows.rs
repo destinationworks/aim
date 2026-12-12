@@ -15,7 +15,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     CopySid, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsWellKnownSid, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    IsValidSid, IsWellKnownSid, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
     TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
@@ -342,7 +342,6 @@ pub fn set_private_permissions(path: &Path, directory: bool) -> io::Result<()> {
 /// Byte offset of the trustee SID inside an ACCESS_ALLOWED_ACE (4-byte header + 4-byte mask).
 const ACE_SID_OFFSET: usize = 8;
 /// A SID needs at least revision, sub-authority count and the 6-byte authority.
-#[allow(dead_code)]
 const MIN_SID_BYTES: usize = 8;
 
 /// Returns the trustee SID of an ACCESS_ALLOWED_ACE only after proving that the
@@ -353,7 +352,18 @@ const MIN_SID_BYTES: usize = 8;
 /// `pointer` must be null or point to at least `AceSize` readable bytes starting
 /// with an `ACE_HEADER`, as returned by `GetAce`.
 unsafe fn ace_trustee_sid(pointer: *mut c_void) -> io::Result<*mut c_void> {
-    Ok(pointer.cast::<u8>().add(ACE_SID_OFFSET).cast::<c_void>())
+    if pointer.is_null() {
+        return Err(refused("malformed access rule"));
+    }
+    let size = (*pointer.cast::<ACE_HEADER>()).AceSize as usize;
+    if size < ACE_SID_OFFSET + MIN_SID_BYTES {
+        return Err(refused("malformed access rule"));
+    }
+    let sid = pointer.cast::<u8>().add(ACE_SID_OFFSET).cast::<c_void>();
+    if IsValidSid(sid) == 0 || GetLengthSid(sid) as usize > size - ACE_SID_OFFSET {
+        return Err(refused("malformed access rule"));
+    }
+    Ok(sid)
 }
 
 fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
