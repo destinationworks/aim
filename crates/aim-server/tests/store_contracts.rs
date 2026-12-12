@@ -170,7 +170,12 @@ fn thread_counts_only_visible_messages_and_reports_latest_visible_request_state(
     assert!(!full.truncated);
 
     let task = send("host:reader", Performative::Request, Some(visible.seq));
-    send("host:source", Performative::Result, Some(task.seq));
+    store
+        .send(
+            "reader",
+            message("host:source", Performative::Result, Some(task.seq)),
+        )
+        .unwrap();
     send("host:internal", Performative::Request, Some(visible.seq));
     let truncated = store.thread("reader", &root.thread).unwrap();
     assert!(truncated.truncated);
@@ -179,6 +184,6 @@ fn thread_counts_only_visible_messages_and_reports_latest_visible_request_state(
     assert!(truncated.closed);
     assert_eq!(
         truncated.accepted_by.as_deref(),
-        Some("source:codex:sender")
+        Some("reader:codex:sender")
     );
 }

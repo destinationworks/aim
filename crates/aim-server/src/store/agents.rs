@@ -48,6 +48,10 @@ impl Store {
     ) -> Result<RegisterResponse, StoreError> {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
+        let authz = self.authz();
+        authz
+            .check_agent_registration(&agent_id, req.repo.as_deref(), &req.caps)
+            .map_err(StoreError::Forbidden)?;
         let agent_str = agent_id.to_string();
         let caps_json =
             serde_json::to_string(&req.caps).map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -115,9 +119,14 @@ impl Store {
             )?;
             let mut rows = stmt.query(params![repo, &agent_str, now])?;
             while let Some(row) = rows.next()? {
+                let claim_agent: String = row.get(1)?;
+                let claim_host = claim_agent.split(':').next().unwrap_or("");
+                if !authz.can_view_status_from(host, claim_host) {
+                    continue;
+                }
                 conflicts.push(ClaimInfo {
                     id: row.get(0)?,
-                    agent: row.get(1)?,
+                    agent: claim_agent,
                     repo: row.get(2)?,
                     path: row.get(3)?,
                     note: row.get(4)?,
@@ -257,14 +266,16 @@ impl Store {
                 r.get(0)
             })?;
 
+        let authz = self.authz();
+
         let mut agents = Vec::new();
         {
             let sql = if live_only {
                 "SELECT id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms
-                 FROM agents WHERE seen_ms >= ?1 ORDER BY seen_ms DESC LIMIT 200"
+                 FROM agents WHERE seen_ms >= ?1 ORDER BY seen_ms DESC"
             } else {
                 "SELECT id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms
-                 FROM agents ORDER BY seen_ms DESC LIMIT 200"
+                 FROM agents ORDER BY seen_ms DESC"
             };
             let mut stmt = db.prepare(sql)?;
             let mut rows = if live_only {
@@ -273,16 +284,26 @@ impl Store {
                 stmt.query([])?
             };
             while let Some(row) = rows.next()? {
+                let agent_host: String = row.get(1)?;
+                if !authz.can_view_status_from(caller_host, &agent_host) {
+                    continue;
+                }
                 let caps_json: String = row.get(8)?;
                 let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
                 let seen_ms: i64 = row.get(10)?;
+                let worktree: Option<String> = if authz.can_view_worktree(caller_host, &agent_host)
+                {
+                    row.get(5)?
+                } else {
+                    None
+                };
                 agents.push(AgentInfo {
                     id: row.get(0)?,
-                    host: row.get(1)?,
+                    host: agent_host,
                     harness: row.get(2)?,
                     session: row.get(3)?,
                     repo: row.get(4)?,
-                    worktree: row.get(5)?,
+                    worktree,
                     branch: row.get(6)?,
                     head: row.get(7)?,
                     caps,
@@ -290,6 +311,9 @@ impl Store {
                     seen_ms,
                     live: seen_ms >= cutoff,
                 });
+                if agents.len() == 200 {
+                    break;
+                }
             }
         }
 
@@ -297,24 +321,32 @@ impl Store {
         {
             let mut stmt = db.prepare(
                 "SELECT id, agent, repo, path, note, expires_ms FROM claims
-                 WHERE expires_ms > ?1 ORDER BY id ASC LIMIT 200",
+                 WHERE expires_ms > ?1 ORDER BY id ASC",
             )?;
             let mut rows = stmt.query([now])?;
             while let Some(row) = rows.next()? {
+                let claim_agent: String = row.get(1)?;
+                let claim_host = claim_agent.split(':').next().unwrap_or("");
+                if !authz.can_view_status_from(caller_host, claim_host) {
+                    continue;
+                }
                 claims.push(ClaimInfo {
                     id: row.get(0)?,
-                    agent: row.get(1)?,
+                    agent: claim_agent,
                     repo: row.get(2)?,
                     path: row.get(3)?,
                     note: row.get(4)?,
                     expires_ms: row.get(5)?,
                 });
+                if claims.len() == 200 {
+                    break;
+                }
             }
         }
 
         let mut open_requests = Vec::new();
         {
-            let mut visibility = HostVisibility::new(&db, caller_host);
+            let mut visibility = HostVisibility::new_with_authz(&db, caller_host, &authz);
             let mut stmt = db.prepare(
                 "SELECT seq, thread, sender, to_json, performative, body, accepted_by, accept_expires_ms, created_ms
                  FROM messages

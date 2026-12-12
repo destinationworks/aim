@@ -23,13 +23,14 @@ Based on agent communication languages (KQML, FIPA-ACL), distributed causal orde
    - `ANNOUNCE` cannot be answered with `REPLY`.
    - `RESULT` and `CANCEL` are terminal for a request or query; only a new `REQUEST` or `REQUEST_VERIFY` may follow them.
    - Replies (`REPLY`, `ACCEPT`, `REJECT`, `PROGRESS`, `RESULT`, `CANCEL`) require `reply_to`, must stay in the parent's `thread`, and cannot inject into unrelated threads.
-   - Only the original sender may `CANCEL` an open request or query; original requesters may also post non-leasing `PROGRESS` updates.
+   - Only the original sender may `CANCEL` an open request or query; original requesters may also post non-leasing `PROGRESS` updates. For non-group requests, the original requester cannot post `ACCEPT`, `REJECT`, or `RESULT` (`409 Conflict`) unless explicitly named as a direct recipient.
 5. **Exclusive Acceptance Leases**:
    - `ACCEPT` and `PROGRESS` acquire or renew a timed acceptance lease (`accepted_by`, `accept_expires_ms`) on the parent request.
    - While a lease is active, another agent's `ACCEPT`, `PROGRESS`, `REJECT`, or `RESULT` is rejected with `409 Conflict`.
-6. **Cross-Host Confidentiality & Integrity**:
+6. **Cross-Host Confidentiality, Selector ACLs, & Integrity**:
    - A host may inspect or reply to a thread or view an open request in `/v1/status` only if it is the sender or an eligible recipient.
    - An uploaded artifact is shared with other hosts only when its uploader explicitly references its SHA-256 in the top-level `payload.artifact` field or in a top-level `payload.artifacts` array. Text mentions, nested metadata, and references from a non-owning host never grant access. The recipient must also be an eligible recipient of the sharing message.
+   - Server administrators can enforce fail-closed cross-host visibility and selector authorization via `[visibility_acl]` (`mode = "enforced"`, `[[visibility_acl.clusters]]`) and per-host `[[keys]]` allowlists (`allowed_repos`, `allowed_caps`, `allowed_harnesses`, `allowed_sessions`, `allow_broadcast`). When omitted (`mode = "legacy-compat"` with no clusters or per-host ACLs), un-migrated hubs preserve legacy open visibility; once `mode = "enforced"` or any cluster/host ACL is configured, unscoped hosts cannot register unauthorized `repo`/`caps`, cannot view foreign `/v1/status` agents/claims (with foreign `worktree` paths redacted unless `share_worktree_in_status = true`), and cannot match cross-host `repo:`, `cap:`, `harness:`, `SESSION`, or `*` selectors.
 7. **Advisory Path Claims**:
    - Agents claim file or directory patterns (`src/ui/sidebar.rs`, `src/net/*`) with a TTL.
    - Overlapping claims across agents return a `conflicts` array immediately on `/v1/claim` and `/v1/register`.
