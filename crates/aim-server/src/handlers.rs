@@ -382,10 +382,18 @@ async fn audit_auth_middleware(
         .map(|ci| ci.0.ip().to_string());
     let method = req.method().as_str().to_string();
     let resp = next.run(req).await;
-    if resp.status() == StatusCode::UNAUTHORIZED {
-        state
-            .audit
-            .record_auth_deny(peer_ip.as_deref(), &method, "unauthorized");
+    match resp.status() {
+        StatusCode::UNAUTHORIZED => {
+            state
+                .audit
+                .record_auth_deny(peer_ip.as_deref(), &method, "unauthorized");
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            state
+                .audit
+                .record_auth_deny(peer_ip.as_deref(), &method, "rate_limited");
+        }
+        _ => {}
     }
     resp
 }

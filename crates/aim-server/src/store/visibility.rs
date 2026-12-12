@@ -242,11 +242,18 @@ impl HostAuthzPolicy {
         if !self.enforced {
             return true;
         }
-        match selector {
-            Selector::Host(host) => return host == caller_host,
-            Selector::Agent(id) => return id.host == caller_host,
-            Selector::Group(_) => return false,
-            _ => {}
+        // Group selectors never match a recipient directly (a group resolves to
+        // one assigned member, which is then an `Agent` selector).
+        if matches!(selector, Selector::Group(_)) {
+            return false;
+        }
+        let direct_target_is_caller = match selector {
+            Selector::Host(host) => Some(host == caller_host),
+            Selector::Agent(id) => Some(id.host == caller_host),
+            _ => None,
+        };
+        if direct_target_is_caller == Some(false) {
+            return false;
         }
         if sender_host == caller_host {
             return match selector {
@@ -256,6 +263,8 @@ impl HostAuthzPolicy {
             };
         }
 
+        // Cross-host delivery, including explicit `host:`/`agent` addressing,
+        // requires a shared cluster whenever clusters are configured.
         let has_clusters = !self.clusters.is_empty();
         if has_clusters
             && self
@@ -264,6 +273,9 @@ impl HostAuthzPolicy {
                 .is_none()
         {
             return false;
+        }
+        if direct_target_is_caller == Some(true) {
+            return true;
         }
 
         let host_acl = self.hosts.get(caller_host);
