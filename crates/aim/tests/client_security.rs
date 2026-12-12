@@ -8,10 +8,9 @@ use aim::config::{
 };
 use aim::mcp::annotate_messages_trust_with_auth;
 use aim::wake::config::{parse_policy_toml, WakePolicyFile};
-use aim::wake::dispatch::{
-    build_session_command, build_spawner_command, execute_prepared, DispatchOutcome,
-    PreparedCommand,
-};
+use aim::wake::dispatch::{build_session_command, build_spawner_command};
+#[cfg(unix)]
+use aim::wake::dispatch::{execute_prepared, DispatchOutcome, PreparedCommand};
 use aim_proto::crypto::CryptoPolicy;
 use aim_proto::guard::{artifact_content_issue, check_json_value, find_secret, find_secret_bytes};
 use aim_proto::wire::{Message, SendRequest};
@@ -461,6 +460,23 @@ fn guard_strip_invisible_catches_all_forbidden_unicode_obfuscations() {
         '\u{FEFF}',
         '\u{E0001}',
         '\u{E007F}',
+        '\u{FE0F}',
+        '\u{FE00}',
+        '\u{E0100}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{2800}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{180B}',
+        '\u{180D}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{FFFD}',
     ];
     for ch in obfuscators {
         let secret = format!("ghp_{ch}abcdefghijklmnopqrstuvwxyz0123456789");
@@ -478,6 +494,101 @@ fn guard_strip_invisible_catches_all_forbidden_unicode_obfuscations() {
             artifact_content_issue(secret.as_bytes()).is_some(),
             "artifact_content_issue missed obfuscated secret with U+{:04X}",
             ch as u32
+        );
+    }
+}
+
+#[test]
+fn per_agent_auth_is_bound_to_send_time_not_read_time() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sample_resolved_config(dir.path().join("host.key"));
+    let key = Zeroizing::new(b"per-agent-hmac-secret-key-0123456789".to_vec());
+    let sent_ms = 1_700_000_000_000i64;
+    let mut auth_policy = AgentAuthPolicy::default();
+    auth_policy
+        .trusted_agent_keys
+        .insert("shared-host:codex:lead".into(), key.clone());
+
+    let mut req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["shared-host:claude:worker".into()],
+        performative: Performative::Request,
+        thread: Some("thr-sec-1".into()),
+        reply_to: None,
+        body: "late read".into(),
+        payload: Some(serde_json::json!({ "scope": "track-4" })),
+        idempotency_key: None,
+        expires_in_secs: Some(600),
+        lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
+    };
+    sign_send_request(&mut req, "shared-host:codex:lead", &key, sent_ms).unwrap();
+    let mut msg = sample_message("shared-host:codex:lead", &req.body);
+    msg.payload = req.payload.clone();
+    msg.created_ms = sent_ms + 1_000;
+
+    // A genuine message read long after it was sent (history, backlog drain) stays trusted.
+    assert_eq!(
+        cfg.classify_sender_with_auth(&msg, &auth_policy, sent_ms + 3_600_000),
+        PeerTrust::TrustedAgent
+    );
+
+    // A captured envelope replayed as a NEW message (server stamps a later created_ms)
+    // must not verify.
+    let mut replay = msg.clone();
+    replay.created_ms = sent_ms + 3_600_000;
+    assert_eq!(
+        cfg.classify_sender_with_auth(&replay, &auth_policy, sent_ms + 3_600_000),
+        PeerTrust::Untrusted
+    );
+}
+
+#[test]
+fn per_target_require_agent_auth_demands_a_verified_signature() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sample_resolved_config(dir.path().join("host.key"));
+    // shared-host:codex:lead is in trusted_agents but has NO key configured.
+    let auth_policy = AgentAuthPolicy::default();
+    let unsigned = sample_message("shared-host:codex:lead", "spoofed, unsigned");
+    let now_ms = unsigned.created_ms;
+
+    assert_eq!(
+        cfg.classify_sender_with_auth_required(&unsigned, &auth_policy, now_ms, true),
+        PeerTrust::Untrusted,
+        "require_agent_auth target accepted an unsigned trusted-agent message"
+    );
+    // Without the per-target requirement the legacy behaviour is unchanged.
+    assert_eq!(
+        cfg.classify_sender_with_auth_required(&unsigned, &auth_policy, now_ms, false),
+        PeerTrust::TrustedAgent
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unc_device_and_ads_paths_are_refused_before_any_fs_access() {
+    let dir = TempDir::new().unwrap();
+    let policy = ArtifactPathPolicy {
+        download_dir: Some(dir.path().join("downloads")),
+        upload_roots: vec![dir.path().to_path_buf()],
+        protected_paths: Vec::new(),
+    };
+    for bad in [
+        r"\\127.0.0.1\c$\x",
+        r"\\?\UNC\127.0.0.1\c$\x",
+        r"\\.\pipe\x",
+        "host.key.",
+        "wake.toml ",
+        ".env::$DATA",
+    ] {
+        assert!(
+            resolve_mcp_upload_path(&policy, Path::new(bad)).is_err(),
+            "upload accepted {bad}"
+        );
+        assert!(
+            resolve_mcp_download_path(&policy, Path::new(bad)).is_err(),
+            "download accepted {bad}"
         );
     }
 }

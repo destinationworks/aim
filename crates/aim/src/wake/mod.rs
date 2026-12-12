@@ -880,7 +880,12 @@ fn try_dispatch_message(
         return DispatchAttempt::Busy(Box::new(msg));
     }
 
-    let sender_trust = cfg.classify_sender_with_auth(&msg, auth_policy, current_ms);
+    let sender_trust = cfg.classify_sender_with_auth_required(
+        &msg,
+        auth_policy,
+        current_ms,
+        target.require_agent_auth(),
+    );
     if target.require_agent_auth() && sender_trust != PeerTrust::TrustedAgent {
         summary.skipped += 1;
         return DispatchAttempt::Skipped;

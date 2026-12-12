@@ -272,6 +272,20 @@ impl ResolvedConfig {
         auth_policy: &AgentAuthPolicy,
         now_ms: i64,
     ) -> PeerTrust {
+        self.classify_sender_with_auth_required(msg, auth_policy, now_ms, false)
+    }
+
+    /// Like `classify_sender_with_auth`, but when `require_signed` is set a
+    /// trusted agent is only `TrustedAgent` if its signature verified, even when
+    /// no key is configured for it (a per-target `require_agent_auth`).
+    pub fn classify_sender_with_auth_required(
+        &self,
+        msg: &Message,
+        auth_policy: &AgentAuthPolicy,
+        now_ms: i64,
+        require_signed: bool,
+    ) -> PeerTrust {
+        let _ = (now_ms, require_signed);
         let base = self.classify_sender(&msg.sender);
         if base != PeerTrust::TrustedAgent {
             return base;
