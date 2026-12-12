@@ -110,6 +110,12 @@ pub struct WakePolicyFile {
     #[serde(default)]
     pub codex_bin: Option<PathBuf>,
     #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default)]
+    pub require_trusted_agent_auth: bool,
+    #[serde(default)]
+    pub trusted_agent_keys: BTreeMap<String, PathBuf>,
+    #[serde(default)]
     pub sessions: BTreeMap<String, SessionPolicy>,
     #[serde(default)]
     pub spawners: BTreeMap<String, SpawnerPolicy>,
@@ -172,6 +178,10 @@ pub struct SessionPolicy {
     pub ack_on_dispatch: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default)]
+    pub require_agent_auth: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -216,6 +226,10 @@ pub struct SpawnerPolicy {
     pub ack_on_dispatch: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default)]
+    pub require_agent_auth: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -382,7 +396,13 @@ pub fn load_policy_file(path: &Path) -> Result<WakePolicyFile, String> {
         )
     })?;
     let raw = aim_fs::read_private_string(path, MAX_POLICY_BYTES)?;
-    parse_policy_toml(&raw)
+    let mut policy = parse_policy_toml(&raw)?;
+    for key_path in policy.trusted_agent_keys.values_mut() {
+        if !key_path.is_absolute() {
+            *key_path = parent.join(&*key_path);
+        }
+    }
+    Ok(policy)
 }
 
 pub fn parse_policy_toml(raw: &str) -> Result<WakePolicyFile, String> {
@@ -456,6 +476,17 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             validate_bin_path(field, path)?;
         }
     }
+    validate_pass_env_list("wake.pass_env", &policy.pass_env)?;
+    for (agent, key_path) in &policy.trusted_agent_keys {
+        let parsed = AgentId::parse_full(agent)
+            .map_err(|e| format!("invalid trusted_agent_keys entry '{agent}': {e}"))?;
+        if parsed.to_string() != *agent {
+            return Err(format!(
+                "invalid trusted_agent_keys entry '{agent}': must be canonical HOST:HARNESS:SESSION"
+            ));
+        }
+        validate_key_file_path(&format!("trusted_agent_keys.{agent}"), key_path)?;
+    }
 
     let mut seen_agents = BTreeSet::new();
     for (id, sess) in &policy.sessions {
@@ -497,6 +528,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
         if let Some(cwd) = &sess.cwd {
             validate_safe_cwd(&format!("session '{id}' cwd"), cwd)?;
         }
+        validate_pass_env_list(&format!("session '{id}'.pass_env"), &sess.pass_env)?;
         if sess.enabled {
             validate_rule(id, &sess.as_rule(id, None), false)?;
             if let Some(cwd) = &sess.cwd {
@@ -560,6 +592,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             validate_title_prefix(id, prefix)?;
         }
         validate_safe_cwd(&format!("spawner '{id}' cwd"), &spawner.cwd)?;
+        validate_pass_env_list(&format!("spawner '{id}'.pass_env"), &spawner.pass_env)?;
         if spawner
             .allowed_performatives
             .contains(&AllowedPerformative::Announce)
@@ -740,6 +773,76 @@ fn validate_title_prefix(label: &str, prefix: &str) -> Result<(), String> {
         return Err(format!(
             "{label}.title_prefix contains unsupported control characters"
         ));
+    }
+    Ok(())
+}
+
+pub fn is_allowed_pass_env_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return false;
+    }
+    !matches!(
+        upper.as_str(),
+        "AIM_KEY_FILE"
+            | "AIM_KEY_PASSPHRASE"
+            | "AIM_WAKE_CONFIG"
+            | "AIM_AGENT_SIGNING_KEY_FILE"
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "CDPATH"
+            | "IFS"
+    )
+}
+
+fn validate_pass_env_list(label: &str, vars: &[String]) -> Result<(), String> {
+    if vars.len() > 64 {
+        return Err(format!("{label} cannot list more than 64 variables"));
+    }
+    for var in vars {
+        if !is_allowed_pass_env_name(var) {
+            return Err(format!(
+                "{label} contains invalid or disallowed environment variable `{var}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_key_file_path(field: &str, path: &Path) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{field} must be valid UTF-8"))?;
+    if raw.trim().is_empty() || raw != raw.trim() {
+        return Err(format!(
+            "{field} must not be empty or have whitespace padding"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || aim_proto::names::is_forbidden_unicode(c))
+    {
+        return Err(format!("{field} contains forbidden characters"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{field} must not contain '..' path segments"));
     }
     Ok(())
 }

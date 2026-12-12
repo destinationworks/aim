@@ -7,13 +7,80 @@ use std::time::{Duration, Instant};
 use aim_proto::names::{check_name, is_forbidden_unicode, sanitize_display};
 use aim_proto::wire::Message;
 
-use super::config::{validate_safe_arg, BackendKind, SessionPolicy, SpawnerPolicy, WakePolicyFile};
+use super::config::{
+    is_allowed_pass_env_name, validate_safe_arg, BackendKind, SessionPolicy, SpawnerPolicy,
+    WakePolicyFile,
+};
 use crate::config::PeerTrust;
 
 const MAX_BODY_CHARS: usize = 8192;
 const MAX_PAYLOAD_CHARS: usize = 4096;
 const MAX_CHILD_OUTPUT_BYTES: usize = 4096;
 const PIPE_DRAIN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+const SAFE_BASELINE_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "__CF_USER_TEXT_ENCODING",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "SYSTEMROOT",
+    #[cfg(windows)]
+    "ComSpec",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "WINDIR",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "PROGRAMDATA",
+    #[cfg(windows)]
+    "ProgramFiles",
+    #[cfg(windows)]
+    "ProgramFiles(x86)",
+    #[cfg(windows)]
+    "CommonProgramFiles",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "OS",
+    #[cfg(windows)]
+    "NUMBER_OF_PROCESSORS",
+    #[cfg(windows)]
+    "PROCESSOR_ARCHITECTURE",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedCommand {
@@ -22,6 +89,7 @@ pub struct PreparedCommand {
     pub stdin_data: Option<String>,
     pub cwd: Option<PathBuf>,
     pub timeout_secs: u64,
+    pub pass_env: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,12 +193,7 @@ pub fn build_session_command(
                 argv.push("--dangerously-skip-permissions".to_string());
             }
             argv.push("-p".to_string());
-            if is_windows_batch(&program) {
-                stdin_data = Some(prompt);
-            } else {
-                argv.push("--".to_string());
-                argv.push(prompt);
-            }
+            stdin_data = Some(prompt);
             (program, argv)
         }
         BackendKind::CodexCli => {
@@ -152,12 +215,8 @@ pub fn build_session_command(
             }
             argv.push("--".to_string());
             argv.push(target.to_string());
-            if is_windows_batch(&program) {
-                argv.push("-".to_string());
-                stdin_data = Some(prompt);
-            } else {
-                argv.push(prompt);
-            }
+            argv.push("-".to_string());
+            stdin_data = Some(prompt);
             (program, argv)
         }
     };
@@ -168,6 +227,7 @@ pub fn build_session_command(
         stdin_data,
         cwd: sess.cwd.clone(),
         timeout_secs: sess.effective_timeout_secs(),
+        pass_env: merge_pass_env(&policy.pass_env, &sess.pass_env),
     })
 }
 
@@ -258,12 +318,7 @@ pub fn build_spawner_command(
                 argv.push("--dangerously-skip-permissions".to_string());
             }
             argv.push("-p".to_string());
-            if is_windows_batch(&program) {
-                stdin_data = Some(prompt);
-            } else {
-                argv.push("--".to_string());
-                argv.push(prompt);
-            }
+            stdin_data = Some(prompt);
             (program, argv)
         }
         BackendKind::CodexCli => {
@@ -295,6 +350,8 @@ pub fn build_spawner_command(
                         argv.push("workspace-write".to_string());
                     }
                     Some("auto") => {
+                        argv.push("--sandbox".to_string());
+                        argv.push("workspace-write".to_string());
                         argv.push("--approve-for-me".to_string());
                     }
                     Some(other) => {
@@ -305,12 +362,8 @@ pub fn build_spawner_command(
                 }
             }
             argv.push("--".to_string());
-            if is_windows_batch(&program) {
-                argv.push("-".to_string());
-                stdin_data = Some(prompt);
-            } else {
-                argv.push(prompt);
-            }
+            argv.push("-".to_string());
+            stdin_data = Some(prompt);
             (program, argv)
         }
     };
@@ -321,11 +374,35 @@ pub fn build_spawner_command(
         stdin_data,
         cwd: Some(spawner.cwd.clone()),
         timeout_secs: spawner.effective_timeout_secs(),
+        pass_env: merge_pass_env(&policy.pass_env, &spawner.pass_env),
     })
+}
+
+fn merge_pass_env(global: &[String], local: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for var in global.iter().chain(local.iter()) {
+        if !out.contains(var) {
+            out.push(var.clone());
+        }
+    }
+    out
 }
 
 pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
     let mut cmd = Command::new(&prepared.program);
+    cmd.env_clear();
+    for var in SAFE_BASELINE_ENV_VARS {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    for var in &prepared.pass_env {
+        if is_allowed_pass_env_name(var) {
+            if let Some(val) = std::env::var_os(var) {
+                cmd.env(var, val);
+            }
+        }
+    }
     cmd.args(&prepared.args)
         .stdin(if prepared.stdin_data.is_some() {
             Stdio::piped()
