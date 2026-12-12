@@ -1,0 +1,16 @@
+title = "aim gitleaks config"
+
+[extend]
+useDefault = true
+
+# crates/aim-proto/src/guard.rs is the secret/injection guard. Its unit tests
+# must contain token-shaped literals to prove the guard detects them. All of
+# them are synthetic (alphabet runs, documented example keys, a public JWT
+# example), not credentials. Scoped to that file and to the rules that match
+# those literals so a real secret anywhere else, or of another kind in this
+# file, is still reported.
+[[allowlists]]
+description = "Synthetic token literals in guard.rs test data"
+condition = "AND"
+paths = ['''^crates/aim-proto/src/guard\.rs$''']
+targetRules = ["gitlab-pat", "jwt", "private-key"]
