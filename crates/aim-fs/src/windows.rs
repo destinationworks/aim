@@ -402,19 +402,29 @@ fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
         if acl.is_null() {
             return Err(refused("unrestricted file DACL"));
         }
-        for index in 0..(*acl).AceCount as u32 {
+        let ace_count = acl
+            .as_ref()
+            .ok_or_else(|| refused("unrestricted file DACL"))?
+            .AceCount as u32;
+        for index in 0..ace_count {
             let mut pointer = null_mut();
             if GetAce(acl, index, &mut pointer) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let header = &*pointer.cast::<ACE_HEADER>();
+            let header = pointer
+                .cast::<ACE_HEADER>()
+                .as_ref()
+                .ok_or_else(|| refused("malformed access rule"))?;
             if header.AceFlags as u32 & INHERIT_ONLY_ACE != 0 || header.AceType == 1 {
                 continue;
             }
             if header.AceType != 0 || (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>() {
                 return Err(refused("unsupported private file access rule"));
             }
-            let ace = &*pointer.cast::<ACCESS_ALLOWED_ACE>();
+            let ace = pointer
+                .cast::<ACCESS_ALLOWED_ACE>()
+                .as_ref()
+                .ok_or_else(|| refused("malformed access rule"))?;
             let trustee = ace_trustee_sid(pointer)?;
             if EqualSid(trustee, user.as_mut_ptr().cast()) != 0
                 || EqualSid(trustee, token_owner.as_mut_ptr().cast()) != 0
