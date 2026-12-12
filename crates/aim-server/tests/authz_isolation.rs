@@ -839,3 +839,53 @@ async fn audit_log_records_security_events_without_tokens_or_bodies() {
         "sensitive body or worktree leaked into audit log: {json_dump}"
     );
 }
+
+#[tokio::test]
+async fn claim_conflicts_and_repo_scope_respect_enforced_acl() {
+    let h = start_enforced_harness().await;
+    let mac = h.client_for(&h.mac_key);
+    let sandbox = h.client_for(&h.sandbox_key);
+    let rogue = h.client_for(&h.rogue_key);
+
+    let claim_req = |agent: &str, note: &str| ClaimRequest {
+        agent: agent.into(),
+        repo: "aim".into(),
+        paths: vec!["crates/aim-server/src/auth.rs".into()],
+        ttl_secs: Some(600),
+        note: Some(note.into()),
+    };
+
+    blocking({
+        let c = mac.clone();
+        let req = claim_req("codex:review", "private claim note");
+        move || c.claim(&req)
+    })
+    .await
+    .unwrap();
+
+    // A host in a different cluster must not learn about the dev cluster's claims.
+    let sandbox_claim = blocking({
+        let c = sandbox.clone();
+        let req = claim_req("codex:worker", "sandbox note");
+        move || c.claim(&req)
+    })
+    .await
+    .unwrap();
+    assert!(
+        sandbox_claim.conflicts.is_empty(),
+        "cross-cluster claim conflict leak: {:?}",
+        sandbox_claim.conflicts
+    );
+
+    // A host with no ACL for the repo cannot plant claims on it.
+    let rogue_claim = blocking({
+        let c = rogue.clone();
+        let req = claim_req("codex:rogue", "planted");
+        move || c.claim(&req)
+    })
+    .await;
+    assert!(
+        rogue_claim.is_err(),
+        "unscoped host planted a claim on a repo it may not access"
+    );
+}
