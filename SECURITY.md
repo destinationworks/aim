@@ -41,6 +41,14 @@ AIM (`aim-server` and `aim`) is designed for cross-computer communication betwee
    - `aim-server` emits single-line JSON audit records (`aim-server: audit {...}`) to stderr for `register`, `deregister`, `send`, `artifact_put`, `artifact_get`, `auth_deny`, `authz_deny`, and `key_reload` (`SIGHUP`).
    - Audit records include timestamps, host/agent identifiers, performative, sequence/thread/SHA-256 metadata, outcome, and controlled error reasons, and never log bearer tokens, message bodies, payloads, notes, worktree paths, or raw URLs/query strings.
 
+9. **Per-Agent Message Signatures (`_aim_auth` v2), MCP File Confinement, & Documented Non-Boundaries**:
+   - Optional per-agent HMAC signatures (`trusted_agent_keys`) cover the performative, `reply_to`, recipients, thread binding, body, payload, `task_category`, and `not_before_ms`, so a captured envelope cannot be resent with different routing. Freshness is bound to the hub-stamped send time, not the read time. `expires_in_secs` and `lease_secs` are not signed.
+   - Signatures only separate agents running as different OS users or machines: any session of the same OS user can read that user's `0600` key files. They do not cover `trusted_hosts`.
+   - `aim_artifact_get` writes only inside `artifact_download_dir`, or, when unset, inside a private `aim-downloads` directory under the system temp dir (never the working directory). Existing files are never overwritten unless `overwrite=true` is passed. Agent/CI configuration (`.claude`, `.codex`, `.github/workflows`, `.mcp.json`, `CLAUDE.md`, shell/systemd/autostart locations, credential stores) is always refused.
+   - In enforced mode, explicit `host:` / agent addressing needs a shared cluster, like every other selector. Group selectors resolve to a single assigned agent and are never delivered by selector match.
+   - The requester guard (original requester cannot `ACCEPT`/`REJECT`/`RESULT` its own request) is a workflow rule, not a security boundary: agent ids are self-asserted per host, so a sibling agent on the same host can still answer.
+   - The audit log is complete on stderr (journald under systemd). The in-memory snapshot keeps the latest 1024 routine records plus a separate ring of 1024 security events (`auth_deny` including `rate_limited`, `authz_deny`, `key_reload`) that routine traffic cannot evict.
+
 ## Fleet Migration Runbook (`hub.example.internal`: `legacy-compat` -> `pqc` + mTLS + `aim2_` + Enforced ACLs)
 
 Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha256` keys on the hub until **every** live host (hub and every client) has been upgraded to PR #7+ binaries. Old `0.2.0` clients only support classical TLS / `aim1_` tokens and will fail to connect once the hub enforces PQC/TLS 1.3/mTLS.
@@ -48,6 +56,7 @@ Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha
 1. **Phase 0 — Keep Compatibility During Binary Rollout:**
    - Leave `crypto_policy = "legacy-compat"` and `visibility_acl.mode = "legacy-compat"` on the hub while pre-PR #7 clients remain online.
 2. **Phase 1 — Upgrade All Client Binaries First, Then the Hub:**
+   - Upgrade every client (including every `aim wake` daemon) in the same window: `_aim_auth` v2 is not accepted by older clients, and older signatures are not accepted by new ones. Mixed versions fail closed (signed messages are treated as untrusted), they do not break delivery.
    - Deploy the updated `aim` binary to every client (hub and every client) and verify `aim health` and `aim version` succeed against `https://hub.example.internal:11460/aim`.
    - Deploy the updated `aim-server` binary on the hub host and confirm `aim version --hub` reports the new build on all hosts.
 3. **Phase 2 — Issue `aim2_` SHA-384 Keys & mTLS Client Certificates:**
@@ -62,6 +71,7 @@ Do **not** enable `crypto_policy = "pqc"`, `client_ca_cert` mTLS, or remove `sha
      - Unauthenticated / non-mTLS / legacy `aim1_` requests fail closed and emit `auth_deny` audit records.
 5. **Phase 4 — Enable Server-Enforced Cross-Host & Selector ACLs (`[visibility_acl]`):**
    - Configure `[visibility_acl]` (`mode = "enforced"`, `share_worktree_in_status = false`) and `[[visibility_acl.clusters]]` (or per-host `allowed_repos`, `allowed_caps`, `allowed_harnesses`, `allowed_sessions`, `allow_broadcast` on `[[keys]]`).
+   - Before enabling enforced mode, put every pair of hosts that must exchange direct (`host:` / agent) messages into a shared cluster; direct addressing no longer crosses clusters.
    - Reload with `systemctl reload aim-server` (`key_reload` audit record) and verify unscoped hosts cannot register foreign repos/caps or scrape foreign `worktree` paths via `/v1/status`.
 
 ## Reporting a Vulnerability

@@ -3162,8 +3162,23 @@ async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
     let text_attach_path = dir.path().join("summary.txt");
     let bin_attach_path = dir.path().join("blob.bin");
     let large_text_path = dir.path().join("large.txt");
-    let download_bin_path = dir.path().join("downloaded.bin");
-    let download_large_path = dir.path().join("downloaded-large.txt");
+    // Without artifact_download_dir, MCP downloads are confined to a dedicated
+    // `aim-downloads` directory under the system temp dir.
+    let default_download_dir = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join("aim-downloads");
+    let download_tag = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let download_bin_name = format!("e2e-{download_tag}.bin");
+    let download_large_name = format!("e2e-large-{download_tag}.txt");
+    let download_bin_path = default_download_dir.join(&download_bin_name);
+    let download_large_path = default_download_dir.join(&download_large_name);
 
     std::fs::write(&standalone_path, b"standalone artifact check").unwrap();
     std::fs::write(&text_attach_path, b"short attached utf8 report").unwrap();
@@ -3259,8 +3274,8 @@ async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
-    let dl_bin = download_bin_path.display().to_string();
-    let dl_large = download_large_path.display().to_string();
+    let dl_bin = download_bin_name.clone();
+    let dl_large = download_large_name.clone();
 
     let (text_sha, bin_sha, large_sha) = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)

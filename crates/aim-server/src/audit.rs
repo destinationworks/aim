@@ -5,6 +5,10 @@ use serde::Serialize;
 
 use crate::store::{now_ms, StoreError};
 
+/// In-memory snapshot size per ring. The durable, complete record is the JSON
+/// line written to stderr (journald under systemd); the rings only back
+/// `snapshot()`. Security events (denials, key reloads) live in their own ring
+/// so routine traffic can never evict them.
 const MAX_RETAINED_RECORDS: usize = 1024;
 
 /// Structured security audit record. Never includes bearer tokens, message
@@ -68,6 +72,7 @@ impl AuditRecord {
 pub struct AuditLogger {
     emit_stderr: bool,
     records: Mutex<VecDeque<AuditRecord>>,
+    security_records: Mutex<VecDeque<AuditRecord>>,
 }
 
 impl Default for AuditLogger {
@@ -81,6 +86,7 @@ impl AuditLogger {
         Self {
             emit_stderr: true,
             records: Mutex::new(VecDeque::with_capacity(64)),
+            security_records: Mutex::new(VecDeque::with_capacity(64)),
         }
     }
 
@@ -90,8 +96,12 @@ impl AuditLogger {
                 eprintln!("aim-server: audit {line}");
             }
         }
-        let mut guard = self
-            .records
+        let ring = if matches!(rec.event, "auth_deny" | "authz_deny" | "key_reload") {
+            &self.security_records
+        } else {
+            &self.records
+        };
+        let mut guard = ring
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= MAX_RETAINED_RECORDS {
@@ -101,12 +111,17 @@ impl AuditLogger {
     }
 
     pub fn snapshot(&self) -> Vec<AuditRecord> {
-        self.records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect()
+        let collect = |ring: &Mutex<VecDeque<AuditRecord>>| -> Vec<AuditRecord> {
+            ring.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect()
+        };
+        let mut all = collect(&self.records);
+        all.extend(collect(&self.security_records));
+        all.sort_by_key(|r| r.ts_ms);
+        all
     }
 
     pub fn record_register(
@@ -237,4 +252,49 @@ pub(crate) fn store_error_reason(err: &StoreError) -> &'static str {
 
 pub(crate) fn is_authz_denial(err: &StoreError) -> bool {
     matches!(err, StoreError::Forbidden(_) | StoreError::NotFound(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet() -> AuditLogger {
+        AuditLogger {
+            emit_stderr: false,
+            records: Mutex::new(VecDeque::new()),
+            security_records: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    #[test]
+    fn routine_traffic_cannot_evict_security_events() {
+        let log = quiet();
+        log.record_auth_deny(Some("203.0.113.9"), "POST", "unauthorized");
+        log.record_authz_deny("rogue", "claim", "forbidden");
+        log.record_key_reload(true, 3, 0, Some("pqc"), None);
+        for _ in 0..(MAX_RETAINED_RECORDS * 2) {
+            log.record_register("macbook", Some("macbook:codex:s1"), "allow", None);
+        }
+        let events: Vec<&str> = log.snapshot().iter().map(|r| r.event).collect();
+        for expected in ["auth_deny", "authz_deny", "key_reload"] {
+            assert!(
+                events.contains(&expected),
+                "security event {expected} evicted by routine traffic"
+            );
+        }
+        assert!(events.len() <= 2 * MAX_RETAINED_RECORDS);
+    }
+
+    #[test]
+    fn snapshot_is_ordered_by_time_across_both_rings() {
+        let log = quiet();
+        log.record_register("a", None, "allow", None);
+        log.record_auth_deny(None, "GET", "unauthorized");
+        log.record_register("b", None, "allow", None);
+        let ts: Vec<i64> = log.snapshot().iter().map(|r| r.ts_ms).collect();
+        let mut sorted = ts.clone();
+        sorted.sort();
+        assert_eq!(ts, sorted);
+        assert_eq!(ts.len(), 3);
+    }
 }

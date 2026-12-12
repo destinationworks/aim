@@ -1024,7 +1024,10 @@ pub fn default_os_caps() -> Vec<String> {
 
 pub const DEFAULT_AGENT_AUTH_SKEW_MS: i64 = 300_000;
 const AGENT_AUTH_FIELD: &str = "_aim_auth";
-const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v1\0";
+/// Dedicated download directory (under the system temp dir) used when
+/// `artifact_download_dir` is not configured.
+const DEFAULT_DOWNLOAD_DIR_NAME: &str = "aim-downloads";
+const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v2\0";
 static AGENT_AUTH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn validate_raw_mcp_path(label: &str, raw_path: &Path) -> Result<(), String> {
@@ -1126,6 +1129,12 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
         ".password-store",
         ".pki",
         ".git",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".vscode",
+        ".azure",
+        ".cargo",
     ];
     if comps.iter().any(|c| SENSITIVE_DIRS.contains(&c.as_str())) {
         return true;
@@ -1138,6 +1147,12 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
                 | (".config", "gh")
                 | (".config", "gcloud")
                 | (".config", "op")
+                | (".config", "fish")
+                | (".config", "systemd")
+                | (".config", "autostart")
+                | (".config", "rclone")
+                | (".github", "workflows")
+                | (".local", "bin")
                 | ("library", "launchagents")
                 | ("library", "launchdaemons")
                 | ("library", "keychains")
@@ -1188,6 +1203,11 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
             "wake.toml",
             "wake-state.json",
             "host.key",
+            ".mcp.json",
+            ".pgpass",
+            "claude.md",
+            "agents.md",
+            "credentials.json",
         ];
         if SENSITIVE_FILES.contains(&leaf.as_str())
             || leaf.starts_with(".env.")
@@ -1199,6 +1219,20 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
         {
             return true;
         }
+    }
+    false
+}
+
+/// True when `path` equals or lies under `root`. On case-insensitive
+/// platforms (macOS APFS default, Windows) the comparison is case-folded so
+/// `~/SECRETS/Aim.key` cannot dodge protection of `~/secrets/aim.key`.
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    if cfg!(any(target_os = "macos", windows)) {
+        let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        return fold(path).starts_with(fold(root));
     }
     false
 }
@@ -1216,7 +1250,7 @@ fn check_not_sensitive_path(
     }
     for prot in protected_paths {
         if let Ok(prot_canon) = canonicalize_non_traversal(prot) {
-            if cand_canon == prot_canon || cand_canon.starts_with(&prot_canon) {
+            if path_is_within(cand_canon, &prot_canon) {
                 return Err(format!(
                     "refusing access to protected AIM configuration path {}",
                     cand_canon.display()
@@ -1247,21 +1281,34 @@ fn check_not_sensitive_path(
 }
 
 /// Confines `aim_artifact_get(output_path=...)` to the configured `artifact_download_dir`
-/// (or CWD / system temp dir when unset), rejecting traversal, symlinks, and sensitive directories/files.
+/// (or a dedicated private `aim-downloads` dir in the system temp dir when unset), rejecting
+/// traversal, symlinks, and sensitive directories/files.
 pub fn resolve_mcp_download_path(
     policy: &ArtifactPathPolicy,
     raw_path: &Path,
 ) -> Result<PathBuf, String> {
     validate_raw_mcp_path("output_path", raw_path)?;
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
-    let (primary_root, fallback_temp_root) = match &policy.download_dir {
-        Some(dir) => (dir.clone(), None),
-        None => (cwd, std::fs::canonicalize(std::env::temp_dir()).ok()),
+    // Without a configured `artifact_download_dir`, downloads are confined to a
+    // dedicated private directory (never the working directory, which may be a
+    // project holding agent/CI configuration).
+    let primary_root = match &policy.download_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let dir = std::fs::canonicalize(std::env::temp_dir())
+                .map_err(|e| format!("cannot resolve temporary directory: {e}"))?
+                .join(DEFAULT_DOWNLOAD_DIR_NAME);
+            aim_fs::ensure_private_dir(&dir).map_err(|e| {
+                format!(
+                    "cannot prepare default download directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            dir
+        }
     };
 
     if let Ok(meta) = std::fs::symlink_metadata(&primary_root) {
-        if meta.file_type().is_symlink() && policy.download_dir.is_some() {
+        if meta.file_type().is_symlink() {
             return Err(format!(
                 "refusing symlinked artifact_download_dir {}",
                 primary_root.display()
@@ -1293,8 +1340,6 @@ pub fn resolve_mcp_download_path(
     let cand_canon = canonicalize_non_traversal(&candidate)?;
     let matched_root = if cand_canon != primary_canon && cand_canon.starts_with(&primary_canon) {
         Some(primary_canon)
-    } else if raw_path.is_absolute() {
-        fallback_temp_root.filter(|tmp| cand_canon != *tmp && cand_canon.starts_with(tmp))
     } else {
         None
     };
@@ -1530,6 +1575,8 @@ fn build_agent_auth_transcript(
     nonce: &str,
     body: &str,
     canonical_payload_json: &str,
+    task_category: Option<&str>,
+    not_before_ms: Option<i64>,
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256 + body.len() + canonical_payload_json.len());
     let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
@@ -1564,6 +1611,22 @@ fn build_agent_auth_transcript(
     push_bytes(&mut buf, nonce.as_bytes());
     push_bytes(&mut buf, body.as_bytes());
     push_bytes(&mut buf, canonical_payload_json.as_bytes());
+    // Routing metadata that selects the wake spawner / delays delivery must be
+    // covered too, or a captured envelope could be resent with other routing.
+    match task_category {
+        Some(c) => {
+            buf.push(1);
+            push_bytes(&mut buf, c.as_bytes());
+        }
+        None => buf.push(0),
+    }
+    match not_before_ms {
+        Some(t) => {
+            buf.push(1);
+            buf.extend_from_slice(&t.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
     buf
 }
 
@@ -1604,10 +1667,12 @@ pub fn sign_send_request(
         &nonce,
         &req.body,
         &payload_json,
+        req.task_category.as_deref(),
+        req.not_before_ms,
     );
     let mac = hmac_sha256(key, &transcript);
     let auth_obj = serde_json::json!({
-        "v": 1,
+        "v": 2,
         "signer": signer_id,
         "ts_ms": ts_ms,
         "bound_thread": req.thread.is_some(),
@@ -1644,7 +1709,7 @@ pub fn verify_message_agent_auth(
     else {
         return Err("message missing _aim_auth envelope".into());
     };
-    if auth.get("v").and_then(|v| v.as_u64()) != Some(1) {
+    if auth.get("v").and_then(|v| v.as_u64()) != Some(2) {
         return Err("unsupported _aim_auth version".into());
     }
     let Some(signer) = auth.get("signer").and_then(|v| v.as_str()) else {
@@ -1686,6 +1751,8 @@ pub fn verify_message_agent_auth(
         nonce,
         &msg.body,
         &payload_json,
+        msg.task_category.as_deref(),
+        msg.not_before_ms,
     );
     let expected_mac = hmac_sha256(key, &transcript);
     if !ct_eq(&provided_mac, &expected_mac) {
