@@ -629,6 +629,7 @@ fn signature_binds_task_category_and_not_before() {
     let req = signed_request(Some("review"), Some(1_700_000_005_000), &key);
     let mut msg = sample_message("shared-host:codex:lead", &req.body);
     msg.payload = req.payload.clone();
+    msg.to = req.to.clone();
     msg.task_category = Some("review".into());
     msg.not_before_ms = Some(1_700_000_005_000);
     let classify = |m: &Message| cfg.classify_sender_with_auth(m, &auth_policy, m.created_ms);
