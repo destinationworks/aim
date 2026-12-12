@@ -15,10 +15,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     CopySid, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsWellKnownSid, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
-    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    IsValidSid, IsWellKnownSid, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    SECURITY_ATTRIBUTES, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -339,6 +339,33 @@ pub fn set_private_permissions(path: &Path, directory: bool) -> io::Result<()> {
     verify_security(&file, Some(true))
 }
 
+/// Byte offset of the trustee SID inside an ACCESS_ALLOWED_ACE (4-byte header + 4-byte mask).
+const ACE_SID_OFFSET: usize = 8;
+/// A SID needs at least revision, sub-authority count and the 6-byte authority.
+const MIN_SID_BYTES: usize = 8;
+
+/// Returns the trustee SID of an ACCESS_ALLOWED_ACE only after proving that the
+/// whole SID lies inside the ACE's own `AceSize`, so later SID comparisons
+/// cannot read past a malformed or truncated entry.
+///
+/// # Safety
+/// `pointer` must be null or point to at least `AceSize` readable bytes starting
+/// with an `ACE_HEADER`, as returned by `GetAce`.
+unsafe fn ace_trustee_sid(pointer: *mut c_void) -> io::Result<*mut c_void> {
+    if pointer.is_null() {
+        return Err(refused("malformed access rule"));
+    }
+    let size = (*pointer.cast::<ACE_HEADER>()).AceSize as usize;
+    if size < ACE_SID_OFFSET + MIN_SID_BYTES {
+        return Err(refused("malformed access rule"));
+    }
+    let sid = pointer.cast::<u8>().add(ACE_SID_OFFSET).cast::<c_void>();
+    if IsValidSid(sid) == 0 || GetLengthSid(sid) as usize > size - ACE_SID_OFFSET {
+        return Err(refused("malformed access rule"));
+    }
+    Ok(sid)
+}
+
 fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
     let mut user = current_user_sid()?;
     let mut token_owner = current_process_owner_sid()?;
@@ -388,7 +415,7 @@ fn verify_security(file: &File, private: Option<bool>) -> io::Result<()> {
                 return Err(refused("unsupported private file access rule"));
             }
             let ace = &*pointer.cast::<ACCESS_ALLOWED_ACE>();
-            let trustee = (&ace.SidStart as *const u32).cast_mut().cast();
+            let trustee = ace_trustee_sid(pointer)?;
             if EqualSid(trustee, user.as_mut_ptr().cast()) != 0
                 || EqualSid(trustee, token_owner.as_mut_ptr().cast()) != 0
                 || IsWellKnownSid(trustee, WinLocalSystemSid) != 0
@@ -497,4 +524,65 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     let vol = info.dwVolumeSerialNumber as u64;
     let id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
     Ok((vol, id))
+}
+
+#[cfg(test)]
+mod ace_tests {
+    use super::*;
+
+    /// Builds an ACCESS_ALLOWED_ACE-shaped buffer: header, mask, then `sid`.
+    fn ace_bytes(ace_size: u16, sid: &[u8]) -> Vec<u32> {
+        let mut bytes = vec![0u8, 0u8];
+        bytes.extend_from_slice(&ace_size.to_le_bytes());
+        bytes.extend_from_slice(&0x1u32.to_le_bytes());
+        bytes.extend_from_slice(sid);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    // S-1-5-18 (LocalSystem): revision 1, one sub-authority, authority 5, sub-authority 18.
+    const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+    fn check(ace_size: u16, sid: &[u8]) -> io::Result<*mut c_void> {
+        let mut buf = ace_bytes(ace_size, sid);
+        unsafe { ace_trustee_sid(buf.as_mut_ptr().cast()) }
+    }
+
+    #[test]
+    fn accepts_a_well_formed_trustee_sid() {
+        let mut buf = ace_bytes(20, &SYSTEM_SID);
+        let sid = unsafe { ace_trustee_sid(buf.as_mut_ptr().cast()) }.unwrap();
+        assert_eq!(sid as usize, buf.as_ptr() as usize + ACE_SID_OFFSET);
+        assert_ne!(unsafe { IsWellKnownSid(sid, WinLocalSystemSid) }, 0);
+    }
+
+    #[test]
+    fn rejects_null_and_undersized_entries() {
+        assert!(unsafe { ace_trustee_sid(null_mut()) }.is_err());
+        assert!(check(12, &SYSTEM_SID).is_err());
+        assert!(check(15, &SYSTEM_SID).is_err());
+    }
+
+    #[test]
+    fn rejects_a_sid_that_overruns_its_entry() {
+        // Sub-authority count 5 needs 28 bytes but the entry only holds 12.
+        let mut sid = SYSTEM_SID;
+        sid[1] = 5;
+        assert!(check(20, &sid).is_err());
+    }
+
+    #[test]
+    fn rejects_an_invalid_sid() {
+        let mut sid = SYSTEM_SID;
+        sid[0] = 9; // unknown revision
+        assert!(check(20, &sid).is_err());
+        let mut sid = SYSTEM_SID;
+        sid[1] = 16; // more than the 15 sub-authorities a SID may have
+        assert!(check(20, &sid).is_err());
+    }
 }

@@ -26,8 +26,9 @@ impl Store {
             .map(|s| (s as i64).saturating_mul(1000))
             .unwrap_or(self.cfg.default_claim_ttl_ms);
 
-        // Normalize and deduplicate paths
-        let mut unique_paths = Vec::with_capacity(req.paths.len());
+        // Normalize and deduplicate paths (the request is validated to at most
+        // MAX_CLAIM_PATHS entries, so no capacity is taken from request data).
+        let mut unique_paths = Vec::new();
         for p in req.paths {
             let norm = normalize_path(&p);
             if !unique_paths.contains(&norm) {
