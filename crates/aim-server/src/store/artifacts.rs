@@ -51,6 +51,10 @@ impl Store {
         compressed_br: &[u8],
     ) -> Result<ArtifactInfo, StoreError> {
         let agent_id = AgentId::from_local(host, agent).map_err(StoreError::BadRequest)?;
+        let authz = self.authz();
+        authz
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
         check_sha256(sha256).map_err(StoreError::BadRequest)?;
         check_artifact_name(name).map_err(StoreError::BadRequest)?;
 
@@ -274,8 +278,9 @@ impl Store {
         // A non-owner can access an artifact only through a share recorded when
         // its owner explicitly referenced it in a message.
         if !caller_is_owner {
+            let authz = self.authz();
             let mut is_authorized = false;
-            let mut visibility = HostVisibility::new(&db, caller_host);
+            let mut visibility = HostVisibility::new_with_authz(&db, caller_host, &authz);
             let mut stmt = db.prepare(
                 "SELECT m.sender, m.to_json, s.shared_by_host
                  FROM artifact_shares s

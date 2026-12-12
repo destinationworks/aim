@@ -14,6 +14,13 @@ impl Store {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
         let agent_str = agent_id.to_string();
+        let authz = self.authz();
+        if !authz.host_allows_repo(host, &req.repo) {
+            return Err(StoreError::Forbidden(format!(
+                "host '{host}' is not allowed to claim in repo '{}'",
+                req.repo
+            )));
+        }
         let ttl_ms = req
             .ttl_secs
             .map(|s| (s as i64).saturating_mul(1000))
@@ -74,9 +81,14 @@ impl Store {
             )?;
             let mut rows = stmt.query(params![&req.repo, &agent_str, now])?;
             while let Some(row) = rows.next()? {
+                let claim_agent: String = row.get(1)?;
+                let claim_host = claim_agent.split(':').next().unwrap_or("");
+                if !authz.can_view_status_from(host, claim_host) {
+                    continue;
+                }
                 other_claims.push(ClaimInfo {
                     id: row.get(0)?,
-                    agent: row.get(1)?,
+                    agent: claim_agent,
                     repo: row.get(2)?,
                     path: row.get(3)?,
                     note: row.get(4)?,
