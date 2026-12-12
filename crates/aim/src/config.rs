@@ -285,20 +285,30 @@ impl ResolvedConfig {
         now_ms: i64,
         require_signed: bool,
     ) -> PeerTrust {
-        let _ = (now_ms, require_signed);
+        // `now_ms` is kept for API compatibility. Freshness is bound to the
+        // server-stamped send time (`created_ms`), so history reads and backlog
+        // drains still verify while a replayed envelope (new message, old signed
+        // `ts_ms`) does not.
+        let _ = now_ms;
         let base = self.classify_sender(&msg.sender);
         if base != PeerTrust::TrustedAgent {
             return base;
         }
         if let Some(key) = auth_policy.trusted_agent_keys.get(&msg.sender) {
-            if verify_message_agent_auth(msg, &msg.sender, key, now_ms, DEFAULT_AGENT_AUTH_SKEW_MS)
-                .is_ok()
+            if verify_message_agent_auth(
+                msg,
+                &msg.sender,
+                key,
+                msg.created_ms,
+                DEFAULT_AGENT_AUTH_SKEW_MS,
+            )
+            .is_ok()
             {
                 return PeerTrust::TrustedAgent;
             }
             return PeerTrust::Untrusted;
         }
-        if auth_policy.require_trusted_agent_auth {
+        if require_signed || auth_policy.require_trusted_agent_auth {
             return PeerTrust::Untrusted;
         }
         PeerTrust::TrustedAgent
@@ -1037,6 +1047,30 @@ fn validate_raw_mcp_path(label: &str, raw_path: &Path) -> Result<(), String> {
         .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(format!("{label} must not contain '..' path traversal"));
+    }
+    // UNC, device and verbatim prefixes can make Windows open a network or
+    // device handle (NTLM leak) as soon as the path is stat'ed; only plain
+    // drive prefixes are accepted. This runs before any filesystem access.
+    if raw_path.components().any(
+        |c| matches!(c, Component::Prefix(p) if !matches!(p.kind(), std::path::Prefix::Disk(_))),
+    ) {
+        return Err(format!(
+            "{label} must not use a UNC, device or verbatim path prefix"
+        ));
+    }
+    // Win32 silently strips trailing dots/spaces and treats ':' as an
+    // alternate-data-stream separator, which would defeat the name denylist.
+    if cfg!(windows)
+        && raw_path.components().any(|c| match c {
+            Component::Normal(name) => name
+                .to_str()
+                .is_some_and(|n| n.contains(':') || n.ends_with('.') || n.ends_with(' ')),
+            _ => false,
+        })
+    {
+        return Err(format!(
+            "{label} must not contain ':' or end a component with '.' or space"
+        ));
     }
     Ok(())
 }
