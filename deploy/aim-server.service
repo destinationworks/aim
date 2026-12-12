@@ -13,6 +13,7 @@ ExecStart=/usr/local/bin/aim-server serve --config /etc/aim/server.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
+LimitNOFILE=65536
 
 NoNewPrivileges=true
 PrivateTmp=true

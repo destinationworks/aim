@@ -5,20 +5,126 @@ pub mod config;
 pub mod handlers;
 pub mod store;
 
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aim_proto::crypto::{
     tls_crypto_provider, validate_cnsa2_certificate_der, CryptoPolicy, PolicyClientCertVerifier,
 };
 use axum_server::tls_rustls::RustlsConfig;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::auth::{AuthRateLimiter, AuthState, KeyRing};
+use crate::auth::{AuthRateLimiter, AuthState, IpRateLimiter, KeyRing, TrustedProxies};
 use crate::config::ServerConfig;
-use crate::handlers::{build_router, HubState, SeqNotifier, WaiterTracker, WriteRateLimiter};
+use crate::handlers::{
+    build_router, HostRateLimiter, HubState, SeqNotifier, WaiterTracker, DEFAULT_BODY_READ_TIMEOUT,
+};
 use crate::store::{Store, StoreConfig};
+
+pub const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct ConcurrencyLimitAcceptor<A> {
+    inner: A,
+    semaphore: Arc<Semaphore>,
+}
+
+impl<A> ConcurrencyLimitAcceptor<A> {
+    fn new(inner: A, max_connections: usize) -> Self {
+        Self {
+            inner,
+            semaphore: Arc::new(Semaphore::new(max_connections.max(1))),
+        }
+    }
+}
+
+struct PermitStream<IO> {
+    inner: IO,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for PermitStream<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for PermitStream<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl<I, S, A> axum_server::accept::Accept<I, S> for ConcurrencyLimitAcceptor<A>
+where
+    A: axum_server::accept::Accept<I, S> + Clone + Send + Sync + 'static,
+    A::Stream: Send,
+    A::Service: Send,
+    A::Future: Send,
+    I: Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = PermitStream<A::Stream>;
+    type Service = A::Service;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            drop(stream);
+            return Box::pin(std::future::ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "max concurrent connections reached",
+            ))));
+        };
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let (io, svc) = inner.accept(stream, service).await?;
+            Ok((
+                PermitStream {
+                    inner: io,
+                    _permit: permit,
+                },
+                svc,
+            ))
+        })
+    }
+}
 
 pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
     let store_cfg = StoreConfig {
@@ -27,28 +133,43 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         default_claim_ttl_ms: (cfg.default_claim_ttl_secs as i64) * 1000,
         default_accept_lease_ms: (cfg.default_accept_lease_secs as i64) * 1000,
         max_messages: cfg.max_messages,
+        max_messages_per_host: cfg.max_messages_per_host,
         max_agents: cfg.max_agents,
+        max_agents_per_host: cfg.max_agents_per_host,
         max_claims_per_host: cfg.max_claims_per_host,
         max_artifacts_total_bytes: cfg.max_artifacts_total_bytes,
+        max_artifacts_bytes_per_host: cfg.max_artifacts_bytes_per_host,
         agent_retention_ms: (cfg.agent_retention_secs as i64) * 1000,
         groups: cfg.groups.clone(),
     };
     let keyring = KeyRing::from_config_with_policy(&cfg.keys, &cfg.groups, cfg.crypto_policy)?;
     let store = Store::open_with_keyring(&cfg.data_dir, store_cfg, keyring.clone())?;
     let limiter = AuthRateLimiter::new(cfg.auth_failures_per_minute);
-    let auth = AuthState { keyring, limiter };
+    let trusted_proxies = TrustedProxies::from_strings(&cfg.trusted_proxies)?;
+    let auth = AuthState {
+        keyring,
+        limiter,
+        trusted_proxies,
+    };
     let notifier = Arc::new(SeqNotifier::new());
     let waiter_tracker = Arc::new(WaiterTracker::new(
         cfg.max_concurrent_waiters,
         cfg.max_waiters_per_host,
     ));
-    let write_limiter = Arc::new(WriteRateLimiter::new(cfg.writes_per_minute_per_host));
+    let write_limiter = Arc::new(HostRateLimiter::new(cfg.writes_per_minute_per_host));
+    let ack_limiter = Arc::new(HostRateLimiter::new(cfg.writes_per_minute_per_host));
+    let read_limiter = Arc::new(HostRateLimiter::new(cfg.reads_per_minute_per_host));
+    let health_limiter = IpRateLimiter::new(cfg.health_requests_per_minute);
     Ok(HubState {
         store,
         auth,
         notifier,
         waiter_tracker,
         write_limiter,
+        ack_limiter,
+        read_limiter,
+        health_limiter,
+        body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
     })
 }
 
@@ -178,6 +299,27 @@ pub async fn serve_with_handle(
     handle: axum_server::Handle<SocketAddr>,
     config_path: Option<PathBuf>,
 ) -> Result<(), String> {
+    serve_with_timeouts(
+        cfg,
+        addr,
+        handle,
+        config_path,
+        DEFAULT_FIRST_REQUEST_TIMEOUT,
+        DEFAULT_HEADER_READ_TIMEOUT,
+        DEFAULT_BODY_READ_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn serve_with_timeouts(
+    cfg: ServerConfig,
+    addr: SocketAddr,
+    handle: axum_server::Handle<SocketAddr>,
+    config_path: Option<PathBuf>,
+    first_request_timeout: Duration,
+    header_read_timeout: Duration,
+    body_read_timeout: Duration,
+) -> Result<(), String> {
     let tls = load_tls_config_with_policy(
         &cfg.tls_cert,
         &cfg.tls_key,
@@ -185,7 +327,8 @@ pub async fn serve_with_handle(
         cfg.crypto_policy,
     )
     .await?;
-    let state = build_hub_state(&cfg)?;
+    let mut state = build_hub_state(&cfg)?;
+    state.body_read_timeout = body_read_timeout;
 
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -211,6 +354,7 @@ pub async fn serve_with_handle(
     #[cfg(unix)]
     if let Some(cfg_path) = config_path {
         let keyring = state.auth.keyring.clone();
+        let trusted_proxies = state.auth.trusted_proxies.clone();
         let reload_tls = tls.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
@@ -232,6 +376,7 @@ pub async fn serve_with_handle(
                                         new_cfg.crypto_policy,
                                     ) {
                                         Ok(n) => {
+                                            let _ = trusted_proxies.reload(&new_cfg.trusted_proxies);
                                             reload_tls.reload_from_config(new_tls_cfg);
                                             eprintln!(
                                                 "aim-server: SIGHUP: reloaded {n} keys, {} groups, and TLS policy '{}' from {}",
@@ -300,8 +445,16 @@ pub async fn serve_with_handle(
     #[cfg(not(unix))]
     let _ = &config_path;
 
-    let mut server = axum_server::bind_rustls(addr, tls).handle(handle);
-    server.http_builder().http1().max_buf_size(64 * 1024);
+    let mut server = axum_server::bind_rustls(addr, tls)
+        .handle(handle)
+        .http1_only()
+        .first_request_timeout(Some(first_request_timeout))
+        .map(|inner| ConcurrencyLimitAcceptor::new(inner, cfg.max_concurrent_connections));
+    server
+        .http_builder()
+        .http1()
+        .header_read_timeout(Some(header_read_timeout))
+        .max_buf_size(64 * 1024);
 
     let res = server
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())

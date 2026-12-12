@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use aim_proto::crypto::{check_sha384, CryptoPolicy};
@@ -117,20 +117,34 @@ pub struct ServerConfig {
     pub default_accept_lease_secs: u64,
     #[serde(default = "default_max_messages")]
     pub max_messages: usize,
+    #[serde(default = "default_max_messages_per_host")]
+    pub max_messages_per_host: usize,
     #[serde(default = "default_max_agents")]
     pub max_agents: usize,
+    #[serde(default = "default_max_agents_per_host")]
+    pub max_agents_per_host: usize,
     #[serde(default = "default_max_claims_per_host")]
     pub max_claims_per_host: usize,
     #[serde(default = "default_max_artifacts_total_bytes")]
     pub max_artifacts_total_bytes: u64,
+    #[serde(default = "default_max_artifacts_bytes_per_host")]
+    pub max_artifacts_bytes_per_host: u64,
+    #[serde(default = "default_max_concurrent_connections")]
+    pub max_concurrent_connections: usize,
     #[serde(default = "default_max_concurrent_waiters")]
     pub max_concurrent_waiters: usize,
     #[serde(default = "default_max_waiters_per_host")]
     pub max_waiters_per_host: usize,
     #[serde(default = "default_auth_failures_per_minute")]
     pub auth_failures_per_minute: u32,
+    #[serde(default = "default_health_requests_per_minute")]
+    pub health_requests_per_minute: u32,
     #[serde(default = "default_writes_per_minute_per_host")]
     pub writes_per_minute_per_host: u32,
+    #[serde(default = "default_reads_per_minute_per_host")]
+    pub reads_per_minute_per_host: u32,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(default = "default_agent_retention")]
     pub agent_retention_secs: u64,
     #[serde(default)]
@@ -160,14 +174,26 @@ fn default_accept_lease() -> u64 {
 fn default_max_messages() -> usize {
     50_000
 }
+fn default_max_messages_per_host() -> usize {
+    10_000
+}
 fn default_max_agents() -> usize {
     2_000
+}
+fn default_max_agents_per_host() -> usize {
+    256
 }
 fn default_max_claims_per_host() -> usize {
     256
 }
 fn default_max_artifacts_total_bytes() -> u64 {
     512 * 1024 * 1024
+}
+fn default_max_artifacts_bytes_per_host() -> u64 {
+    128 * 1024 * 1024
+}
+fn default_max_concurrent_connections() -> usize {
+    512
 }
 fn default_max_concurrent_waiters() -> usize {
     64
@@ -178,8 +204,14 @@ fn default_max_waiters_per_host() -> usize {
 fn default_auth_failures_per_minute() -> u32 {
     30
 }
+fn default_health_requests_per_minute() -> u32 {
+    120
+}
 fn default_writes_per_minute_per_host() -> u32 {
     600
+}
+fn default_reads_per_minute_per_host() -> u32 {
+    1_200
 }
 fn default_agent_retention() -> u64 {
     30 * 24 * 3600
@@ -220,13 +252,20 @@ impl ServerConfig {
             default_claim_ttl_secs: default_claim_ttl(),
             default_accept_lease_secs: default_accept_lease(),
             max_messages: default_max_messages(),
+            max_messages_per_host: default_max_messages_per_host(),
             max_agents: default_max_agents(),
+            max_agents_per_host: default_max_agents_per_host(),
             max_claims_per_host: default_max_claims_per_host(),
             max_artifacts_total_bytes: default_max_artifacts_total_bytes(),
+            max_artifacts_bytes_per_host: default_max_artifacts_bytes_per_host(),
+            max_concurrent_connections: default_max_concurrent_connections(),
             max_concurrent_waiters: default_max_concurrent_waiters(),
             max_waiters_per_host: default_max_waiters_per_host(),
             auth_failures_per_minute: default_auth_failures_per_minute(),
+            health_requests_per_minute: default_health_requests_per_minute(),
             writes_per_minute_per_host: default_writes_per_minute_per_host(),
+            reads_per_minute_per_host: default_reads_per_minute_per_host(),
+            trusted_proxies: Vec::new(),
             agent_retention_secs: default_agent_retention(),
             keys: Vec::new(),
             groups: Vec::new(),
@@ -313,9 +352,19 @@ impl ServerConfig {
         }
         let positive = [
             ("max_messages", self.max_messages as u64),
+            ("max_messages_per_host", self.max_messages_per_host as u64),
             ("max_agents", self.max_agents as u64),
+            ("max_agents_per_host", self.max_agents_per_host as u64),
             ("max_claims_per_host", self.max_claims_per_host as u64),
             ("max_artifacts_total_bytes", self.max_artifacts_total_bytes),
+            (
+                "max_artifacts_bytes_per_host",
+                self.max_artifacts_bytes_per_host,
+            ),
+            (
+                "max_concurrent_connections",
+                self.max_concurrent_connections as u64,
+            ),
             ("max_concurrent_waiters", self.max_concurrent_waiters as u64),
             ("max_waiters_per_host", self.max_waiters_per_host as u64),
             (
@@ -323,14 +372,28 @@ impl ServerConfig {
                 u64::from(self.auth_failures_per_minute),
             ),
             (
+                "health_requests_per_minute",
+                u64::from(self.health_requests_per_minute),
+            ),
+            (
                 "writes_per_minute_per_host",
                 u64::from(self.writes_per_minute_per_host),
+            ),
+            (
+                "reads_per_minute_per_host",
+                u64::from(self.reads_per_minute_per_host),
             ),
         ];
         for (name, value) in positive {
             if value == 0 {
                 return Err(format!("{name} must be > 0"));
             }
+        }
+        if self.trusted_proxies.len() > 64 {
+            return Err("at most 64 trusted_proxies entries may be configured".into());
+        }
+        for proxy in &self.trusted_proxies {
+            IpCidr::parse(proxy)?;
         }
         let mut seen_256 = HashSet::new();
         let mut seen_384 = HashSet::new();
@@ -498,6 +561,87 @@ impl ServerConfig {
     }
 }
 
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so
+/// dual-stack listeners match IPv4 rules and rate-limit buckets consistently.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if let Some((ip_part, prefix_part)) = raw.split_once('/') {
+            let ip: IpAddr = ip_part
+                .parse()
+                .map_err(|e| format!("invalid trusted_proxies entry '{raw}': {e}"))?;
+            let prefix: u32 = prefix_part
+                .parse()
+                .map_err(|e| format!("invalid trusted_proxies prefix in '{raw}': {e}"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(format!("invalid IPv4 prefix in trusted_proxies '{raw}'"));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    Ok(Self::V4 {
+                        network: u32::from(v4) & mask,
+                        mask,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(format!("invalid IPv6 prefix in trusted_proxies '{raw}'"));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    Ok(Self::V6 {
+                        network: u128::from(v6) & mask,
+                        mask,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = raw
+                .parse()
+                .map_err(|e| format!("invalid trusted_proxies entry '{raw}': {e}"))?;
+            match canonical_ip(ip) {
+                IpAddr::V4(v4) => Ok(Self::V4 {
+                    network: u32::from(v4),
+                    mask: u32::MAX,
+                }),
+                IpAddr::V6(v6) => Ok(Self::V6 {
+                    network: u128::from(v6),
+                    mask: u128::MAX,
+                }),
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
+        match (*self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn is_service_readable_config(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -661,5 +805,28 @@ posting_permissions = [
     fn rejects_unknown_fields() {
         let raw = "data_dir = \"d\"\ntls_cert = \"c\"\ntls_key = \"k\"\nbogus = 1\n";
         assert!(toml::from_str::<ServerConfig>(raw).is_err());
+    }
+
+    #[test]
+    fn validates_trusted_proxies_and_per_host_limits() {
+        let mut cfg = ServerConfig::defaults_for("d".into(), "c".into(), "k".into());
+        cfg.trusted_proxies = vec!["127.0.0.1".into(), "10.0.0.0/8".into(), "::1".into()];
+        cfg.validate().unwrap();
+
+        cfg.trusted_proxies = vec!["10.0.0.0/33".into()];
+        assert!(cfg.validate().is_err());
+
+        cfg.trusted_proxies = vec!["not-an-ip".into()];
+        assert!(cfg.validate().is_err());
+
+        cfg.trusted_proxies.clear();
+        cfg.max_agents_per_host = 0;
+        assert!(cfg.validate().is_err());
+        cfg.max_agents_per_host = 256;
+        cfg.max_messages_per_host = 0;
+        assert!(cfg.validate().is_err());
+        cfg.max_messages_per_host = 10_000;
+        cfg.max_artifacts_bytes_per_host = 0;
+        assert!(cfg.validate().is_err());
     }
 }

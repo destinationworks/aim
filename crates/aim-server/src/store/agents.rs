@@ -18,6 +18,18 @@ impl Store {
             |r| r.get(0),
         )?;
         if !exists {
+            if let Some((host, _)) = agent.split_once(':') {
+                let host_count: i64 =
+                    db.query_row("SELECT COUNT(*) FROM agents WHERE host=?1", [host], |r| {
+                        r.get(0)
+                    })?;
+                if host_count as usize >= self.cfg.max_agents_per_host {
+                    return Err(StoreError::QuotaExceeded(format!(
+                        "maximum retained agents for host '{host}' ({}) reached",
+                        self.cfg.max_agents_per_host
+                    )));
+                }
+            }
             let count: i64 = db.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
             if count as usize >= self.cfg.max_agents {
                 return Err(StoreError::QuotaExceeded(format!(

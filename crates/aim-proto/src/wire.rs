@@ -400,6 +400,7 @@ impl MultiInboxRequest {
         if self.agents.is_empty() || self.agents.len() > MAX_MULTI_INBOX_AGENTS {
             return Err(format!("name 1-{MAX_MULTI_INBOX_AGENTS} agents"));
         }
+        let mut seen = std::collections::HashSet::with_capacity(self.agents.len());
         for entry in &self.agents {
             AgentId::validate_identity(&entry.agent)?;
             if let Some(after) = entry.after {
@@ -409,6 +410,14 @@ impl MultiInboxRequest {
             }
             if let Some(thread) = &entry.thread {
                 check_name("thread", thread)?;
+            }
+            if !seen.insert((
+                entry.agent.as_str(),
+                entry.thread.as_deref(),
+                entry.after,
+                entry.include_self,
+            )) {
+                return Err("duplicate agent inbox query in multi-inbox request".into());
             }
         }
         Ok(())
@@ -909,5 +918,46 @@ mod tests {
             wait_secs: Some(10),
         };
         assert!(valid.validate().is_ok());
+
+        let duplicate = MultiInboxRequest {
+            agents: vec![
+                MultiInboxAgentQuery {
+                    agent: "codex:s1".into(),
+                    after: Some(5),
+                    thread: Some("thr-1".into()),
+                    include_self: false,
+                },
+                MultiInboxAgentQuery {
+                    agent: "codex:s1".into(),
+                    after: Some(5),
+                    thread: Some("thr-1".into()),
+                    include_self: false,
+                },
+            ],
+            limit: None,
+            wait_secs: None,
+        };
+        assert!(duplicate.validate().is_err());
+
+        // Distinct thread / after / include_self for the same agent remain valid.
+        let distinct = MultiInboxRequest {
+            agents: vec![
+                MultiInboxAgentQuery {
+                    agent: "codex:s1".into(),
+                    after: Some(5),
+                    thread: Some("thr-1".into()),
+                    include_self: false,
+                },
+                MultiInboxAgentQuery {
+                    agent: "codex:s1".into(),
+                    after: Some(5),
+                    thread: Some("thr-2".into()),
+                    include_self: false,
+                },
+            ],
+            limit: None,
+            wait_secs: None,
+        };
+        assert!(distinct.validate().is_ok());
     }
 }

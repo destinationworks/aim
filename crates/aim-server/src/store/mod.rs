@@ -49,9 +49,12 @@ pub struct StoreConfig {
     pub default_claim_ttl_ms: i64,
     pub default_accept_lease_ms: i64,
     pub max_messages: usize,
+    pub max_messages_per_host: usize,
     pub max_agents: usize,
+    pub max_agents_per_host: usize,
     pub max_claims_per_host: usize,
     pub max_artifacts_total_bytes: u64,
+    pub max_artifacts_bytes_per_host: u64,
     pub agent_retention_ms: i64,
     pub groups: Vec<GroupConfig>,
 }
@@ -64,9 +67,12 @@ impl Default for StoreConfig {
             default_claim_ttl_ms: 3600 * 1000,
             default_accept_lease_ms: 900 * 1000,
             max_messages: 50_000,
+            max_messages_per_host: 10_000,
             max_agents: 2_000,
+            max_agents_per_host: 256,
             max_claims_per_host: 256,
             max_artifacts_total_bytes: 512 * 1024 * 1024,
+            max_artifacts_bytes_per_host: 128 * 1024 * 1024,
             agent_retention_ms: 30 * 24 * 3600 * 1000,
             groups: Vec::new(),
         }
@@ -252,58 +258,83 @@ impl Store {
             .artifact_io_lock
             .lock()
             .map_err(|_| StoreError::Internal("artifact lock poisoned".into()))?;
-        let mut db = self
-            .conn
-            .lock()
-            .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // Prune stale agents
-        let agent_cutoff = now.saturating_sub(self.cfg.agent_retention_ms);
-        let _ = tx.execute("DELETE FROM agents WHERE seen_ms <= ?1", [agent_cutoff])?;
+        let (msgs, claims, arts, expired_shas) = {
+            let mut db = self
+                .conn
+                .lock()
+                .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let msgs = tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", [now])?;
-        let claims = tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
+            // Prune stale agents
+            let agent_cutoff = now.saturating_sub(self.cfg.agent_retention_ms);
+            let _ = tx.execute("DELETE FROM agents WHERE seen_ms <= ?1", [agent_cutoff])?;
 
-        let mut expired_shas = Vec::new();
-        {
-            let mut stmt = tx.prepare("SELECT sha256 FROM artifacts WHERE expires_ms <= ?1")?;
-            let mut rows = stmt.query([now])?;
-            while let Some(row) = rows.next()? {
-                expired_shas.push(row.get::<_, String>(0)?);
+            let msgs = tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", [now])?;
+            let claims = tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
+
+            let mut expired_shas = Vec::new();
+            {
+                let mut stmt = tx.prepare("SELECT sha256 FROM artifacts WHERE expires_ms <= ?1")?;
+                let mut rows = stmt.query([now])?;
+                while let Some(row) = rows.next()? {
+                    expired_shas.push(row.get::<_, String>(0)?);
+                }
             }
-        }
-        let arts = tx.execute("DELETE FROM artifacts WHERE expires_ms <= ?1", [now])?;
-        let _ = tx.execute("DELETE FROM artifact_owners WHERE expires_ms <= ?1", [now])?;
-        tx.commit()?;
+            let arts = tx.execute("DELETE FROM artifacts WHERE expires_ms <= ?1", [now])?;
+            let _ = tx.execute("DELETE FROM artifact_owners WHERE expires_ms <= ?1", [now])?;
+            tx.commit()?;
 
-        // Clean up artifact files
+            let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            (msgs, claims, arts, expired_shas)
+        };
+
+        // Release SQLite write lock before touching the filesystem so writers
+        // are never starved during directory scans or file unlinks.
         for sha in &expired_shas {
             let _ = std::fs::remove_file(self.artifacts_dir.join(format!("{sha}.br")));
         }
 
-        // Clean up orphan artifact files
         if let Ok(entries) = std::fs::read_dir(&self.artifacts_dir) {
+            let mut br_candidates = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("br") {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        let exists: bool = db
-                            .query_row("SELECT 1 FROM artifacts WHERE sha256=?1", [stem], |_| {
-                                Ok(true)
-                            })
-                            .optional()
-                            .unwrap_or(None)
-                            .unwrap_or(false);
-                        if !exists {
-                            let _ = std::fs::remove_file(&path);
+                        br_candidates.push((stem.to_string(), path));
+                    }
+                } else if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with(".staging.") && name.ends_with(".tmp") {
+                        if let Ok(meta) = entry.metadata() {
+                            if let Ok(modified) = meta.modified() {
+                                if modified
+                                    .elapsed()
+                                    .is_ok_and(|age| age > Duration::from_secs(3600))
+                                {
+                                    let _ = std::fs::remove_file(&path);
+                                }
+                            }
                         }
+                    }
+                }
+            }
+
+            if !br_candidates.is_empty() {
+                let read_db = self.read_pool.acquire()?;
+                let mut stmt = read_db.prepare("SELECT 1 FROM artifacts WHERE sha256=?1")?;
+                for (stem, path) in br_candidates {
+                    let exists: bool = stmt
+                        .query_row([&stem], |_| Ok(true))
+                        .optional()
+                        .unwrap_or(None)
+                        .unwrap_or(false);
+                    if !exists {
+                        let _ = std::fs::remove_file(&path);
                     }
                 }
             }
         }
 
-        let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok((msgs, claims, arts))
     }
 }
