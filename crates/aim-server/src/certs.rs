@@ -2,8 +2,8 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use aim_proto::crypto::{
-    sha384_bytes, sha384_hex, sign_manifest, verify_manifest, DualPublicKeyBundle,
-    DualSecretKeyBundle, SignedManifest,
+    sha384_bytes, sign_manifest, verify_trust_manifest_der, CryptoPolicy, DualPublicKeyBundle,
+    DualSecretKeyBundle, SignedManifest, TrustManifestPayload,
 };
 use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
 use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_87_SIGNING};
@@ -557,17 +557,6 @@ pub fn init_client_cert(
 // Lattice-Independent Root Trust Manifest (ML-DSA-87 + SLH-DSA-SHA2-256f)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustManifestPayload {
-    pub version: String,
-    pub ca_cert_sha384: String,
-    pub ca_spki_sha384: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_cert_sha384: Option<String>,
-    pub crypto_policy: String,
-    pub issued_at_ms: i64,
-}
-
 pub fn init_trust_manifest(
     ca_cert_path: &Path,
     server_cert_path: Option<&Path>,
@@ -611,22 +600,59 @@ pub fn verify_trust_manifest_files(
     public_bundle_path: &Path,
     ca_cert_path: &Path,
 ) -> Result<TrustManifestPayload, String> {
+    verify_trust_manifest_files_strict(
+        manifest_path,
+        public_bundle_path,
+        ca_cert_path,
+        None,
+        CryptoPolicy::Cnsa2Strict,
+    )
+}
+
+pub fn verify_trust_manifest_files_strict(
+    manifest_path: &Path,
+    public_bundle_path: &Path,
+    ca_cert_path: &Path,
+    server_cert_path: Option<&Path>,
+    active_policy: CryptoPolicy,
+) -> Result<TrustManifestPayload, String> {
     let man_bytes = aim_fs::read_trusted_config_bytes(manifest_path, 512 * 1024)?;
     let pub_bytes = aim_fs::read_trusted_config_bytes(public_bundle_path, 128 * 1024)?;
-    let manifest: SignedManifest =
-        serde_json::from_slice(&man_bytes).map_err(|e| format!("invalid manifest JSON: {e}"))?;
-    let pub_bundle: DualPublicKeyBundle =
-        serde_json::from_slice(&pub_bytes).map_err(|e| format!("invalid public bundle: {e}"))?;
-    let payload_bytes = verify_manifest(&manifest, &pub_bundle, TRUST_MANIFEST_DOMAIN)?;
-    let payload: TrustManifestPayload = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| format!("invalid manifest payload JSON: {e}"))?;
+    let ca_der = cert_pem_der(ca_cert_path)?;
+    let srv_der = server_cert_path.map(cert_pem_der).transpose()?;
+    verify_trust_manifest_der(
+        &man_bytes,
+        &pub_bytes,
+        &ca_der,
+        srv_der.as_deref(),
+        active_policy,
+    )
+}
 
-    let actual_ca_sha384 = cert_pem_sha384(ca_cert_path)?;
-    let actual_spki_sha384 = cert_pem_spki_sha384(ca_cert_path)?;
-    if payload.ca_cert_sha384 != actual_ca_sha384 || payload.ca_spki_sha384 != actual_spki_sha384 {
-        return Err("CA certificate does not match dual-signed trust manifest".into());
+pub fn verify_companion_trust_manifest_if_present(
+    ca_cert_path: &Path,
+    server_cert_path: Option<&Path>,
+    active_policy: CryptoPolicy,
+) -> Result<Option<TrustManifestPayload>, String> {
+    let manifest_path = ca_cert_path.with_file_name("ca-trust-manifest.json");
+    let pub_path = ca_cert_path.with_file_name("ca-trust-signing.pub.json");
+    let has_man = manifest_path.exists();
+    let has_pub = pub_path.exists();
+    match (has_man, has_pub) {
+        (true, true) => verify_trust_manifest_files_strict(
+            &manifest_path,
+            &pub_path,
+            ca_cert_path,
+            server_cert_path,
+            active_policy,
+        )
+        .map(Some),
+        (false, false) => Ok(None),
+        _ => Err(format!(
+            "incomplete dual-signed trust manifest companion files next to {}",
+            ca_cert_path.display()
+        )),
     }
-    Ok(payload)
 }
 
 fn cert_pem_der(cert_path: &Path) -> Result<Vec<u8>, String> {
@@ -647,14 +673,14 @@ fn cert_pem_der(cert_path: &Path) -> Result<Vec<u8>, String> {
 
 pub fn cert_pem_sha384(cert_path: &Path) -> Result<String, String> {
     let der = cert_pem_der(cert_path)?;
-    Ok(sha384_hex(&der))
+    Ok(aim_proto::crypto::sha384_hex(&der))
 }
 
 pub fn cert_pem_spki_sha384(cert_path: &Path) -> Result<String, String> {
     let der = cert_pem_der(cert_path)?;
     let (_, cert) =
         X509Certificate::from_der(&der).map_err(|e| format!("invalid certificate DER: {e}"))?;
-    Ok(sha384_hex(cert.public_key().raw))
+    Ok(aim_proto::crypto::sha384_hex(cert.public_key().raw))
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1018,24 @@ mod tests {
             payload.server_cert_sha384.as_deref(),
             Some(cert_pem_sha384(&srv_crt).unwrap().as_str())
         );
+        // Active policy weaker than manifest floor fails closed.
+        assert!(verify_trust_manifest_files_strict(
+            &man_file,
+            &man_pub,
+            &ca_crt,
+            Some(&srv_crt),
+            CryptoPolicy::Pqc,
+        )
+        .is_err());
+        // Strict server cert binding detects swapped server cert.
+        assert!(verify_trust_manifest_files_strict(
+            &man_file,
+            &man_pub,
+            &ca_crt,
+            Some(&ca_crt),
+            CryptoPolicy::Cnsa2Strict,
+        )
+        .is_err());
 
         // Substituting a different CA fails verification.
         let other_crt = dir.path().join("other-ca.crt");

@@ -124,6 +124,91 @@ impl CryptoPolicy {
     pub fn requires_cnsa2_certs(self) -> bool {
         matches!(self, Self::Cnsa2Strict)
     }
+
+    /// Monotonic security strength order (`legacy-compat` < `pqc` < `cnsa2-strict`).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::LegacyCompat => 0,
+            Self::Pqc => 1,
+            Self::Cnsa2Strict => 2,
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pqc" => Ok(Self::Pqc),
+            "cnsa2-strict" | "cnsa2" => Ok(Self::Cnsa2Strict),
+            "legacy-compat" | "compat" => Ok(Self::LegacyCompat),
+            other => Err(format!(
+                "unsupported crypto_policy '{other}' (expected pqc, cnsa2-strict, or legacy-compat)"
+            )),
+        }
+    }
+}
+
+/// Persisted trust manifest payload co-signed by ML-DSA-87 + SLH-DSA-SHA2-256f.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustManifestPayload {
+    pub version: String,
+    pub ca_cert_sha384: String,
+    pub ca_spki_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert_sha384: Option<String>,
+    pub crypto_policy: String,
+    pub issued_at_ms: i64,
+}
+
+/// Verifies a dual-signed (`ML-DSA-87` + `SLH-DSA FIPS 205`) root trust manifest against
+/// DER CA certificate, optional server certificate DER, and the active `CryptoPolicy`.
+pub fn verify_trust_manifest_der(
+    manifest_bytes: &[u8],
+    public_bundle_bytes: &[u8],
+    ca_cert_der: &[u8],
+    server_cert_der: Option<&[u8]>,
+    active_policy: CryptoPolicy,
+) -> Result<TrustManifestPayload, String> {
+    const TRUST_DOMAIN: &str = "aim-ca-trust-v1";
+    let manifest: SignedManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| format!("invalid trust manifest JSON: {e}"))?;
+    let pub_bundle: DualPublicKeyBundle = serde_json::from_slice(public_bundle_bytes)
+        .map_err(|e| format!("invalid trust public bundle JSON: {e}"))?;
+    let payload_bytes = verify_manifest(&manifest, &pub_bundle, TRUST_DOMAIN)?;
+    let payload: TrustManifestPayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("invalid trust manifest payload JSON: {e}"))?;
+    if payload.version != "aim-trust-payload-v1" {
+        return Err(format!(
+            "unsupported trust manifest payload version '{}'",
+            payload.version
+        ));
+    }
+    let min_policy = CryptoPolicy::from_wire(&payload.crypto_policy)?;
+    if active_policy.rank() < min_policy.rank() {
+        return Err(format!(
+            "active crypto_policy '{}' is weaker than trust manifest floor '{}'",
+            active_policy.as_str(),
+            min_policy.as_str()
+        ));
+    }
+    let actual_ca_sha384 = sha384_hex(ca_cert_der);
+    let (_, ca_x509) = X509Certificate::from_der(ca_cert_der)
+        .map_err(|e| format!("invalid CA certificate DER: {e}"))?;
+    let actual_spki_sha384 = sha384_hex(ca_x509.public_key().raw);
+    if !ct_eq(
+        payload.ca_cert_sha384.as_bytes(),
+        actual_ca_sha384.as_bytes(),
+    ) || !ct_eq(
+        payload.ca_spki_sha384.as_bytes(),
+        actual_spki_sha384.as_bytes(),
+    ) {
+        return Err("CA certificate does not match dual-signed trust manifest".into());
+    }
+    if let (Some(expected_srv), Some(srv_der)) = (&payload.server_cert_sha384, server_cert_der) {
+        let actual_srv_sha384 = sha384_hex(srv_der);
+        if !ct_eq(expected_srv.as_bytes(), actual_srv_sha384.as_bytes()) {
+            return Err("server certificate does not match dual-signed trust manifest".into());
+        }
+    }
+    Ok(payload)
 }
 
 static PQC_CIPHER_SUITES: &[SupportedCipherSuite] =
@@ -340,7 +425,9 @@ fn validate_rsa_pss_params(
         return Err("invalid RSASSA-PSS-params DER".into());
     }
     let mut rest = any.as_bytes();
-    let mut hash_ok = false;
+    let mut expected_min_salt: Option<u64> = None;
+    let mut mgf_min_salt: Option<u64> = None;
+    let mut salt_len: Option<u64> = None;
     while !rest.is_empty() {
         let (next, elem) = x509_parser::der_parser::asn1_rs::Any::from_der(rest)
             .map_err(|e| format!("invalid RSASSA-PSS-params field: {e}"))?;
@@ -349,14 +436,11 @@ fn validate_rsa_pss_params(
             let (_, alg) = x509_parser::x509::AlgorithmIdentifier::from_der(elem.as_bytes())
                 .map_err(|e| format!("invalid RSASSA-PSS hashAlgorithm: {e}"))?;
             let oid = alg.algorithm.to_id_string();
-            if matches!(
-                oid.as_str(),
-                "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
-            ) {
-                hash_ok = true;
-            } else {
-                return Err(format!("RSA-PSS hashAlgorithm OID {oid} is below SHA-384"));
-            }
+            expected_min_salt = match oid.as_str() {
+                "2.16.840.1.101.3.4.2.2" => Some(48),
+                "2.16.840.1.101.3.4.2.3" => Some(64),
+                _ => return Err(format!("RSA-PSS hashAlgorithm OID {oid} is below SHA-384")),
+            };
         } else if elem.header.is_contextspecific() && elem.header.tag().0 == 1 {
             let (_, mgf) = x509_parser::x509::AlgorithmIdentifier::from_der(elem.as_bytes())
                 .map_err(|e| format!("invalid RSASSA-PSS maskGenAlgorithm: {e}"))?;
@@ -367,21 +451,41 @@ fn validate_rsa_pss_params(
                 .parameters
                 .as_ref()
                 .ok_or("RSA-PSS MGF1 missing hash parameter")?;
-            let (_, inner) = x509_parser::x509::AlgorithmIdentifier::from_der(mgf_param.as_bytes())
-                .map_err(|_| "invalid RSA-PSS MGF1 hash parameter".to_string())?;
-            let oid = inner.algorithm.to_id_string();
-            if !matches!(
-                oid.as_str(),
-                "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
-            ) {
-                return Err(format!("RSA-PSS MGF1 hash OID {oid} is below SHA-384"));
+            if mgf_param.header.tag().0 != 0x10 {
+                return Err("RSA-PSS MGF1 parameter must be AlgorithmIdentifier SEQUENCE".into());
             }
+            let (_, oid_val) =
+                x509_parser::der_parser::asn1_rs::Oid::from_der(mgf_param.as_bytes())
+                    .map_err(|_| "invalid RSA-PSS MGF1 hash parameter".to_string())?;
+            let oid = oid_val.to_id_string();
+            mgf_min_salt = match oid.as_str() {
+                "2.16.840.1.101.3.4.2.2" => Some(48),
+                "2.16.840.1.101.3.4.2.3" => Some(64),
+                _ => return Err(format!("RSA-PSS MGF1 hash OID {oid} is below SHA-384")),
+            };
+        } else if elem.header.is_contextspecific() && elem.header.tag().0 == 2 {
+            let (_, int_val) = x509_parser::der_parser::asn1_rs::Integer::from_der(elem.as_bytes())
+                .map_err(|e| format!("invalid RSASSA-PSS saltLength: {e}"))?;
+            let parsed_salt = int_val
+                .as_u64()
+                .map_err(|_| "RSA-PSS saltLength out of range".to_string())?;
+            salt_len = Some(parsed_salt);
         }
     }
-    if !hash_ok {
+    let min_salt = expected_min_salt
+        .ok_or("RSA-PSS missing explicit SHA-384/SHA-512 hashAlgorithm (defaults to SHA-1)")?;
+    if mgf_min_salt.is_none() {
         return Err(
-            "RSA-PSS missing explicit SHA-384/SHA-512 hashAlgorithm (defaults to SHA-1)".into(),
+            "RSA-PSS missing explicit MGF1-SHA-384/SHA-512 maskGenAlgorithm (defaults to MGF1-SHA1)"
+                .into(),
         );
+    }
+    let actual_salt = salt_len
+        .ok_or("RSA-PSS missing explicit saltLength >= hash length (defaults to 20 bytes)")?;
+    if actual_salt < min_salt {
+        return Err(format!(
+            "RSA-PSS saltLength {actual_salt} is smaller than required {min_salt} bytes"
+        ));
     }
     Ok(())
 }
@@ -532,6 +636,10 @@ fn encode_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
@@ -1247,12 +1355,15 @@ pub fn sign_manifest(
             .decode(keys.slh_dsa_sha2_256f_sk_b64.as_str())
             .map_err(|e| format!("invalid SLH-DSA secret key base64: {e}"))?,
     );
-    let slh_sk_arr: [u8; SLH_DSA_256F_SK_LEN] = (*slh_sk_vec)
-        .clone()
-        .try_into()
-        .map_err(|_| "invalid SLH-DSA secret key length".to_string())?;
-    let slh_sk = slh_dsa_sha2_256f::PrivateKey::try_from_bytes(slh_sk_arr)
+    let mut slh_sk_arr: Zeroizing<[u8; SLH_DSA_256F_SK_LEN]> = Zeroizing::new(
+        (*slh_sk_vec)
+            .clone()
+            .try_into()
+            .map_err(|_| "invalid SLH-DSA secret key length".to_string())?,
+    );
+    let slh_sk = slh_dsa_sha2_256f::PrivateKey::try_from_bytes(*slh_sk_arr)
         .map_err(|e| format!("corrupted SLH-DSA secret key: {e}"))?;
+    slh_sk_arr.zeroize();
 
     let pub_bundle = keys.public_bundle()?;
     let payload_sha384 = sha384_hex(payload);
@@ -1487,13 +1598,47 @@ mod tests {
         let (_, any_sha256) = x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha256).unwrap();
         assert!(validate_rsa_pss_params(Some(&any_sha256)).is_err());
 
-        // RSASSA-PSS-params with [0] hashAlgorithm = SHA-384 (2.16.840.1.101.3.4.2.2) -> accepted
-        let pss_sha384: &[u8] = &[
+        // RSASSA-PSS-params with [0] SHA-384 ONLY (omitted MGF1 defaults to SHA-1) -> rejected
+        let pss_sha384_no_mgf: &[u8] = &[
             0x30, 0x0f, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
             0x04, 0x02, 0x02,
         ];
-        let (_, any_sha384) = x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384).unwrap();
-        assert!(validate_rsa_pss_params(Some(&any_sha384)).is_ok());
+        let (_, any_no_mgf) =
+            x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384_no_mgf).unwrap();
+        assert!(validate_rsa_pss_params(Some(&any_no_mgf)).is_err());
+
+        // RSASSA-PSS-params with [0] SHA-384 + [1] MGF1-SHA-384 ONLY (omitted saltLength defaults to 20) -> rejected
+        let pss_sha384_no_salt: &[u8] = &[
+            0x30, 0x2b, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02, 0xa1, 0x1a, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+            0x0d, 0x01, 0x01, 0x08, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02,
+        ];
+        let (_, any_no_salt) =
+            x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384_no_salt).unwrap();
+        assert!(validate_rsa_pss_params(Some(&any_no_salt)).is_err());
+
+        // RSASSA-PSS-params with [0] SHA-384 + [1] MGF1-SHA-384 + [2] saltLength=48 -> accepted
+        let pss_sha384_full: &[u8] = &[
+            0x30, 0x30, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02, 0xa1, 0x1a, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+            0x0d, 0x01, 0x01, 0x08, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02, 0xa2, 0x03, 0x02, 0x01, 0x30,
+        ];
+        let (_, any_sha384) =
+            x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384_full).unwrap();
+        validate_rsa_pss_params(Some(&any_sha384)).unwrap();
+
+        // RSASSA-PSS-params with short [2] saltLength=20 -> rejected
+        let pss_sha384_short_salt: &[u8] = &[
+            0x30, 0x30, 0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02, 0xa1, 0x1a, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+            0x0d, 0x01, 0x01, 0x08, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x02, 0x02, 0xa2, 0x03, 0x02, 0x01, 0x14,
+        ];
+        let (_, any_short_salt) =
+            x509_parser::der_parser::asn1_rs::Any::from_der(pss_sha384_short_salt).unwrap();
+        assert!(validate_rsa_pss_params(Some(&any_short_salt)).is_err());
     }
 
     #[test]

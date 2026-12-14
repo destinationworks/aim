@@ -178,6 +178,46 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
     })
 }
 
+pub fn enforce_server_policy_floor(
+    data_dir: &Path,
+    active_policy: CryptoPolicy,
+) -> Result<(), String> {
+    aim_fs::ensure_private_dir(data_dir).map_err(|e| {
+        format!(
+            "failed preparing aim-server data_dir {}: {e}",
+            data_dir.display()
+        )
+    })?;
+    let floor_path = data_dir.join("crypto_policy.floor");
+    let current_floor = match std::fs::symlink_metadata(&floor_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked crypto_policy.floor at {}",
+                    floor_path.display()
+                ));
+            }
+            let raw = aim_fs::read_private_string(&floor_path, 128)?;
+            Some(CryptoPolicy::from_wire(raw.trim())?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", floor_path.display())),
+    };
+    if let Some(floor) = current_floor {
+        if active_policy.rank() < floor.rank() {
+            return Err(format!(
+                "refusing crypto_policy '{}' below persisted monotonic floor '{}'",
+                active_policy.as_str(),
+                floor.as_str()
+            ));
+        }
+        if active_policy.rank() == floor.rank() {
+            return Ok(());
+        }
+    }
+    aim_fs::write_private_atomic(&floor_path, active_policy.as_str().as_bytes(), true)
+}
+
 pub async fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<RustlsConfig, String> {
     load_tls_config_with_policy(cert_path, key_path, None, CryptoPolicy::Pqc).await
 }
@@ -227,6 +267,11 @@ pub fn build_rustls_server_config(
         .map_err(|e| format!("invalid TLS protocol configuration: {e}"))?;
 
     let builder = if let Some(client_ca_path) = client_ca_cert {
+        crate::certs::verify_companion_trust_manifest_if_present(
+            client_ca_path,
+            Some(cert_path),
+            policy,
+        )?;
         let ca_bytes = aim_fs::read_trusted_config_bytes(client_ca_path, 1024 * 1024)?;
         let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(&ca_bytes)
@@ -332,6 +377,15 @@ pub async fn serve_with_timeouts(
         cfg.crypto_policy,
     )
     .await?;
+    enforce_server_policy_floor(&cfg.data_dir, cfg.crypto_policy)?;
+    let sibling_ca = cfg.tls_cert.with_file_name("ca.crt");
+    if sibling_ca.exists() {
+        crate::certs::verify_companion_trust_manifest_if_present(
+            &sibling_ca,
+            Some(&cfg.tls_cert),
+            cfg.crypto_policy,
+        )?;
+    }
     let mut state = build_hub_state(&cfg)?;
     state.body_read_timeout = body_read_timeout;
 
@@ -363,12 +417,29 @@ pub async fn serve_with_timeouts(
         let reload_store = state.store.clone();
         let reload_audit = state.audit.clone();
         let reload_tls = tls.clone();
+        let initial_data_dir = cfg.data_dir.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
             if let Ok(mut sighup) = signal(SignalKind::hangup()) {
                 while sighup.recv().await.is_some() {
                     match ServerConfig::load(&cfg_path) {
                         Ok(new_cfg) => {
+                            if let Err(floor_err) = enforce_server_policy_floor(
+                                &initial_data_dir,
+                                new_cfg.crypto_policy,
+                            ) {
+                                reload_audit.record_key_reload(
+                                    false,
+                                    0,
+                                    new_cfg.groups.len(),
+                                    Some(new_cfg.crypto_policy.as_str()),
+                                    Some("policy_floor_downgrade_rejected"),
+                                );
+                                eprintln!(
+                                    "aim-server: SIGHUP: rejected config reload: {floor_err}"
+                                );
+                                continue;
+                            }
                             let tls_res = build_rustls_server_config(
                                 &new_cfg.tls_cert,
                                 &new_cfg.tls_key,

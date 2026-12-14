@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use aim_proto::crypto::{open_with_passphrase, CryptoPolicy, SealedBlob};
+use aim_proto::crypto::{
+    ct_eq as constant_time_eq, decode_hex_48, hmac_sha384, open_with_passphrase, sha384_hex,
+    CryptoPolicy, SealedBlob,
+};
 use aim_proto::guard::find_secret;
 use aim_proto::names::{check_name, is_forbidden_unicode, valid_name};
 use aim_proto::wire::{Message, SendRequest};
@@ -770,6 +773,7 @@ impl ResolvedConfig {
                 "AIM key_file is not configured (set key_file in config.toml or AIM_KEY_FILE)",
             )?;
 
+        let has_config_file = file_cfg.is_some();
         let (
             client_cert,
             client_key,
@@ -805,6 +809,9 @@ impl ResolvedConfig {
             return Err(
                 "client_cert and client_key must both be configured together for mTLS".into(),
             );
+        }
+        if has_config_file {
+            enforce_client_policy_floor(&cfg_path, crypto_policy)?;
         }
 
         let resolved = Self {
@@ -864,40 +871,104 @@ impl ResolvedConfig {
     }
 
     pub fn load_key(&self) -> Result<SecretKey, String> {
-        let raw = Zeroizing::new(aim_fs::read_private_string(&self.key_file, 16 * 1024)?);
-        let trimmed = raw.trim();
-        let looks_sealed = trimmed.starts_with('{')
-            || self
-                .key_file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".sealed"));
-        if looks_sealed {
-            let blob: SealedBlob = serde_json::from_str(trimmed).map_err(|e| {
-                format!(
-                    "key file {} looks like an AES-256-GCM sealed key but failed JSON parsing: {e}",
-                    self.key_file.display()
-                )
-            })?;
-            let passphrase = Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
-                format!(
-                    "key file {} is AES-256-GCM sealed; set AIM_KEY_PASSPHRASE to unlock",
-                    self.key_file.display()
-                )
-            })?);
-            let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
-            let pt_str = Zeroizing::new(
-                String::from_utf8(pt.to_vec())
-                    .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
-            );
-            return SecretKey::from_raw(pt_str);
-        }
-        SecretKey::from_raw(raw)
+        load_key_from_path(&self.key_file)
     }
 
     pub fn resolve_agent(&self, explicit: Option<&str>) -> Result<String, String> {
         resolve_agent(explicit, self.default_agent.as_deref())
     }
+}
+
+pub fn validate_key_file(key_file: &Path) -> Result<(), String> {
+    let raw = Zeroizing::new(aim_fs::read_private_string(key_file, 16 * 1024)?);
+    let trimmed = raw.trim();
+    let looks_sealed = trimmed.starts_with('{')
+        || key_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".sealed"));
+    if looks_sealed {
+        let blob: SealedBlob = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "key file {} looks like an AES-256-GCM sealed key but failed JSON parsing: {e}",
+                key_file.display()
+            )
+        })?;
+        if let Ok(passphrase) = std::env::var("AIM_KEY_PASSPHRASE") {
+            let passphrase = Zeroizing::new(passphrase);
+            let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
+            let pt_str = Zeroizing::new(
+                String::from_utf8(pt.to_vec())
+                    .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
+            );
+            SecretKey::from_raw(pt_str)?;
+        }
+        return Ok(());
+    }
+    SecretKey::from_raw(raw)?;
+    Ok(())
+}
+
+pub fn load_key_from_path(key_file: &Path) -> Result<SecretKey, String> {
+    let raw = Zeroizing::new(aim_fs::read_private_string(key_file, 16 * 1024)?);
+    let trimmed = raw.trim();
+    let looks_sealed = trimmed.starts_with('{')
+        || key_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".sealed"));
+    if looks_sealed {
+        let blob: SealedBlob = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "key file {} looks like an AES-256-GCM sealed key but failed JSON parsing: {e}",
+                key_file.display()
+            )
+        })?;
+        let passphrase = Zeroizing::new(std::env::var("AIM_KEY_PASSPHRASE").map_err(|_| {
+            format!(
+                "key file {} is AES-256-GCM sealed; set AIM_KEY_PASSPHRASE to unlock",
+                key_file.display()
+            )
+        })?);
+        let pt = open_with_passphrase(passphrase.as_bytes(), &blob, b"aim-host-key-v1")?;
+        let pt_str = Zeroizing::new(
+            String::from_utf8(pt.to_vec())
+                .map_err(|_| "unsealed key is not valid UTF-8".to_string())?,
+        );
+        return SecretKey::from_raw(pt_str);
+    }
+    SecretKey::from_raw(raw)
+}
+
+fn enforce_client_policy_floor(cfg_path: &Path, active_policy: CryptoPolicy) -> Result<(), String> {
+    let floor_path = cfg_path.with_file_name("crypto_policy.floor");
+    let current_floor = match std::fs::symlink_metadata(&floor_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked crypto_policy.floor at {}",
+                    floor_path.display()
+                ));
+            }
+            let raw = aim_fs::read_private_string(&floor_path, 128)?;
+            Some(CryptoPolicy::from_wire(raw.trim())?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", floor_path.display())),
+    };
+    if let Some(floor) = current_floor {
+        if active_policy.rank() < floor.rank() {
+            return Err(format!(
+                "refusing client crypto_policy '{}' below persisted monotonic floor '{}'",
+                active_policy.as_str(),
+                floor.as_str()
+            ));
+        }
+        if active_policy.rank() == floor.rank() {
+            return Ok(());
+        }
+    }
+    aim_fs::write_private_atomic(&floor_path, active_policy.as_str().as_bytes(), true)
 }
 
 pub fn resolve_agent(
@@ -1027,8 +1098,52 @@ const AGENT_AUTH_FIELD: &str = "_aim_auth";
 /// Dedicated download directory (under the system temp dir) used when
 /// `artifact_download_dir` is not configured.
 const DEFAULT_DOWNLOAD_DIR_NAME: &str = "aim-downloads";
-const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v2\0";
+const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v3\0";
 static AGENT_AUTH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_AGENT_AUTH_REPLAY_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct AgentAuthReplayCache {
+    seen: HashMap<(String, String), (String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+static AGENT_AUTH_REPLAY_CACHE: OnceLock<Mutex<AgentAuthReplayCache>> = OnceLock::new();
+
+fn check_and_record_agent_auth_replay(
+    signer: &str,
+    nonce: &str,
+    msg_id: &str,
+    transcript_sha384: &str,
+) -> Result<(), String> {
+    let cache = AGENT_AUTH_REPLAY_CACHE.get_or_init(|| Mutex::new(AgentAuthReplayCache::default()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (signer.to_string(), nonce.to_string());
+    if let Some((prev_msg_id, prev_digest)) = guard.seen.get(&key) {
+        if msg_id.is_empty()
+            || prev_msg_id != msg_id
+            || !constant_time_eq(prev_digest.as_bytes(), transcript_sha384.as_bytes())
+        {
+            return Err("_aim_auth replay detected (reused nonce)".into());
+        }
+        return Ok(());
+    }
+    while guard.seen.len() >= MAX_AGENT_AUTH_REPLAY_ENTRIES {
+        if let Some(oldest) = guard.order.pop_front() {
+            guard.seen.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    guard.seen.insert(
+        key.clone(),
+        (msg_id.to_string(), transcript_sha384.to_string()),
+    );
+    guard.order.push_back(key);
+    Ok(())
+}
 
 fn validate_raw_mcp_path(label: &str, raw_path: &Path) -> Result<(), String> {
     let text = raw_path
@@ -1495,17 +1610,6 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1513,22 +1617,6 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
-}
-
-fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
-    if !rem.is_empty() {
-        return None;
-    }
-    for (i, chunk) in chunks.iter().enumerate() {
-        let s = std::str::from_utf8(chunk).ok()?;
-        out[i] = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(out)
 }
 
 fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
@@ -1641,7 +1729,7 @@ fn next_auth_nonce(ts_ms: i64) -> String {
     hex_encode(&digest[..16])
 }
 
-/// Signs an outgoing `SendRequest` with a per-agent HMAC-SHA256 envelope in `payload._aim_auth`.
+/// Signs an outgoing `SendRequest` with a per-agent HMAC-SHA384 envelope (`v: 3`) in `payload._aim_auth`.
 pub fn sign_send_request(
     req: &mut SendRequest,
     signer_id: &str,
@@ -1670,9 +1758,9 @@ pub fn sign_send_request(
         req.task_category.as_deref(),
         req.not_before_ms,
     );
-    let mac = hmac_sha256(key, &transcript);
+    let mac = hmac_sha384(key, &transcript);
     let auth_obj = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "signer": signer_id,
         "ts_ms": ts_ms,
         "bound_thread": req.thread.is_some(),
@@ -1689,7 +1777,8 @@ pub fn sign_send_request(
     Ok(())
 }
 
-/// Verifies a received `Message`'s per-agent HMAC-SHA256 envelope against `expected_signer` and `key`.
+/// Verifies a received `Message`'s per-agent HMAC-SHA384 envelope (`v: 3`) against `expected_signer`
+/// and `key`, supporting server-expanded `group:*` routing and bounded nonce replay detection.
 pub fn verify_message_agent_auth(
     msg: &Message,
     expected_signer: &str,
@@ -1709,7 +1798,7 @@ pub fn verify_message_agent_auth(
     else {
         return Err("message missing _aim_auth envelope".into());
     };
-    if auth.get("v").and_then(|v| v.as_u64()) != Some(2) {
+    if auth.get("v").and_then(|v| v.as_u64()) != Some(3) {
         return Err("unsupported _aim_auth version".into());
     }
     let Some(signer) = auth.get("signer").and_then(|v| v.as_str()) else {
@@ -1736,9 +1825,8 @@ pub fn verify_message_agent_auth(
     let Some(mac_hex) = auth.get("mac").and_then(|v| v.as_str()) else {
         return Err("_aim_auth missing mac".into());
     };
-    let Some(provided_mac) = hex_decode_32(mac_hex) else {
-        return Err("_aim_auth invalid mac hex".into());
-    };
+    let provided_mac =
+        decode_hex_48(mac_hex).map_err(|_| "_aim_auth invalid mac hex".to_string())?;
 
     let payload_json = canonical_payload_without_auth(msg.payload.as_ref())?;
     let transcript = build_agent_auth_transcript(
@@ -1754,10 +1842,34 @@ pub fn verify_message_agent_auth(
         msg.task_category.as_deref(),
         msg.not_before_ms,
     );
-    let expected_mac = hmac_sha256(key, &transcript);
-    if !ct_eq(&provided_mac, &expected_mac) {
+    let expected_mac = hmac_sha384(key, &transcript);
+    let matched_transcript = if constant_time_eq(&provided_mac, &expected_mac) {
+        transcript
+    } else if let Some(group) = msg.assigned_group.as_deref().filter(|_| msg.to.len() == 1) {
+        let group_to = [format!("group:{group}")];
+        let group_transcript = build_agent_auth_transcript(
+            signer,
+            msg.performative.as_str(),
+            msg.reply_to,
+            &group_to,
+            bound_thread.then_some(msg.thread.as_str()),
+            ts_ms,
+            nonce,
+            &msg.body,
+            &payload_json,
+            msg.task_category.as_deref(),
+            msg.not_before_ms,
+        );
+        let group_mac = hmac_sha384(key, &group_transcript);
+        if !constant_time_eq(&provided_mac, &group_mac) {
+            return Err("_aim_auth HMAC verification failed".into());
+        }
+        group_transcript
+    } else {
         return Err("_aim_auth HMAC verification failed".into());
-    }
+    };
+    let transcript_digest = sha384_hex(&matched_transcript);
+    check_and_record_agent_auth_replay(signer, nonce, &msg.msg_id, &transcript_digest)?;
     Ok(())
 }
 
