@@ -50,6 +50,18 @@ impl Store {
         name: &str,
         compressed_br: &[u8],
     ) -> Result<ArtifactInfo, StoreError> {
+        self.put_artifact_verified(host, agent, sha256, None, name, compressed_br)
+    }
+
+    pub fn put_artifact_verified(
+        &self,
+        host: &str,
+        agent: &str,
+        sha256: &str,
+        expected_sha384: Option<&str>,
+        name: &str,
+        compressed_br: &[u8],
+    ) -> Result<ArtifactInfo, StoreError> {
         let agent_id = AgentId::from_local(host, agent).map_err(StoreError::BadRequest)?;
         let authz = self.authz();
         authz
@@ -64,7 +76,7 @@ impl Store {
             )));
         }
 
-        let (raw, sha384) = decompress_verified_with_sha384(compressed_br, sha256, None)
+        let (raw, sha384) = decompress_verified_with_sha384(compressed_br, sha256, expected_sha384)
             .map_err(StoreError::BadRequest)?;
         if let Some(rule) = artifact_content_issue(&raw) {
             return Err(StoreError::BadRequest(format!(

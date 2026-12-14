@@ -46,6 +46,7 @@ pub struct AimClient {
     base_url: Url,
     key: SecretKey,
     timeout: Duration,
+    crypto_policy: CryptoPolicy,
     agent_signer: Option<(String, Zeroizing<Vec<u8>>)>,
 }
 
@@ -81,6 +82,7 @@ impl AimClient {
             base_url: cfg.url.clone(),
             key,
             timeout: Duration::from_secs(cfg.timeout_secs),
+            crypto_policy: cfg.crypto_policy,
             agent_signer,
         })
     }
@@ -390,6 +392,7 @@ impl AimClient {
             .header("X-Aim-Agent", agent)
             .header("X-Aim-Name", artifact.name.as_str())
             .header("X-Aim-Encoding", "br-q6")
+            .header("X-Aim-Sha384", artifact.sha384.as_str())
             .send(&artifact.compressed_br[..])
             .map_err(|e| format!("HTTPS artifact upload failed: {e}"))?;
         parse_json_response(resp)
@@ -443,6 +446,11 @@ impl AimClient {
                     "artifact X-Aim-Sha384 header mismatch: expected {exp}, got {actual_hdr}"
                 ));
             }
+        } else if self.crypto_policy != CryptoPolicy::LegacyCompat && header_sha384.is_none() {
+            return Err(format!(
+                "server omitted required X-Aim-Sha384 header under '{}' policy",
+                self.crypto_policy.as_str()
+            ));
         }
         let br = resp
             .body_mut()
@@ -524,6 +532,28 @@ fn build_https_agent(
             "CA certificate file {} contains no certificates",
             ca_cert_path.display()
         ));
+    }
+    let manifest_path = ca_cert_path.with_file_name("ca-trust-manifest.json");
+    let pub_path = ca_cert_path.with_file_name("ca-trust-signing.pub.json");
+    match (manifest_path.exists(), pub_path.exists()) {
+        (true, true) => {
+            let man_bytes = aim_fs::read_trusted_config_bytes(&manifest_path, 512 * 1024)?;
+            let pub_bytes = aim_fs::read_trusted_config_bytes(&pub_path, 128 * 1024)?;
+            aim_proto::crypto::verify_trust_manifest_der(
+                &man_bytes,
+                &pub_bytes,
+                raw_certs[0].as_ref(),
+                None,
+                policy,
+            )?;
+        }
+        (false, false) => {}
+        _ => {
+            return Err(format!(
+                "incomplete dual-signed trust manifest companion files next to {}",
+                ca_cert_path.display()
+            ));
+        }
     }
 
     let mut store = rustls::RootCertStore::empty();

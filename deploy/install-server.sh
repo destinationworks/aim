@@ -100,6 +100,22 @@ if ! sudo test -f /etc/aim/server.crt || ! sudo test -f /etc/aim/server.key; the
     sudo chmod 0600 /etc/aim/server.key
 fi
 
+if ! sudo test -f /etc/aim/ca-trust-manifest.json || ! sudo test -f /etc/aim/ca-trust-signing.pub.json; then
+    echo "==> Issuing dual-signed (ML-DSA-87 + SLH-DSA) CA trust manifest..."
+    sudo /usr/local/bin/aim-server init-trust-manifest \
+        --ca-cert /etc/aim/ca.crt \
+        --server-cert /etc/aim/server.crt \
+        --crypto-policy "$CRYPTO_POLICY" \
+        --out-key /etc/aim/ca-private/ca-trust-signing.key.json \
+        --out-pub /etc/aim/ca-trust-signing.pub.json \
+        --out-manifest /etc/aim/ca-trust-manifest.json \
+        --force
+    sudo chown root:root /etc/aim/ca-private/ca-trust-signing.key.json
+    sudo chmod 0600 /etc/aim/ca-private/ca-trust-signing.key.json
+    sudo chown root:aim /etc/aim/ca-trust-signing.pub.json /etc/aim/ca-trust-manifest.json
+    sudo chmod 0644 /etc/aim/ca-trust-signing.pub.json /etc/aim/ca-trust-manifest.json
+fi
+
 if sudo test -L /etc/aim/server.toml; then
     echo "ERROR: refusing symlinked server config /etc/aim/server.toml" >&2
     exit 1

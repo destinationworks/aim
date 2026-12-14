@@ -556,8 +556,42 @@ pub async fn require_bearer(
         }
         return unauthorized();
     };
+    if let Some(tls_info) = req.extensions().get::<Arc<axum_server::tls::TlsInfo>>() {
+        if !tls_info.peer_certificates.is_empty()
+            && !client_cert_matches_host(&tls_info.peer_certificates[0], &host)
+        {
+            log_auth_failure(peer_ip, &req, &auth.limiter);
+            if let Some(ip) = peer_ip {
+                auth.limiter.record_failure(ip);
+            }
+            return unauthorized();
+        }
+    }
     req.extensions_mut().insert(AuthenticatedHost(host));
     next.run(req).await
+}
+
+fn client_cert_matches_host(leaf_der: &[u8], host: &str) -> bool {
+    use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+    let Ok((_, cert)) = X509Certificate::from_der(leaf_der) else {
+        return false;
+    };
+    if cert
+        .subject()
+        .iter_common_name()
+        .any(|cn| cn.as_str().is_ok_and(|val| val == host))
+    {
+        return true;
+    }
+    cert.subject_alternative_name()
+        .ok()
+        .flatten()
+        .is_some_and(|san| {
+            san.value.general_names.iter().any(|name| match name {
+                GeneralName::DNSName(dns) => *dns == host,
+                _ => false,
+            })
+        })
 }
 
 fn log_auth_failure(peer_ip: Option<IpAddr>, req: &Request, limiter: &AuthRateLimiter) {

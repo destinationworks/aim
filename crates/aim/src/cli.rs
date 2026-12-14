@@ -382,6 +382,8 @@ pub enum ArtifactCommand {
     Get {
         sha256: String,
         #[arg(long)]
+        sha384: Option<String>,
+        #[arg(long)]
         out: PathBuf,
         #[arg(long)]
         force: bool,
@@ -678,9 +680,14 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 let info = client.put_artifact(&agent, &name, &raw)?;
                 print_json(&info, pretty)?;
             }
-            ArtifactCommand::Get { sha256, out, force } => {
+            ArtifactCommand::Get {
+                sha256,
+                sha384,
+                out,
+                force,
+            } => {
                 check_sha256(&sha256)?;
-                let raw = client.get_artifact(&sha256)?;
+                let raw = client.get_artifact_verified(&sha256, sha384.as_deref())?;
                 aim_fs::write_public_atomic(&out, &raw, force)?;
                 print_json(
                     &json!({
@@ -728,9 +735,9 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         ));
     }
 
-    // Validate key_file safety (owner-only 0600 / private DACL) before writing config.
-    let key_raw = Zeroizing::new(aim_fs::read_private_string(&key_file, 4096)?);
-    crate::config::SecretKey::from_raw(key_raw)?;
+    // Validate key_file safety (owner-only 0600 / private DACL) before writing config,
+    // supporting both plaintext tokens and AES-256-GCM *.sealed key blobs.
+    crate::config::validate_key_file(&key_file)?;
 
     if let Some(ref agent) = args.default_agent {
         aim_proto::AgentId::validate_identity(agent)?;

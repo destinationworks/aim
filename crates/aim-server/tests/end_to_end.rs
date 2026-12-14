@@ -4392,4 +4392,140 @@ async fn sighup_atomically_reloads_tls_and_crypto_policy() {
         reloaded,
         "SIGHUP did not atomically reload cnsa2-strict TLS + sha384 keyring"
     );
+
+    // Attempted SIGHUP policy downgrade from cnsa2-strict -> pqc is refused fail-closed.
+    let downgrade_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"pqc\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
+        hash_token_sha384_hex(&tok_v2),
+    );
+    aim_fs::write_private_atomic(&cfg_path, downgrade_toml.as_bytes(), true).unwrap();
+    let kill_down = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+    assert!(kill_down.success());
+    let floor_raw = std::fs::read_to_string(data_dir.join("crypto_policy.floor")).unwrap();
+    assert_eq!(floor_raw.trim(), "cnsa2-strict");
+}
+
+#[tokio::test]
+async fn mtls_rejects_client_cert_cn_mismatch_and_aim_init_accepts_sealed_keys() {
+    use aim_proto::crypto::{seal_with_passphrase, CryptoPolicy};
+    use aim_server::certs::init_client_cert;
+
+    let aim_bin = aim_binary();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let cert_other = root.join("otherhost.crt");
+    let key_other = root.join("otherhost.key");
+    init_ca(&ca_cert, &ca_key, "Test mTLS CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_client_cert(
+        &ca_cert,
+        &ca_key,
+        &cert_other,
+        &key_other,
+        "otherhost",
+        365,
+        false,
+    )
+    .unwrap();
+
+    let mac_tok = generate_token();
+    let mac_key = root.join("mac.key");
+    aim_fs::write_private_atomic(&mac_key, mac_tok.as_bytes(), false).unwrap();
+
+    // Verify `aim init` accepts an AES-256-GCM *.sealed host key.
+    let sealed_blob =
+        seal_with_passphrase(b"pass-test-123", mac_tok.as_bytes(), b"aim-host-key-v1").unwrap();
+    let sealed_path = root.join("mac.key.sealed");
+    aim_fs::write_private_atomic(
+        &sealed_path,
+        serde_json::to_string_pretty(&sealed_blob)
+            .unwrap()
+            .as_bytes(),
+        false,
+    )
+    .unwrap();
+    let init_cfg = root.join("sealed-init.toml");
+    let init_out = Command::new(&aim_bin)
+        .args([
+            "--config",
+            &init_cfg.display().to_string(),
+            "init",
+            "--url",
+            "https://127.0.0.1:11460/aim",
+            "--ca-cert",
+            &ca_cert.display().to_string(),
+            "--key-file",
+            &sealed_path.display().to_string(),
+            "--crypto-policy",
+            "cnsa2-strict",
+        ])
+        .env("AIM_KEY_PASSPHRASE", "pass-test-123")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "aim init failed on .sealed key: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert, srv_key);
+    cfg.listen = "127.0.0.1:0".into();
+    cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    cfg.client_ca_cert = Some(ca_cert.clone());
+    cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&mac_tok),
+        true,
+    )];
+
+    let handle = Handle::new();
+    let srv_handle = handle.clone();
+    let addr: SocketAddr = cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(cfg, addr, srv_handle, None).await;
+    });
+    let bound = handle.listening().await.expect("server bound");
+    let base_url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
+
+    // CA-signed client cert for "otherhost" presenting "macbook" bearer token must be rejected.
+    let mismatched_client = AimClient::from_config(&ResolvedConfig {
+        url: base_url,
+        ca_cert,
+        key_file: mac_key,
+        client_cert: Some(cert_other),
+        client_key: Some(key_other),
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    })
+    .unwrap();
+    let status_err = tokio::task::spawn_blocking(move || mismatched_client.status())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        status_err.contains("401") || status_err.contains("unauthorized"),
+        "expected unauthorized on mTLS CN mismatch, got: {status_err}"
+    );
+    handle.shutdown();
 }

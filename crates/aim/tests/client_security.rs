@@ -727,3 +727,94 @@ fn protected_paths_are_matched_case_insensitively_on_case_insensitive_platforms(
     assert!(resolve_mcp_upload_path(&policy, &shouty).is_err());
     assert!(resolve_mcp_upload_path(&policy, &key).is_err());
 }
+
+#[test]
+fn group_signed_agent_auth_v3_verifies_and_rejects_replay() {
+    let lead_key = Zeroizing::new(vec![0x5a; 48]);
+    let now_ms = 1_700_000_000_000;
+    let mut req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["group:reviewers".into()],
+        performative: Performative::Request,
+        thread: Some("thr-grp-1".into()),
+        reply_to: None,
+        body: "Review PQC patch".into(),
+        payload: Some(serde_json::json!({ "scope": "review" })),
+        idempotency_key: None,
+        expires_in_secs: Some(600),
+        lease_secs: None,
+        task_category: Some("review".into()),
+        not_before_ms: None,
+    };
+    sign_send_request(&mut req, "shared-host:codex:lead", &lead_key, now_ms).unwrap();
+    let v = req.payload.as_ref().unwrap()["_aim_auth"]["v"].as_u64();
+    assert_eq!(v, Some(3));
+
+    // Hub rewrites `to` to assigned member and records `assigned_group = Some("reviewers")`.
+    let mut delivered = sample_message("shared-host:codex:lead", &req.body);
+    delivered.msg_id = "m-group-1".into();
+    delivered.thread = "thr-grp-1".into();
+    delivered.to = vec!["workstation:agy:reviewer-1".into()];
+    delivered.assigned_group = Some("reviewers".into());
+    delivered.task_category = Some("review".into());
+    delivered.payload = req.payload.clone();
+
+    assert!(verify_message_agent_auth(
+        &delivered,
+        "shared-host:codex:lead",
+        &lead_key,
+        now_ms + 500,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .is_ok());
+
+    // Repeating check for the same delivered message id succeeds idempotently.
+    assert!(verify_message_agent_auth(
+        &delivered,
+        "shared-host:codex:lead",
+        &lead_key,
+        now_ms + 500,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .is_ok());
+
+    // Replaying the captured `_aim_auth` into a second message with a new msg_id fails closed.
+    let mut replayed = delivered;
+    replayed.msg_id = "m-group-2".into();
+    let replay_err = verify_message_agent_auth(
+        &replayed,
+        "shared-host:codex:lead",
+        &lead_key,
+        now_ms + 500,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .unwrap_err();
+    assert!(replay_err.contains("replay"), "{replay_err}");
+}
+
+#[test]
+fn client_config_monotonic_policy_floor_blocks_downgrade() {
+    let dir = TempDir::new().unwrap();
+    let ca_path = dir.path().join("ca.crt");
+    let key_path = dir.path().join("host.key");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&ca_path, "dummy-ca").unwrap();
+    aim_fs::write_private_atomic(&key_path, b"aim2_dummy_secret_key", false).unwrap();
+
+    let strict_toml = "url = \"https://aim.example.internal:11460/aim\"\nca_cert = \"ca.crt\"\nkey_file = \"host.key\"\ncrypto_policy = \"cnsa2-strict\"\n";
+    aim_fs::write_private_atomic(&cfg_path, strict_toml.as_bytes(), false).unwrap();
+    let overrides = aim::config::Overrides {
+        config_path: Some(cfg_path.clone()),
+        url: None,
+        ca_cert: None,
+        key_file: None,
+    };
+    let loaded = ResolvedConfig::load(&overrides).unwrap();
+    assert_eq!(loaded.crypto_policy, CryptoPolicy::Cnsa2Strict);
+
+    // Downgrading config.toml back to legacy-compat or pqc fails closed against crypto_policy.floor.
+    let compat_toml = "url = \"https://aim.example.internal:11460/aim\"\nca_cert = \"ca.crt\"\nkey_file = \"host.key\"\ncrypto_policy = \"legacy-compat\"\n";
+    aim_fs::write_private_atomic(&cfg_path, compat_toml.as_bytes(), true).unwrap();
+    let err = ResolvedConfig::load(&overrides).unwrap_err();
+    assert!(err.contains("monotonic floor"), "{err}");
+}

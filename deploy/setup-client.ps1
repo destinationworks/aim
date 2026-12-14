@@ -2,6 +2,9 @@ param(
     [Parameter(Mandatory = $true)][string]$CaCert,
     [Parameter(Mandatory = $true)][string]$KeyFile,
     [string]$Url = "https://aim.example.internal:11460/aim",
+    [string]$CryptoPolicy = "pqc",
+    [string]$ClientCert = "",
+    [string]$ClientKey = "",
     [string]$AimExe = ""
 )
 
@@ -19,9 +22,24 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $DestCa = Join-Path $ConfDir "ca.crt"
-$DestKey = Join-Path $ConfDir "host.key"
+$KeyName = if ($KeyFile.EndsWith(".sealed")) { "host.key.sealed" } else { "host.key" }
+$DestKey = Join-Path $ConfDir $KeyName
 Copy-Item -Force -Path $CaCert -Destination $DestCa
 Copy-Item -Force -Path $KeyFile -Destination $DestKey
+
+$InitArgs = @("init", "--force", "--url", $Url, "--ca-cert", $DestCa, "--key-file", $DestKey, "--crypto-policy", $CryptoPolicy)
+if ($ClientCert -or $ClientKey) {
+    if (-not $ClientCert -or -not $ClientKey) {
+        throw "ClientCert and ClientKey must both be specified together"
+    }
+    $DestClientCert = Join-Path $ConfDir "client.crt"
+    $DestClientKey = Join-Path $ConfDir "client.key"
+    Copy-Item -Force -Path $ClientCert -Destination $DestClientCert
+    Copy-Item -Force -Path $ClientKey -Destination $DestClientKey
+    icacls $DestClientCert /inheritance:r /grant:r "*${UserSid}:F" "*S-1-5-18:F" | Out-Null
+    icacls $DestClientKey /inheritance:r /grant:r "*${UserSid}:F" "*S-1-5-18:F" | Out-Null
+    $InitArgs += @("--client-cert", $DestClientCert, "--client-key", $DestClientKey)
+}
 
 icacls $DestCa /inheritance:r /grant:r "*${UserSid}:F" "*S-1-5-18:F" | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -53,7 +71,7 @@ if (-not $AimExe) {
     }
 }
 
-& $AimExe init --force --url $Url --ca-cert $DestCa --key-file $DestKey
+& $AimExe @InitArgs
 if ($LASTEXITCODE -ne 0) { throw "aim init failed" }
 & $AimExe health
 if ($LASTEXITCODE -ne 0) { throw "aim health failed" }

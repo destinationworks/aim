@@ -950,9 +950,32 @@ async fn put_artifact_handler(
             "X-Aim-Encoding must be br-q6".into(),
         )));
     }
+    let expected_sha384 = match headers.get("X-Aim-Sha384") {
+        Some(val) => {
+            let s = val.to_str().map_err(|_| {
+                ApiError(StoreError::BadRequest(
+                    "X-Aim-Sha384 header is not valid ASCII".into(),
+                ))
+            })?;
+            aim_proto::crypto::check_sha384(s).map_err(StoreError::BadRequest)?;
+            Some(s.to_string())
+        }
+        None => None,
+    };
     let store = state.store.clone();
     let audit_host = host.clone();
-    match blocking(move || store.put_artifact(&host, &agent, &sha256, &name, &body)).await {
+    match blocking(move || {
+        store.put_artifact_verified(
+            &host,
+            &agent,
+            &sha256,
+            expected_sha384.as_deref(),
+            &name,
+            &body,
+        )
+    })
+    .await
+    {
         Ok(info) => {
             state.audit.record_artifact_put(
                 &audit_host,
