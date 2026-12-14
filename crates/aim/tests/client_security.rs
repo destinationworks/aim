@@ -816,5 +816,8 @@ fn client_config_monotonic_policy_floor_blocks_downgrade() {
     let compat_toml = "url = \"https://aim.example.internal:11460/aim\"\nca_cert = \"ca.crt\"\nkey_file = \"host.key\"\ncrypto_policy = \"legacy-compat\"\n";
     aim_fs::write_private_atomic(&cfg_path, compat_toml.as_bytes(), true).unwrap();
     let err = ResolvedConfig::load(&overrides).unwrap_err();
-    assert!(err.contains("monotonic floor"), "{err}");
+    assert!(
+        err.contains("monotonic floor"),
+        "expected monotonic floor rejection"
+    );
 }
