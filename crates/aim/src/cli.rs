@@ -20,8 +20,9 @@ use zeroize::Zeroizing;
 
 use crate::client::{read_attachment_file, AimClient};
 use crate::config::{
-    default_config_path, default_os_caps, detect_git_context, normalize_base_url,
-    registration_git_context, ConfigFile, Overrides, ResolvedConfig,
+    default_config_path, default_os_caps, detect_git_context, enforce_client_policy_floor,
+    normalize_base_url, parse_config_toml, registration_git_context, ConfigFile, Overrides,
+    ResolvedConfig,
 };
 use crate::mcp;
 use crate::wake::{self, WakeArgs};
@@ -66,7 +67,7 @@ pub enum Command {
     /// Write AIM client config.toml and verify key_file permissions
     Init(InitArgs),
     /// Check HTTPS reachability and CA trust of the AIM hub
-    Health,
+    Health(HealthArgs),
     /// Print client build version and optionally query the AIM hub version
     Version(VersionArgs),
     /// Register or refresh this agent on the AIM hub
@@ -201,6 +202,19 @@ pub struct VersionArgs {
     /// Also query the configured AIM hub's version/health
     #[arg(long)]
     pub hub: bool,
+}
+
+#[derive(Args)]
+pub struct HealthArgs {
+    /// Override cryptographic policy: pqc, cnsa2-strict, or legacy-compat
+    #[arg(long)]
+    pub crypto_policy: Option<String>,
+    /// Optional mTLS client certificate PEM path
+    #[arg(long)]
+    pub client_cert: Option<PathBuf>,
+    /// Optional mTLS client private key PEM path
+    #[arg(long)]
+    pub client_key: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -406,44 +420,29 @@ pub fn run(cli: Cli) -> Result<i32, String> {
         key_file: cli.key_file,
     };
 
-    if matches!(cli.command, Command::Health) {
-        let cfg = ResolvedConfig::load(&overrides);
-        let res = match cfg {
-            Ok(c) => {
-                let mtls = match (&c.client_cert, &c.client_key) {
-                    (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
-                    _ => None,
-                };
-                AimClient::health_unauth_with_policy(
-                    &c.url,
-                    &c.ca_cert,
-                    mtls,
-                    c.crypto_policy,
-                    c.timeout_secs,
-                )?
-            }
-            Err(err) => {
-                let raw_url = overrides.url.clone().or_else(|| {
-                    std::env::var("AIM_URL")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
-                let ca = overrides.ca_cert.clone().or_else(|| {
-                    std::env::var("AIM_CA_CERT")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                });
-                if let (Some(u_str), Some(ca_path)) = (raw_url, ca) {
-                    let u = normalize_base_url(&u_str)?;
-                    AimClient::health_unauth(&u, &ca_path, 15)?
-                } else {
-                    return Err(err);
-                }
-            }
+    if let Command::Health(args) = cli.command {
+        let policy_override = args
+            .crypto_policy
+            .as_deref()
+            .map(CryptoPolicy::from_wire)
+            .transpose()?;
+        let health_cfg = ResolvedConfig::load_for_health(
+            &overrides,
+            policy_override,
+            args.client_cert.as_deref(),
+            args.client_key.as_deref(),
+        )?;
+        let mtls = match (&health_cfg.client_cert, &health_cfg.client_key) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            _ => None,
         };
+        let res = AimClient::health_unauth_with_policy(
+            &health_cfg.url,
+            &health_cfg.ca_cert,
+            mtls,
+            health_cfg.crypto_policy,
+            health_cfg.timeout_secs,
+        )?;
         print_json(&res, pretty)?;
         return Ok(0);
     }
@@ -483,7 +482,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
 
     match cli.command {
         Command::Init(_)
-        | Command::Health
+        | Command::Health(_)
         | Command::Version(_)
         | Command::Mcp
         | Command::Crypto { .. } => unreachable!(),
@@ -708,6 +707,21 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
     };
+    match std::fs::symlink_metadata(&cfg_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to overwrite symlink {}",
+                cfg_path.display()
+            ));
+        }
+        Ok(_) if !args.force => {
+            return Err(format!(
+                "{} already exists (pass --force to overwrite)",
+                cfg_path.display()
+            ));
+        }
+        Ok(_) | Err(_) => {}
+    }
     let url = normalize_base_url(&args.url)?;
 
     let ca_cert = std::path::absolute(&args.ca_cert).map_err(|e| {
@@ -746,16 +760,17 @@ fn run_init(config_override: Option<&Path>, args: InitArgs, pretty: bool) -> Res
         check_name("capability", c)?;
     }
 
-    let crypto_policy = match args.crypto_policy.trim().to_ascii_lowercase().as_str() {
-        "pqc" => CryptoPolicy::Pqc,
-        "cnsa2-strict" | "cnsa2" => CryptoPolicy::Cnsa2Strict,
-        "legacy-compat" | "compat" => CryptoPolicy::LegacyCompat,
-        other => {
-            return Err(format!(
-            "unsupported --crypto-policy '{other}' (expected pqc, cnsa2-strict, or legacy-compat)"
-        ))
+    let crypto_policy = CryptoPolicy::from_wire(&args.crypto_policy)?;
+    if args.force && std::fs::symlink_metadata(&cfg_path).is_ok() {
+        if let Ok(existing_bytes) = aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024) {
+            if let Ok(existing_text) = String::from_utf8(existing_bytes) {
+                if let Ok(existing_cfg) = parse_config_toml(&existing_text) {
+                    enforce_client_policy_floor(&cfg_path, existing_cfg.crypto_policy)?;
+                }
+            }
         }
-    };
+    }
+    enforce_client_policy_floor(&cfg_path, crypto_policy)?;
 
     let (client_cert, client_key) = match (&args.client_cert, &args.client_key) {
         (Some(c), Some(k)) => (

@@ -5,6 +5,8 @@ param(
     [string]$CryptoPolicy = "pqc",
     [string]$ClientCert = "",
     [string]$ClientKey = "",
+    [string]$TrustManifest = "",
+    [string]$TrustSigningPub = "",
     [string]$AimExe = ""
 )
 
@@ -26,6 +28,40 @@ $KeyName = if ($KeyFile.EndsWith(".sealed")) { "host.key.sealed" } else { "host.
 $DestKey = Join-Path $ConfDir $KeyName
 Copy-Item -Force -Path $CaCert -Destination $DestCa
 Copy-Item -Force -Path $KeyFile -Destination $DestKey
+
+$CaDir = Split-Path -Parent $CaCert
+if (-not $CaDir) { $CaDir = "." }
+$ExplicitTrustFiles = $false
+if ($TrustManifest -or $TrustSigningPub) {
+    if (-not $TrustManifest -or -not $TrustSigningPub) {
+        throw "TrustManifest and TrustSigningPub must both be specified together"
+    }
+    $ExplicitTrustFiles = $true
+} else {
+    $TrustManifest = Join-Path $CaDir "ca-trust-manifest.json"
+    $TrustSigningPub = Join-Path $CaDir "ca-trust-signing.pub.json"
+}
+
+$HasManifest = Test-Path -Path $TrustManifest -PathType Leaf
+$HasPub = Test-Path -Path $TrustSigningPub -PathType Leaf
+if ($HasManifest -and $HasPub) {
+    $DestManifest = Join-Path $ConfDir "ca-trust-manifest.json"
+    $DestPub = Join-Path $ConfDir "ca-trust-signing.pub.json"
+    Copy-Item -Force -Path $TrustManifest -Destination $DestManifest
+    Copy-Item -Force -Path $TrustSigningPub -Destination $DestPub
+    icacls $DestManifest /inheritance:r /grant:r "*${UserSid}:F" "*S-1-5-18:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed securing $DestManifest"
+    }
+    icacls $DestPub /inheritance:r /grant:r "*${UserSid}:F" "*S-1-5-18:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed securing $DestPub"
+    }
+} elseif ($ExplicitTrustFiles -or $HasManifest -or $HasPub) {
+    throw "Incomplete or missing dual-signed trust manifest companion files ($TrustManifest, $TrustSigningPub)"
+} elseif ($CryptoPolicy.Trim().ToLowerInvariant() -in @("cnsa2-strict", "cnsa2")) {
+    throw "$CryptoPolicy requires ca-trust-manifest.json and ca-trust-signing.pub.json next to $CaCert (or pass -TrustManifest and -TrustSigningPub)"
+}
 
 $InitArgs = @("init", "--force", "--url", $Url, "--ca-cert", $DestCa, "--key-file", $DestKey, "--crypto-policy", $CryptoPolicy)
 if ($ClientCert -or $ClientKey) {

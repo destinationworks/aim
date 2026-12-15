@@ -266,6 +266,28 @@ pub fn build_rustls_server_config(
         .with_protocol_versions(versions)
         .map_err(|e| format!("invalid TLS protocol configuration: {e}"))?;
 
+    let sibling_ca = cert_path.with_file_name("ca.crt");
+    let sibling_ca_present = std::fs::symlink_metadata(&sibling_ca).is_ok();
+    if sibling_ca_present && client_ca_cert.is_none_or(|p| p != sibling_ca.as_path()) {
+        crate::certs::verify_companion_trust_manifest_if_present(
+            &sibling_ca,
+            Some(cert_path),
+            policy,
+        )?;
+    } else if !sibling_ca_present && client_ca_cert.is_none() {
+        let companion_man = cert_path.with_file_name("ca-trust-manifest.json");
+        let companion_pub = cert_path.with_file_name("ca-trust-signing.pub.json");
+        if std::fs::symlink_metadata(&companion_man).is_ok()
+            || std::fs::symlink_metadata(&companion_pub).is_ok()
+        {
+            return Err(format!(
+                "dual-signed trust manifest companion files exist next to {}, but {} is missing",
+                cert_path.display(),
+                sibling_ca.display()
+            ));
+        }
+    }
+
     let builder = if let Some(client_ca_path) = client_ca_cert {
         crate::certs::verify_companion_trust_manifest_if_present(
             client_ca_path,
@@ -378,14 +400,6 @@ pub async fn serve_with_timeouts(
     )
     .await?;
     enforce_server_policy_floor(&cfg.data_dir, cfg.crypto_policy)?;
-    let sibling_ca = cfg.tls_cert.with_file_name("ca.crt");
-    if sibling_ca.exists() {
-        crate::certs::verify_companion_trust_manifest_if_present(
-            &sibling_ca,
-            Some(&cfg.tls_cert),
-            cfg.crypto_policy,
-        )?;
-    }
     let mut state = build_hub_state(&cfg)?;
     state.body_read_timeout = body_read_timeout;
 

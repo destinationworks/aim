@@ -11,6 +11,53 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{now_ms, CachedAgentMeta, HostVisibility, Store, StoreError, VISIBLE_MESSAGE_LIMIT};
 
 impl Store {
+    /// Reaps oldest offline (`live=0`, `seen_ms < now - agent_ttl_ms`) agents for
+    /// `host` once retained rows approach `max_agents_per_host`. Never evicts live
+    /// (`live=1`, `seen_ms >= cutoff`) agents or `exclude_agent`.
+    pub(super) fn reap_stale_agents_for_host(
+        &self,
+        db: &Connection,
+        host: &str,
+        now: i64,
+        exclude_agent: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let max_per_host = self.cfg.max_agents_per_host;
+        if max_per_host == 0 {
+            return Ok(0);
+        }
+        let host_count: i64 =
+            db.query_row("SELECT COUNT(*) FROM agents WHERE host=?1", [host], |r| {
+                r.get(0)
+            })?;
+        let high_water = if max_per_host <= 4 {
+            max_per_host
+        } else {
+            (max_per_host * 4 / 5).max(1)
+        };
+        if (host_count as usize) < high_water {
+            return Ok(0);
+        }
+        let target = (max_per_host * 3 / 4).min(max_per_host.saturating_sub(1));
+        let excess = (host_count as usize).saturating_sub(target);
+        if excess == 0 {
+            return Ok(0);
+        }
+        let cutoff = now.saturating_sub(self.cfg.agent_ttl_ms);
+        let deleted = db.execute(
+            "DELETE FROM agents
+             WHERE id IN (
+                 SELECT id FROM agents
+                 WHERE host=?1
+                   AND seen_ms < ?2
+                   AND (?3 IS NULL OR id != ?3)
+                 ORDER BY seen_ms ASC, id ASC
+                 LIMIT ?4
+             )",
+            params![host, cutoff, exclude_agent, excess as i64],
+        )?;
+        Ok(deleted)
+    }
+
     pub(super) fn check_agent_quota(&self, db: &Connection, agent: &str) -> Result<(), StoreError> {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1)",
@@ -19,6 +66,7 @@ impl Store {
         )?;
         if !exists {
             if let Some((host, _)) = agent.split_once(':') {
+                self.reap_stale_agents_for_host(db, host, now_ms(), Some(agent))?;
                 let host_count: i64 =
                     db.query_row("SELECT COUNT(*) FROM agents WHERE host=?1", [host], |r| {
                         r.get(0)
@@ -65,6 +113,7 @@ impl Store {
         tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
 
         let cutoff = now.saturating_sub(self.cfg.agent_ttl_ms);
+        self.reap_stale_agents_for_host(&tx, &agent_id.host, now, Some(&agent_str))?;
         self.check_agent_quota(&tx, &agent_str)?;
 
         tx.execute(
@@ -238,11 +287,18 @@ impl Store {
             .lock()
             .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut hosts = HashSet::new();
         for id in due_ids {
+            if let Some((host, _)) = id.split_once(':') {
+                hosts.insert(host.to_string());
+            }
             tx.execute(
                 "UPDATE agents SET seen_ms=?2 WHERE id=?1 AND seen_ms<=?3",
                 params![id, now, heartbeat_cutoff],
             )?;
+        }
+        for host in hosts {
+            self.reap_stale_agents_for_host(&tx, &host, now, None)?;
         }
         tx.commit()?;
         Ok(())
@@ -402,5 +458,173 @@ impl Store {
             claims,
             open_requests,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::StoreConfig;
+    use super::*;
+
+    #[test]
+    fn stale_offline_agents_are_reaped_on_register_and_heartbeat_without_evicting_live_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+        let now = now_ms();
+        let stale_seen = now.saturating_sub(store.cfg.agent_ttl_ms + 60_000);
+
+        // Simulate a long-lived host like `mac` with 359 stale offline (`live=0`) rows
+        // plus 1 currently live (`live=1`) agent vs max_agents_per_host = 256.
+        {
+            let db = store.conn.lock().unwrap();
+            for idx in 0..359 {
+                let id = format!("mac:codex:hist-{idx:04}");
+                db.execute(
+                    "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                     VALUES(?1, 'mac', 'codex', ?2, '[]', ?3, 0)",
+                    params![id, format!("hist-{idx:04}"), stale_seen + idx as i64],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                 VALUES('mac:codex:live-1', 'mac', 'codex', 'live-1', '[]', ?1, 0)",
+                [now],
+            )
+            .unwrap();
+        }
+
+        // Registration must reap stale offline rows and succeed without evicting `live-1`.
+        let reg = store
+            .register(
+                "mac",
+                RegisterRequest {
+                    agent: "codex:fresh-1".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.agent, "mac:codex:fresh-1");
+
+        let (total_mac, live_1_exists, oldest_kept): (i64, bool, i64) = {
+            let db = store.conn.lock().unwrap();
+            let total: i64 = db
+                .query_row("SELECT COUNT(*) FROM agents WHERE host='mac'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let live_1: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id='mac:codex:live-1')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let oldest: i64 = db
+                .query_row(
+                    "SELECT MIN(seen_ms) FROM agents WHERE host='mac'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (total, live_1, oldest)
+        };
+        assert!(total_mac < 256, "expected GC below 256, got {total_mac}");
+        assert!(live_1_exists, "live=1 agent must never be evicted");
+        assert!(oldest_kept >= stale_seen + 160);
+
+        // Heartbeat (`inbox` triggering `refresh_stale_agents`) also reaps stale rows when
+        // `max_agents_per_host` is approached without evicting live agents.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path(), StoreConfig::default()).unwrap();
+        let now2 = now_ms();
+        let stale2 = now2.saturating_sub(store2.cfg.agent_ttl_ms + 60_000);
+        let poller_seen = now2.saturating_sub((store2.cfg.agent_ttl_ms / 3) + 10_000);
+        {
+            let db = store2.conn.lock().unwrap();
+            for idx in 0..210 {
+                db.execute(
+                    "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                     VALUES(?1, 'mac', 'claude', ?2, '[]', ?3, 0)",
+                    params![
+                        format!("mac:claude:old-{idx:04}"),
+                        format!("old-{idx:04}"),
+                        stale2 + idx as i64
+                    ],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                 VALUES('mac:agy:poller', 'mac', 'agy', 'poller', '[]', ?1, 0)",
+                [poller_seen],
+            )
+            .unwrap();
+        }
+        store2
+            .inbox("mac", "agy:poller", Some(0), Some(10), None, false)
+            .unwrap();
+        let (after_hb_count, poller_seen_after): (i64, i64) = {
+            let db = store2.conn.lock().unwrap();
+            let c = db
+                .query_row("SELECT COUNT(*) FROM agents WHERE host='mac'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let s = db
+                .query_row(
+                    "SELECT seen_ms FROM agents WHERE id='mac:agy:poller'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (c, s)
+        };
+        assert!(
+            after_hb_count <= 192,
+            "expected heartbeat GC to reap stale rows to <= 192, got {after_hb_count}"
+        );
+        assert!(poller_seen_after >= now2);
+
+        // Full quota of live (`live=1`) agents must NEVER evict any live agent.
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::open(
+            dir3.path(),
+            StoreConfig {
+                max_agents_per_host: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for s in ["l1", "l2", "l3"] {
+            store3
+                .register(
+                    "mac",
+                    RegisterRequest {
+                        agent: format!("codex:{s}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let err = store3
+            .register(
+                "mac",
+                RegisterRequest {
+                    agent: "codex:l4".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::QuotaExceeded(_)));
+        let live_count: i64 = store3
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM agents WHERE host='mac'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(live_count, 3);
     }
 }

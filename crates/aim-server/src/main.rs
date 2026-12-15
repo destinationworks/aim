@@ -6,7 +6,7 @@ use aim_proto::names::check_name;
 use aim_server::auth::{generate_token, hash_token_sha384_hex};
 use aim_server::certs::{
     init_ca_with_alg, init_client_cert, init_server_cert_with_alg, init_trust_manifest,
-    verify_trust_manifest_files, CertAlgorithm,
+    verify_trust_manifest_files_strict, CertAlgorithm,
 };
 use aim_server::config::{KeyEntry, ServerConfig};
 use aim_server::serve_with_config_path;
@@ -147,6 +147,10 @@ struct VerifyTrustManifestArgs {
     public_bundle: PathBuf,
     #[arg(long)]
     ca_cert: PathBuf,
+    #[arg(long)]
+    server_cert: Option<PathBuf>,
+    #[arg(long)]
+    crypto_policy: Option<String>,
 }
 
 #[derive(Args)]
@@ -293,8 +297,23 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::VerifyTrustManifest(args) => {
-            let payload =
-                verify_trust_manifest_files(&args.manifest, &args.public_bundle, &args.ca_cert)?;
+            let policy = match args.crypto_policy.as_deref() {
+                Some(raw) => parse_crypto_policy(raw)?,
+                None => CryptoPolicy::Cnsa2Strict,
+            };
+            let payload = verify_trust_manifest_files_strict(
+                &args.manifest,
+                &args.public_bundle,
+                &args.ca_cert,
+                args.server_cert.as_deref(),
+                policy,
+            )?;
+            if args.server_cert.is_some() && payload.server_cert_sha384.is_none() {
+                return Err(
+                    "trust manifest does not pin server_cert_sha384 for --server-cert verification"
+                        .into(),
+                );
+            }
             println!("{}", json!({ "verified": true, "payload": payload }));
             Ok(())
         }
