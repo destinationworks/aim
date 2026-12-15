@@ -882,7 +882,7 @@ fn client_config_env_only_enforces_floor_and_defaults_safely() {
         let err = ResolvedConfig::load(&overrides).unwrap_err();
         assert!(
             err.contains("monotonic floor"),
-            "expected monotonic floor rejection for {weak}, got: {err}"
+            "expected monotonic floor rejection for {weak}"
         );
     }
 }

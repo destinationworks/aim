@@ -4717,7 +4717,7 @@ async fn cnsa2_strict_client_requires_trust_manifest_and_rejects_multi_cert_ca_b
         .expect("cnsa2-strict must fail closed when trust manifest is absent");
     assert!(
         missing_err.contains("trust manifest"),
-        "unexpected error: {missing_err}"
+        "expected missing trust manifest rejection"
     );
     assert!(AimClient::health_unauth_with_policy(
         &url,
@@ -4767,7 +4767,7 @@ async fn cnsa2_strict_client_requires_trust_manifest_and_rejects_multi_cert_ca_b
             .expect("multi-cert ca.crt with unpinned rogue CA must be rejected");
         assert!(
             multi_err.contains("trust manifest") || multi_err.contains("does not match"),
-            "unexpected multi-cert error for {}: {multi_err}",
+            "unexpected multi-cert error for {}",
             policy.as_str()
         );
         assert!(

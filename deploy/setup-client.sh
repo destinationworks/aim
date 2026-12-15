@@ -56,6 +56,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+CRYPTO_POLICY="$(printf '%s' "$CRYPTO_POLICY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+case "$CRYPTO_POLICY" in
+    pqc|cnsa2-strict|cnsa2|legacy-compat|compat) ;;
+    *)
+        echo "ERROR: unsupported crypto_policy '$CRYPTO_POLICY' (expected pqc, cnsa2-strict, or legacy-compat)" >&2
+        exit 1
+        ;;
+esac
+
 CA_DIR="$(dirname "$CA_SRC")"
 EXPLICIT_TRUST_FILES=0
 if [[ -n "$TRUST_MANIFEST_SRC" || -n "$TRUST_PUB_SRC" ]]; then
@@ -120,7 +129,7 @@ fi
     --ca-cert "$CONF_DIR/ca.crt" \
     --key-file "$KEY_DEST" \
     --crypto-policy "$CRYPTO_POLICY" \
-    "${MTLS_ARGS[@]}"
+    ${MTLS_ARGS[@]+"${MTLS_ARGS[@]}"}
 
 "$AIM_BIN" health
 "$AIM_BIN" status
