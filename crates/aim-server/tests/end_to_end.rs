@@ -5406,3 +5406,479 @@ fn verify_trust_manifest_cli_validates_server_cert_and_policy() {
         .unwrap();
     assert!(!unpinned_srv.status.success());
 }
+
+#[tokio::test]
+async fn wake_discovery_for_agy_and_claude_and_mcp_status_trust_notice() {
+    let h = start_harness().await;
+    let aim_bin = aim_binary();
+    let isolated_cfg = h.isolated_config();
+    let wks = h.client_for(&h.wks_key);
+    let win = h.client_for(&h.win_key);
+    let base_url = h.base_url.clone();
+    let ca_cert = h.ca_cert.clone();
+    let mac_key = h.mac_key.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mock_bin = compile_mock_cli(root);
+        let log_file = root.join("dispatches.jsonl");
+        let work_dir = root.join("rust-codex");
+        let conv_dir = root.join("conversations");
+        let ann_dir = root.join("annotations");
+        let claude_dir = root.join("claude-sessions");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let agy_id = "2355300a-5d9a-4ab8-829e-6b4555fdd43f";
+        let claude_id = "659d18f3-2113-4d9d-a875-5b7afb4d3125";
+        std::fs::write(conv_dir.join(format!("{agy_id}.db")), b"sqlite-stub").unwrap();
+        std::fs::write(
+            ann_dir.join(format!("{agy_id}.pbtxt")),
+            br#"title:"Interactive Agy Session""#,
+        )
+        .unwrap();
+
+        let claude_sess_file = claude_dir.join("15376.json");
+        let write_claude_sess = |status: &str| {
+            let payload = serde_json::json!({
+                "pid": std::process::id(),
+                "sessionId": claude_id,
+                "cwd": work_dir,
+                "kind": "interactive",
+                "entrypoint": "claude-desktop",
+                "status": status,
+                "name": "rust-codex P1-01",
+                "updatedAt": 1797138884249i64
+            });
+            std::fs::write(&claude_sess_file, payload.to_string()).unwrap();
+        };
+        write_claude_sess("busy");
+
+        let policy_path = root.join("wake.toml");
+        let state_path = root.join("wake-state.json");
+        let policy_toml = format!(
+            r#"
+enabled = true
+pass_env = ["AIM_WAKE_MOCK_LOG"]
+agentapi_bin = {bin:?}
+claude_bin = {bin:?}
+
+[discovery]
+enabled = true
+refresh_secs = 10
+trusted_sender_hosts = ["workstation"]
+allowed_performatives = ["REQUEST", "QUERY"]
+
+[discovery.agy]
+enabled = true
+backend = "agentapi"
+conversations_dir = {conv_dir:?}
+annotations_dir = {ann_dir:?}
+max_sessions = 8
+
+[discovery.claude]
+enabled = true
+sessions_dir = {claude_dir:?}
+max_sessions = 8
+skip_busy = true
+"#,
+            bin = mock_bin.to_string_lossy(),
+        );
+        aim_fs::write_private_atomic(&policy_path, policy_toml.as_bytes(), true).unwrap();
+
+        // 1. `aim wake --status` reports discovered_session targets.
+        let status_out = Command::new(&aim_bin)
+            .args(["wake", "--status", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .output()
+            .unwrap();
+        assert!(status_out.status.success());
+        let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        let targets = status_json["targets"].as_array().unwrap();
+        assert!(targets
+            .iter()
+            .any(|t| t["agent"] == format!("agy:{agy_id}") && t["kind"] == "discovered_session"));
+        assert!(targets.iter().any(
+            |t| t["agent"] == format!("claude:{claude_id}") && t["kind"] == "discovered_session"
+        ));
+
+        // 2. First wake run bootstraps both discovered sessions and emits stderr logs.
+        let run1 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(
+            run1.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&run1.stderr)
+        );
+        let run1_stderr = String::from_utf8_lossy(&run1.stderr);
+        assert!(run1_stderr.contains("[aim-wake] INFO: starting"));
+        assert!(run1_stderr.contains(&format!("discovered live session agy:{agy_id}")));
+        assert!(run1_stderr.contains(&format!("discovered live session claude:{claude_id}")));
+        let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+        assert_eq!(run1_json["registered"], 2);
+
+        // 3. Send direct REQUESTs to both discovered sessions; Claude is busy so only Agy wakes now.
+        wks.send(&SendRequest {
+            agent: "codex:coord".into(),
+            to: vec![format!("macbook:agy:{agy_id}")],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Wake live agy session".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: None,
+            not_before_ms: None,
+        })
+        .unwrap();
+        wks.send(&SendRequest {
+            agent: "codex:coord".into(),
+            to: vec![format!("macbook:claude:{claude_id}")],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "Wake live claude session".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: None,
+            not_before_ms: None,
+        })
+        .unwrap();
+
+        let run2 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(run2.status.success());
+        let run2_json: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+        assert_eq!(run2_json["dispatched"], 1, "run2={run2_json}");
+
+        // 4. Mark Claude idle -> next wake dispatches the queued Claude message.
+        write_claude_sess("idle");
+        let run3 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(run3.status.success());
+        let run3_json: serde_json::Value = serde_json::from_slice(&run3.stdout).unwrap();
+        assert_eq!(run3_json["dispatched"], 1, "run3={run3_json}");
+
+        let raw_log = std::fs::read_to_string(&log_file).unwrap();
+        let entries: Vec<serde_json::Value> = raw_log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["args"][0], "send-message");
+        assert_eq!(entries[0]["args"][2], agy_id);
+        assert_eq!(entries[1]["args"][0], "--resume");
+        assert_eq!(entries[1]["args"][1], claude_id);
+
+        // 5. MCP `aim_status` uses TRUSTED_PEER_NOTICE when all entries match trusted_hosts,
+        //    and flips to UNTRUSTED_NOTICE when an untrusted host registers.
+        let trusted_cfg = root.join("trusted.toml");
+        aim_fs::write_private_atomic(
+            &trusted_cfg,
+            b"trusted_hosts = [\"macbook\", \"workstation\"]\n",
+            true,
+        )
+        .unwrap();
+
+        let call_mcp_status = || {
+            let mut child = Command::new(&aim_bin)
+                .arg("mcp")
+                .env("AIM_CONFIG", &trusted_cfg)
+                .env("AIM_URL", base_url.as_str())
+                .env("AIM_CA_CERT", &ca_cert)
+                .env("AIM_KEY_FILE", &mac_key)
+                .env("AIM_AGENT", format!("agy:{agy_id}"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let stdin = child.stdin.as_mut().unwrap();
+                writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#).unwrap();
+                writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"aim_status","arguments":{{}}}}}}"#).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            stdout
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .find(|v| v["id"] == 2)
+                .unwrap()
+        };
+
+        let status_trusted = call_mcp_status();
+        let notice_trusted = status_trusted["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(notice_trusted, aim_proto::TRUSTED_PEER_NOTICE);
+        let body_trusted: serde_json::Value = serde_json::from_str(
+            status_trusted["result"]["content"][1]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body_trusted["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["trust"] == "trusted_host"));
+
+        // Register an untrusted host agent -> banner flips to UNTRUSTED_NOTICE.
+        win.register(&RegisterRequest {
+            agent: "codex:stranger".into(),
+            ..RegisterRequest::default()
+        })
+        .unwrap();
+        let status_mixed = call_mcp_status();
+        let notice_mixed = status_mixed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(notice_mixed, aim_proto::UNTRUSTED_NOTICE);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wake_multi_inbox_chunking_and_sigterm() {
+    let h = start_harness().await;
+    let aim_bin = aim_binary();
+    let isolated_cfg = h.isolated_config();
+    let wks = h.client_for(&h.wks_key);
+    let base_url = h.base_url.clone();
+    let ca_cert = h.ca_cert.clone();
+    let mac_key = h.mac_key.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mock_bin = compile_mock_cli(root);
+        let log_file = root.join("dispatches.jsonl");
+        let work_dir = root.join("work");
+        let claude_dir = root.join("claude-sessions");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let mut toml_buf = format!(
+            r#"
+enabled = true
+pass_env = ["AIM_WAKE_MOCK_LOG"]
+claude_bin = {bin:?}
+
+[discovery]
+enabled = true
+refresh_secs = 15
+trusted_sender_hosts = ["workstation"]
+allowed_performatives = ["REQUEST"]
+
+[discovery.claude]
+enabled = true
+sessions_dir = {claude_dir:?}
+max_sessions = 64
+skip_busy = false
+"#,
+            bin = mock_bin.to_string_lossy(),
+        );
+
+        let mut all_agents = Vec::new();
+        for i in 0..5 {
+            let sid = format!("static-sess-{i:02}");
+            all_agents.push(format!("macbook:claude:{sid}"));
+            toml_buf.push_str(&format!(
+                "\n[sessions.{sid}]\nenabled = true\nharness = \"claude\"\nbackend = \"claude_cli\"\ncwd = {:?}\ntrusted_sender_hosts = [\"workstation\"]\nallowed_performatives = [\"REQUEST\"]\n",
+                work_dir
+            ));
+        }
+        let pid = std::process::id();
+        for i in 0..62 {
+            let sid = format!("disc-sess-{i:02}");
+            all_agents.push(format!("macbook:claude:{sid}"));
+            let payload = serde_json::json!({
+                "pid": pid,
+                "sessionId": sid,
+                "cwd": work_dir,
+                "kind": "interactive",
+                "status": "idle",
+                "updatedAt": 1_797_000_000_000i64 + i as i64,
+            });
+            std::fs::write(claude_dir.join(format!("{i:02}.json")), payload.to_string()).unwrap();
+        }
+
+        let policy_path = root.join("wake.toml");
+        let state_path = root.join("wake-state.json");
+        aim_fs::write_private_atomic(&policy_path, toml_buf.as_bytes(), true).unwrap();
+
+        // Cycle 1: 67 targets (> MAX_MULTI_INBOX_AGENTS = 64) bootstrap across 2 multi-inbox chunks.
+        let run1 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(
+            run1.status.success(),
+            "chunked bootstrap failed: {}",
+            String::from_utf8_lossy(&run1.stderr)
+        );
+        let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+        assert_eq!(run1_json["registered"], 67, "run1={run1_json}");
+
+        // Send messages targeting both chunk 0 and chunk 1.
+        let first_agent = all_agents.first().unwrap().clone();
+        let last_agent = all_agents.last().unwrap().clone();
+        for (target_agent, body) in [
+            (first_agent.clone(), "chunk-zero-wake"),
+            (last_agent.clone(), "chunk-one-wake"),
+        ] {
+            wks.send(&SendRequest {
+                agent: "codex:coord".into(),
+                to: vec![target_agent],
+                performative: Performative::Request,
+                thread: None,
+                reply_to: None,
+                body: body.into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(300),
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+            .unwrap();
+        }
+
+        let run2 = Command::new(&aim_bin)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        assert!(run2.status.success());
+        let run2_json: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+        assert_eq!(run2_json["dispatched"], 2, "run2={run2_json}");
+
+        let raw_log = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(raw_log.lines().count(), 2);
+
+        // Verify SIGTERM triggers prompt daemon shutdown on Unix without hanging for full 25s wait.
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader};
+            let mut daemon = Command::new(&aim_bin)
+                .args(["wake", "--wait", "25", "--policy"])
+                .arg(&policy_path)
+                .arg("--state")
+                .arg(&state_path)
+                .env("AIM_CONFIG", &isolated_cfg)
+                .env("AIM_URL", base_url.as_str())
+                .env("AIM_CA_CERT", &ca_cert)
+                .env("AIM_KEY_FILE", &mac_key)
+                .env("AIM_WAKE_MOCK_LOG", &log_file)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            let pid = daemon.id();
+            let stderr = daemon.stderr.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stderr_reader = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut full = String::new();
+                let mut signalled_ready = false;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    full.push_str(&line);
+                    if !signalled_ready && line.contains("[aim-wake] INFO: starting") {
+                        signalled_ready = true;
+                        let _ = tx.send(());
+                    }
+                    line.clear();
+                }
+                full
+            });
+
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("daemon failed to emit startup log before SIGTERM");
+            std::thread::sleep(Duration::from_millis(100));
+
+            let term_started = std::time::Instant::now();
+            let ks = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(ks.success());
+            let status = daemon.wait().unwrap();
+            let stderr_full = stderr_reader.join().unwrap();
+            assert!(
+                status.success(),
+                "daemon SIGTERM failed ({status:?}): {stderr_full}"
+            );
+            assert!(
+                term_started.elapsed() < Duration::from_secs(5),
+                "SIGTERM took too long: {:?}",
+                term_started.elapsed()
+            );
+            assert!(
+                stderr_full.contains("shutdown signal received"),
+                "missing shutdown log in stderr: {stderr_full}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}

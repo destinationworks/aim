@@ -19,6 +19,13 @@ pub const MAX_HEARTBEAT_SECS: u64 = 3600;
 pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_SPAWN_TIMEOUT_SECS: u64 = 600;
 pub const MAX_DISPATCH_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_DISCOVERY_REFRESH_SECS: u64 = 30;
+pub const MIN_DISCOVERY_REFRESH_SECS: u64 = 5;
+pub const MAX_DISCOVERY_REFRESH_SECS: u64 = 3600;
+pub const DEFAULT_AGY_DISCOVERY_MAX_SESSIONS: usize = 16;
+pub const DEFAULT_AGY_DISCOVERY_MAX_AGE_SECS: u64 = 86_400;
+pub const MAX_DISCOVERY_AGE_SECS: u64 = 30 * 86_400;
+pub const DEFAULT_CLAUDE_DISCOVERY_MAX_SESSIONS: usize = 24;
 
 const FORBIDDEN_POLICY_KEYS: &[&str] = &[
     "key",
@@ -116,9 +123,226 @@ pub struct WakePolicyFile {
     #[serde(default)]
     pub trusted_agent_keys: BTreeMap<String, PathBuf>,
     #[serde(default)]
+    pub discovery: DiscoveryPolicy,
+    #[serde(default)]
     pub sessions: BTreeMap<String, SessionPolicy>,
     #[serde(default)]
     pub spawners: BTreeMap<String, SpawnerPolicy>,
+}
+
+fn default_discovery_refresh_secs() -> u64 {
+    DEFAULT_DISCOVERY_REFRESH_SECS
+}
+
+fn default_agy_discovery_max_sessions() -> usize {
+    DEFAULT_AGY_DISCOVERY_MAX_SESSIONS
+}
+
+fn default_agy_discovery_max_age_secs() -> u64 {
+    DEFAULT_AGY_DISCOVERY_MAX_AGE_SECS
+}
+
+fn default_claude_discovery_max_sessions() -> usize {
+    DEFAULT_CLAUDE_DISCOVERY_MAX_SESSIONS
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_discovery_refresh_secs")]
+    pub refresh_secs: u64,
+    #[serde(default)]
+    pub trusted_sender_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_performatives: Vec<AllowedPerformative>,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub require_group: bool,
+    #[serde(default)]
+    pub allowed_task_categories: Vec<String>,
+    #[serde(default)]
+    pub max_schedule_delay_secs: u64,
+    #[serde(default)]
+    pub ack_on_dispatch: bool,
+    #[serde(default)]
+    pub require_agent_auth: bool,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default)]
+    pub agy: AgyDiscoveryPolicy,
+    #[serde(default)]
+    pub claude: ClaudeDiscoveryPolicy,
+}
+
+impl Default for DiscoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_secs: default_discovery_refresh_secs(),
+            trusted_sender_hosts: Vec::new(),
+            allowed_performatives: Vec::new(),
+            allowed_groups: Vec::new(),
+            require_group: false,
+            allowed_task_categories: Vec::new(),
+            max_schedule_delay_secs: 0,
+            ack_on_dispatch: false,
+            require_agent_auth: false,
+            pass_env: Vec::new(),
+            agy: AgyDiscoveryPolicy::default(),
+            claude: ClaudeDiscoveryPolicy::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgyDiscoveryPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub annotations_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub conversations_dir: Option<PathBuf>,
+    #[serde(default = "default_agy_discovery_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default = "default_agy_discovery_max_age_secs")]
+    pub max_age_secs: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+}
+
+impl Default for AgyDiscoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: None,
+            annotations_dir: None,
+            conversations_dir: None,
+            max_sessions: default_agy_discovery_max_sessions(),
+            max_age_secs: default_agy_discovery_max_age_secs(),
+            model: None,
+            mode: None,
+            dangerously_skip_permissions: false,
+            timeout_secs: None,
+            pass_env: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeDiscoveryPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sessions_dir: Option<PathBuf>,
+    #[serde(default = "default_claude_discovery_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default = "default_true")]
+    pub skip_busy: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+}
+
+impl Default for ClaudeDiscoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sessions_dir: None,
+            max_sessions: default_claude_discovery_max_sessions(),
+            skip_busy: true,
+            model: None,
+            mode: None,
+            dangerously_skip_permissions: false,
+            timeout_secs: None,
+            pass_env: Vec::new(),
+        }
+    }
+}
+
+impl DiscoveryPolicy {
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.agy.enabled || self.claude.enabled)
+    }
+
+    pub fn to_agy_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
+        SessionPolicy {
+            enabled: true,
+            harness: "agy".to_string(),
+            backend: Some(self.agy.backend.unwrap_or(BackendKind::Agentapi)),
+            target_id: None,
+            cwd,
+            model: self.agy.model.clone(),
+            mode: self.agy.mode.clone(),
+            dangerously_skip_permissions: self.agy.dangerously_skip_permissions,
+            project: None,
+            trusted_sender_hosts: self.trusted_sender_hosts.clone(),
+            allowed_performatives: self.allowed_performatives.clone(),
+            allowed_groups: self.allowed_groups.clone(),
+            require_group: self.require_group,
+            allowed_task_categories: self.allowed_task_categories.clone(),
+            max_schedule_delay_secs: self.max_schedule_delay_secs,
+            ack_on_dispatch: self.ack_on_dispatch,
+            timeout_secs: self.agy.timeout_secs,
+            pass_env: merge_unique_strings(&self.pass_env, &self.agy.pass_env),
+            require_agent_auth: self.require_agent_auth,
+        }
+    }
+
+    pub fn to_claude_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
+        SessionPolicy {
+            enabled: true,
+            harness: "claude".to_string(),
+            backend: Some(BackendKind::ClaudeCli),
+            target_id: None,
+            cwd,
+            model: self.claude.model.clone(),
+            mode: self.claude.mode.clone(),
+            dangerously_skip_permissions: self.claude.dangerously_skip_permissions,
+            project: None,
+            trusted_sender_hosts: self.trusted_sender_hosts.clone(),
+            allowed_performatives: self.allowed_performatives.clone(),
+            allowed_groups: self.allowed_groups.clone(),
+            require_group: self.require_group,
+            allowed_task_categories: self.allowed_task_categories.clone(),
+            max_schedule_delay_secs: self.max_schedule_delay_secs,
+            ack_on_dispatch: self.ack_on_dispatch,
+            timeout_secs: self.claude.timeout_secs,
+            pass_env: merge_unique_strings(&self.pass_env, &self.claude.pass_env),
+            require_agent_auth: self.require_agent_auth,
+        }
+    }
+}
+
+fn merge_unique_strings(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in a.iter().chain(b.iter()) {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 fn default_wait_secs() -> u64 {
@@ -610,6 +834,102 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
                 ));
             }
         }
+    }
+
+    validate_discovery_policy(&policy.discovery)?;
+
+    Ok(())
+}
+
+fn validate_discovery_policy(disc: &DiscoveryPolicy) -> Result<(), String> {
+    if disc.refresh_secs < MIN_DISCOVERY_REFRESH_SECS
+        || disc.refresh_secs > MAX_DISCOVERY_REFRESH_SECS
+    {
+        return Err(format!(
+            "discovery.refresh_secs must be {MIN_DISCOVERY_REFRESH_SECS}-{MAX_DISCOVERY_REFRESH_SECS}"
+        ));
+    }
+    validate_pass_env_list("discovery.pass_env", &disc.pass_env)?;
+    validate_pass_env_list("discovery.agy.pass_env", &disc.agy.pass_env)?;
+    validate_pass_env_list("discovery.claude.pass_env", &disc.claude.pass_env)?;
+
+    if let Some(dir) = &disc.agy.annotations_dir {
+        validate_key_file_path("discovery.agy.annotations_dir", dir)?;
+    }
+    if let Some(dir) = &disc.agy.conversations_dir {
+        validate_key_file_path("discovery.agy.conversations_dir", dir)?;
+    }
+    if let Some(dir) = &disc.claude.sessions_dir {
+        validate_key_file_path("discovery.claude.sessions_dir", dir)?;
+    }
+
+    if disc.agy.max_sessions == 0 || disc.agy.max_sessions > MAX_SESSIONS {
+        return Err(format!(
+            "discovery.agy.max_sessions must be 1-{MAX_SESSIONS}"
+        ));
+    }
+    if disc.agy.max_age_secs == 0 || disc.agy.max_age_secs > MAX_DISCOVERY_AGE_SECS {
+        return Err(format!(
+            "discovery.agy.max_age_secs must be 1-{MAX_DISCOVERY_AGE_SECS}"
+        ));
+    }
+    if disc.claude.max_sessions == 0 || disc.claude.max_sessions > MAX_SESSIONS {
+        return Err(format!(
+            "discovery.claude.max_sessions must be 1-{MAX_SESSIONS}"
+        ));
+    }
+
+    let agy_backend = resolve_backend("agy", disc.agy.backend)?;
+    validate_common_options(
+        "discovery.agy",
+        disc.agy.model.as_deref(),
+        disc.agy.mode.as_deref(),
+        None,
+        disc.agy.dangerously_skip_permissions,
+        disc.agy.timeout_secs,
+    )?;
+    validate_backend_options(
+        "discovery.agy",
+        true,
+        agy_backend,
+        disc.agy.model.as_deref(),
+        disc.agy.mode.as_deref(),
+        None,
+        None,
+        None,
+        disc.agy.dangerously_skip_permissions,
+    )?;
+
+    validate_common_options(
+        "discovery.claude",
+        disc.claude.model.as_deref(),
+        disc.claude.mode.as_deref(),
+        None,
+        disc.claude.dangerously_skip_permissions,
+        disc.claude.timeout_secs,
+    )?;
+    validate_backend_options(
+        "discovery.claude",
+        true,
+        BackendKind::ClaudeCli,
+        disc.claude.model.as_deref(),
+        disc.claude.mode.as_deref(),
+        None,
+        None,
+        None,
+        disc.claude.dangerously_skip_permissions,
+    )?;
+
+    if disc.enabled && !disc.agy.enabled && !disc.claude.enabled {
+        return Err(
+            "discovery.enabled = true requires at least one enabled harness (discovery.agy or discovery.claude)"
+                .into(),
+        );
+    }
+
+    if disc.is_active() {
+        let base_sample = disc.to_agy_session_policy(None);
+        validate_rule("discovery", &base_sample.as_rule("discovery", None), false)?;
     }
 
     Ok(())

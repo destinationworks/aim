@@ -1,9 +1,11 @@
 pub mod config;
+pub mod discover;
 pub mod dispatch;
 pub mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +13,7 @@ use aim_proto::names::sanitize_display;
 use aim_proto::wire::{
     AckRequest, Message, MultiInboxAgentQuery, MultiInboxEntry, MultiInboxRequest, RegisterRequest,
 };
-use aim_proto::MAX_WAIT_SECS;
+use aim_proto::{MAX_MULTI_INBOX_AGENTS, MAX_WAIT_SECS};
 use clap::Args;
 use serde::Serialize;
 
@@ -22,9 +24,10 @@ use crate::config::{
 };
 
 use self::config::{
-    default_policy_path, default_state_path, evaluate_message, load_policy_file, FilterDecision,
-    SessionPolicy, SpawnerPolicy, WakePolicyFile,
+    default_policy_path, default_state_path, evaluate_message, load_policy_file, BackendKind,
+    FilterDecision, SessionPolicy, SpawnerPolicy, WakePolicyFile,
 };
+use self::discover::{discover_all, DiscoveredSession, DiscoveryCache};
 use self::dispatch::{
     build_session_command, build_spawner_command, execute_prepared, resolve_executable,
     DispatchJob, DispatchOutcome, PreparedCommand,
@@ -32,6 +35,77 @@ use self::dispatch::{
 use self::state::{DispatchStatus, WakeState};
 
 const MAX_FAILURE_LOG_BACKOFF_SECS: u64 = 16;
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub(super) fn sleep_interruptible(duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if shutdown_requested() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
+        std::thread::sleep(step);
+    }
+}
+
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    #[cfg(unix)]
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+pub(crate) fn wake_log(level: &str, msg: &str) {
+    let ts = format_utc_now();
+    let clean = sanitize_display(msg, 512);
+    eprintln!("{ts} [aim-wake] {level}: {clean}");
+}
+
+fn format_utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
 
 #[derive(Args, Clone, Debug)]
 pub struct WakeArgs {
@@ -76,12 +150,21 @@ enum TargetEntry<'a> {
         agent_id: String,
         policy: &'a SpawnerPolicy,
     },
+    Discovered {
+        id: &'a str,
+        agent_id: &'a str,
+        policy: &'a SessionPolicy,
+        note: &'a str,
+        busy: bool,
+        skip_busy: bool,
+    },
 }
 
 impl<'a> TargetEntry<'a> {
     fn agent_id(&self) -> &str {
         match self {
             Self::Session { agent_id, .. } | Self::Spawner { agent_id, .. } => agent_id,
+            Self::Discovered { agent_id, .. } => agent_id,
         }
     }
 
@@ -89,30 +172,47 @@ impl<'a> TargetEntry<'a> {
         matches!(self, Self::Spawner { .. })
     }
 
+    fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Discovered {
+                busy: true,
+                skip_busy: true,
+                ..
+            }
+        )
+    }
+
     fn cwd(&self) -> Option<&Path> {
         match self {
-            Self::Session { policy, .. } => policy.cwd.as_deref(),
+            Self::Session { policy, .. } | Self::Discovered { policy, .. } => policy.cwd.as_deref(),
             Self::Spawner { policy, .. } => Some(policy.cwd.as_path()),
         }
     }
 
     fn rule(&self, local_host: Option<&'a str>) -> config::MessageRule<'a> {
         match self {
-            Self::Session { id, policy, .. } => policy.as_rule(id, local_host),
+            Self::Session { id, policy, .. } | Self::Discovered { id, policy, .. } => {
+                policy.as_rule(id, local_host)
+            }
             Self::Spawner { id, policy, .. } => policy.as_rule(id, local_host),
         }
     }
 
     fn ack_on_dispatch(&self) -> bool {
         match self {
-            Self::Session { policy, .. } => policy.ack_on_dispatch,
+            Self::Session { policy, .. } | Self::Discovered { policy, .. } => {
+                policy.ack_on_dispatch
+            }
             Self::Spawner { policy, .. } => policy.ack_on_dispatch,
         }
     }
 
     fn require_agent_auth(&self) -> bool {
         match self {
-            Self::Session { policy, .. } => policy.require_agent_auth,
+            Self::Session { policy, .. } | Self::Discovered { policy, .. } => {
+                policy.require_agent_auth
+            }
             Self::Spawner { policy, .. } => policy.require_agent_auth,
         }
     }
@@ -124,7 +224,7 @@ impl<'a> TargetEntry<'a> {
         sender_trust: PeerTrust,
     ) -> Result<PreparedCommand, String> {
         match self {
-            Self::Session { id, policy, .. } => {
+            Self::Session { id, policy, .. } | Self::Discovered { id, policy, .. } => {
                 build_session_command(file, id, policy, msg, sender_trust)
             }
             Self::Spawner { id, policy, .. } => {
@@ -223,6 +323,32 @@ pub fn run_status(args: &WakeArgs, pretty: bool) -> Result<i32, String> {
             state.agents.get(&format!("{}:{id}", spawner.harness)),
         ));
     }
+    if policy_error.is_none() && policy.discovery.is_active() {
+        let static_ids: BTreeSet<String> = targets.iter().map(|t| t.agent.clone()).collect();
+        let agentapi_bin = if policy.discovery.agy.enabled {
+            resolve_executable(policy.agentapi_bin.as_deref(), "agentapi").ok()
+        } else {
+            None
+        };
+        let mut cache = DiscoveryCache::default();
+        for disc in discover_all(&policy.discovery, agentapi_bin.as_deref(), &mut cache) {
+            if static_ids.contains(&disc.agent_id) {
+                continue;
+            }
+            let backend = disc
+                .policy
+                .resolve_backend()
+                .map_or_else(|_| "invalid".to_string(), |b| b.as_str().to_string());
+            targets.push(build_status_view(
+                disc.agent_id.clone(),
+                "discovered_session",
+                disc.harness,
+                backend,
+                true,
+                state.agents.get(&disc.agent_id),
+            ));
+        }
+    }
 
     let view = WakeStatusView {
         policy_path: policy_path.display().to_string(),
@@ -290,9 +416,9 @@ pub fn run(
     }
 
     let targets = collect_enabled_targets(&policy)?;
-    if targets.is_empty() {
+    if targets.is_empty() && !policy.discovery.is_active() {
         return Err(format!(
-            "aim wake has no enabled sessions or spawners in {}",
+            "aim wake has no enabled sessions, spawners, or discovery harnesses in {}",
             policy_path.display()
         ));
     }
@@ -333,8 +459,31 @@ pub fn run(
 
     let (mut state, recovered_uncertain) = WakeState::load_for_run(&state_path, now_ms())?;
     if recovered_uncertain {
+        wake_log(
+            "WARN",
+            "recovered interrupted in-flight dispatch(es) from previous run as uncertain",
+        );
         state.save(&state_path)?;
     }
+    let max_cycles = if args.once { Some(1) } else { args.max_cycles };
+    if max_cycles.is_none() {
+        install_shutdown_signal_handlers();
+    } else {
+        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    }
+    wake_log(
+        "INFO",
+        &format!(
+            "starting (policy={}, state={}, static_targets={}, discovery={}, wait_secs={}, heartbeat_secs={}, dry_run={})",
+            policy_path.display(),
+            state_path.display(),
+            targets.len(),
+            policy.discovery.is_active(),
+            args.wait.unwrap_or(policy.wait_secs).min(MAX_WAIT_SECS),
+            policy.heartbeat_secs,
+            args.dry_run
+        ),
+    );
 
     let mut auth_policy = cfg.agent_auth_policy()?;
     if policy.require_trusted_agent_auth {
@@ -391,20 +540,45 @@ fn verify_target_binaries(
     let mut needed = BTreeSet::new();
     for target in targets {
         let backend = match target {
-            TargetEntry::Session { policy: p, .. } => p.resolve_backend()?,
+            TargetEntry::Session { policy: p, .. } | TargetEntry::Discovered { policy: p, .. } => {
+                p.resolve_backend()?
+            }
             TargetEntry::Spawner { policy: p, .. } => p.resolve_backend()?,
         };
-        let (prog, explicit) = match backend {
-            config::BackendKind::Agentapi => ("agentapi", policy.agentapi_bin.as_deref()),
-            config::BackendKind::AgyCli => ("agy", policy.agy_bin.as_deref()),
-            config::BackendKind::ClaudeCli => ("claude", policy.claude_bin.as_deref()),
-            config::BackendKind::CodexCli => ("codex", policy.codex_bin.as_deref()),
-        };
+        let (prog, explicit) = backend_binary(policy, backend);
         if needed.insert((prog, explicit.map(Path::to_path_buf))) {
             let _ = resolve_executable(explicit, prog)?;
         }
     }
+    if policy.discovery.is_active() {
+        if policy.discovery.agy.enabled {
+            let backend = policy
+                .discovery
+                .agy
+                .backend
+                .unwrap_or(BackendKind::Agentapi);
+            let (prog, explicit) = backend_binary(policy, backend);
+            if needed.insert((prog, explicit.map(Path::to_path_buf))) {
+                let _ = resolve_executable(explicit, prog)?;
+            }
+        }
+        if policy.discovery.claude.enabled {
+            let (prog, explicit) = backend_binary(policy, BackendKind::ClaudeCli);
+            if needed.insert((prog, explicit.map(Path::to_path_buf))) {
+                let _ = resolve_executable(explicit, prog)?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn backend_binary(policy: &WakePolicyFile, backend: BackendKind) -> (&'static str, Option<&Path>) {
+    match backend {
+        BackendKind::Agentapi => ("agentapi", policy.agentapi_bin.as_deref()),
+        BackendKind::AgyCli => ("agy", policy.agy_bin.as_deref()),
+        BackendKind::ClaudeCli => ("claude", policy.claude_bin.as_deref()),
+        BackendKind::CodexCli => ("codex", policy.codex_bin.as_deref()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,10 +601,19 @@ fn run_loop_with_state(
         ..WakeRunSummary::default()
     };
 
-    let target_map: BTreeMap<String, &TargetEntry<'_>> = targets
-        .iter()
-        .map(|t| (t.agent_id().to_string(), t))
-        .collect();
+    let static_agent_ids: BTreeSet<String> =
+        targets.iter().map(|t| t.agent_id().to_string()).collect();
+    let discovery_agentapi_bin = if policy.discovery.is_active() && policy.discovery.agy.enabled {
+        resolve_executable(policy.agentapi_bin.as_deref(), "agentapi").ok()
+    } else {
+        None
+    };
+    let mut discovery_cache = DiscoveryCache::default();
+    let mut discovered_sessions: Vec<DiscoveredSession> = Vec::new();
+    let mut known_discovered_ids: BTreeSet<String> = BTreeSet::new();
+    let mut last_discovery: Option<Instant> = None;
+    let mut fast_discovery_refresh = false;
+    let discovery_interval = Duration::from_secs(policy.discovery.refresh_secs);
 
     let (tx, rx) = mpsc::channel::<CompletionEvent>();
     let mut active_sessions = BTreeSet::<String>::new();
@@ -442,10 +625,17 @@ fn run_loop_with_state(
     let mut local_host: Option<String> = None;
 
     let max_cycles = if args.once { Some(1) } else { args.max_cycles };
+    if max_cycles.is_some() {
+        SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+    }
     let configured_wait = args.wait.unwrap_or(policy.wait_secs).min(MAX_WAIT_SECS);
     let heartbeat_interval = Duration::from_secs(policy.heartbeat_secs);
 
     loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            wake_log("INFO", "shutdown signal received; stopping poll loop");
+            break;
+        }
         if let Some(limit) = max_cycles {
             if summary.cycles >= limit {
                 break;
@@ -465,8 +655,78 @@ fn run_loop_with_state(
         );
 
         let now = Instant::now();
-        if last_heartbeat.is_none_or(|prev| now.duration_since(prev) >= heartbeat_interval) {
-            for target in targets {
+        let mut newly_discovered_ids = BTreeSet::<String>::new();
+        let effective_discovery_interval = if fast_discovery_refresh {
+            Duration::from_secs(2).min(discovery_interval)
+        } else {
+            discovery_interval
+        };
+        if policy.discovery.is_active()
+            && last_discovery
+                .is_none_or(|prev| now.duration_since(prev) >= effective_discovery_interval)
+        {
+            fast_discovery_refresh = false;
+            let fresh: Vec<DiscoveredSession> = discover_all(
+                &policy.discovery,
+                discovery_agentapi_bin.as_deref(),
+                &mut discovery_cache,
+            )
+            .into_iter()
+            .filter(|d| !static_agent_ids.contains(&d.agent_id))
+            .collect();
+            let new_ids: BTreeSet<String> = fresh.iter().map(|d| d.agent_id.clone()).collect();
+            for d in &fresh {
+                if !known_discovered_ids.contains(&d.agent_id) {
+                    newly_discovered_ids.insert(d.agent_id.clone());
+                    wake_log(
+                        "INFO",
+                        &format!(
+                            "discovered live session {} (cwd={})",
+                            d.agent_id,
+                            d.cwd
+                                .as_deref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "none".into())
+                        ),
+                    );
+                }
+            }
+            for retired in known_discovered_ids.difference(&new_ids) {
+                wake_log("INFO", &format!("retired discovered session {retired}"));
+            }
+            known_discovered_ids = new_ids;
+            discovered_sessions = fresh;
+            last_discovery = Some(Instant::now());
+        }
+
+        let mut all_targets: Vec<TargetEntry<'_>> =
+            Vec::with_capacity(targets.len() + discovered_sessions.len());
+        all_targets.extend(targets.iter().cloned());
+        for d in &discovered_sessions {
+            all_targets.push(TargetEntry::Discovered {
+                id: &d.id,
+                agent_id: &d.agent_id,
+                policy: &d.policy,
+                note: &d.note,
+                busy: d.busy,
+                skip_busy: d.skip_busy,
+            });
+        }
+        let target_map: BTreeMap<String, &TargetEntry<'_>> = all_targets
+            .iter()
+            .map(|t| (t.agent_id().to_string(), t))
+            .collect();
+
+        let do_full_heartbeat =
+            last_heartbeat.is_none_or(|prev| now.duration_since(prev) >= heartbeat_interval);
+        if do_full_heartbeat || !newly_discovered_ids.is_empty() {
+            for target in &all_targets {
+                if shutdown_requested() {
+                    break;
+                }
+                if !do_full_heartbeat && !newly_discovered_ids.contains(target.agent_id()) {
+                    continue;
+                }
                 match register_target(client, target) {
                     Ok(host) => {
                         if local_host.is_none() && !host.is_empty() {
@@ -474,24 +734,40 @@ fn run_loop_with_state(
                         }
                         summary.registered += 1;
                     }
-                    Err(e) => push_bounded_error(&mut summary.errors, e),
+                    Err(e) => {
+                        wake_log(
+                            "WARN",
+                            &format!("register {} failed: {e}", target.agent_id()),
+                        );
+                        push_bounded_error(&mut summary.errors, e);
+                    }
                 }
             }
-            last_heartbeat = Some(Instant::now());
+            if do_full_heartbeat {
+                last_heartbeat = Some(Instant::now());
+            }
         }
 
+        if shutdown_requested() {
+            wake_log("INFO", "shutdown signal received; stopping poll loop");
+            break;
+        }
         let current_ms = now_ms();
         let mut any_backpressured = false;
         let mut busy_targets = BTreeSet::<String>::new();
 
         // 1. Dispatch due scheduled wakes before fetching fresh messages.
-        for target in targets {
+        for target in &all_targets {
             let agent_id = target.agent_id().to_string();
             let mut deferred_dirty = false;
             loop {
                 if state.agent_mut(&agent_id).next_due_at(current_ms).is_some()
-                    && !target_has_capacity(target, &active_sessions, &active_spawns)
+                    && (target.is_busy()
+                        || !target_has_capacity(target, &active_sessions, &active_spawns))
                 {
+                    if target.is_busy() {
+                        fast_discovery_refresh = true;
+                    }
                     any_backpressured = true;
                     busy_targets.insert(agent_id.clone());
                     break;
@@ -552,15 +828,15 @@ fn run_loop_with_state(
         }
 
         // 2. Poll hub inboxes (batched when /v1/inbox/multi is supported).
-        let queries = build_queries(targets, state);
-        let any_uninitialized = targets.iter().any(|t| {
+        let queries = build_queries(&all_targets, state);
+        let any_uninitialized = all_targets.iter().any(|t| {
             state
                 .agents
                 .get(t.agent_id())
                 .and_then(|a| a.cursor)
                 .is_none()
         });
-        let active_due_ms = state.earliest_due_ms_for(targets.iter().map(|t| t.agent_id()));
+        let active_due_ms = state.earliest_due_ms_for(all_targets.iter().map(|t| t.agent_id()));
         if !args.once
             && !max_cycles.is_some_and(|l| summary.cycles >= l)
             && !any_uninitialized
@@ -570,7 +846,7 @@ fn run_loop_with_state(
             if let Some(due_ms) = active_due_ms {
                 let delta_ms = due_ms.saturating_sub(current_ms);
                 if delta_ms > 0 && delta_ms < 1000 {
-                    std::thread::sleep(Duration::from_millis((delta_ms as u64).clamp(25, 250)));
+                    sleep_interruptible(Duration::from_millis((delta_ms as u64).clamp(25, 250)));
                 }
             }
         }
@@ -588,24 +864,60 @@ fn run_loop_with_state(
             };
 
         let mut polled_entries = None;
-        if summary.multi_inbox_supported {
-            let multi_req = MultiInboxRequest {
-                agents: queries.clone(),
-                limit: Some(100),
-                wait_secs: cycle_wait,
+        if summary.multi_inbox_supported && !queries.is_empty() {
+            let chunks: Vec<&[MultiInboxAgentQuery]> =
+                queries.chunks(MAX_MULTI_INBOX_AGENTS).collect();
+            let multi_chunk_wait = if chunks.len() > 1 {
+                cycle_wait.map(|w| w.min(2))
+            } else {
+                cycle_wait
             };
-            match client.inbox_multi_if_supported(&multi_req) {
-                Ok(Some(res)) => {
-                    polled_entries = Some(res.inboxes);
-                    backoff_secs = 1;
+            let mut combined = Vec::with_capacity(queries.len());
+            let mut failed = false;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if shutdown_requested() {
+                    failed = true;
+                    break;
                 }
-                Ok(None) => {
-                    summary.multi_inbox_supported = false;
-                }
-                Err(err) => {
-                    push_bounded_error(&mut summary.errors, err);
+                let is_last = idx + 1 == chunks.len();
+                let chunk_wait = if is_last
+                    && !combined
+                        .iter()
+                        .any(|e: &MultiInboxEntry| !e.messages.is_empty())
+                {
+                    multi_chunk_wait
+                } else {
+                    Some(0)
+                };
+                let multi_req = MultiInboxRequest {
+                    agents: chunk.to_vec(),
+                    limit: Some(100),
+                    wait_secs: chunk_wait,
+                };
+                match client.inbox_multi_if_supported(&multi_req) {
+                    Ok(Some(res)) => combined.extend(res.inboxes),
+                    Ok(None) => {
+                        summary.multi_inbox_supported = false;
+                        failed = true;
+                        break;
+                    }
+                    Err(err) => {
+                        wake_log("WARN", &format!("multi-inbox poll failed: {err}"));
+                        push_bounded_error(&mut summary.errors, err);
+                        failed = true;
+                        break;
+                    }
                 }
             }
+            if !failed {
+                polled_entries = Some(combined);
+                backoff_secs = 1;
+            }
+        } else if queries.is_empty() {
+            if !args.once && !max_cycles.is_some_and(|l| summary.cycles >= l) {
+                sleep_interruptible(Duration::from_secs(configured_wait.clamp(1, 5)));
+            }
+            polled_entries = Some(Vec::new());
         }
 
         if polled_entries.is_none() && !summary.multi_inbox_supported {
@@ -618,6 +930,10 @@ fn run_loop_with_state(
                 cycle_wait
             };
             for (idx, q) in queries.iter().enumerate() {
+                if shutdown_requested() {
+                    all_ok = false;
+                    break;
+                }
                 let per_wait = if idx + 1 == queries.len() {
                     fallback_wait
                 } else {
@@ -715,6 +1031,9 @@ fn run_loop_with_state(
                             }
                             DispatchAttempt::Busy(_) => {
                                 // Stop advancing cursor for THIS target so the next cycle re-reads this seq.
+                                if target.is_busy() {
+                                    fast_discovery_refresh = true;
+                                }
                                 entry_backpressured = true;
                                 any_backpressured = true;
                                 break;
@@ -738,7 +1057,7 @@ fn run_loop_with_state(
                 }
             }
         } else if !max_cycles.is_some_and(|l| summary.cycles >= l) {
-            std::thread::sleep(Duration::from_secs(backoff_secs));
+            sleep_interruptible(Duration::from_secs(backoff_secs));
             backoff_secs = (backoff_secs * 2).min(MAX_FAILURE_LOG_BACKOFF_SECS);
         }
 
@@ -767,7 +1086,12 @@ fn run_loop_with_state(
                     }
                 }
             } else {
-                std::thread::sleep(Duration::from_secs(backpressure_backoff_secs));
+                let wait_secs = if fast_discovery_refresh {
+                    backpressure_backoff_secs.min(2)
+                } else {
+                    backpressure_backoff_secs
+                };
+                sleep_interruptible(Duration::from_secs(wait_secs));
                 backpressure_backoff_secs =
                     (backpressure_backoff_secs * 2).min(MAX_FAILURE_LOG_BACKOFF_SECS);
             }
@@ -777,23 +1101,53 @@ fn run_loop_with_state(
     }
 
     // Drain all remaining background dispatches started during our run before returning.
+    let shutdown_deadline = SHUTDOWN_REQUESTED
+        .load(Ordering::Relaxed)
+        .then(|| Instant::now() + SHUTDOWN_DRAIN_GRACE);
     while in_flight_count > 0 {
-        match rx.recv() {
-            Ok(done) => {
-                apply_completion(
-                    client,
-                    state,
-                    done,
-                    &mut active_sessions,
-                    &mut active_spawns,
-                    &mut in_flight_count,
-                    &mut summary,
-                );
-                if let Err(err) = state.save(state_path) {
-                    push_bounded_error(&mut summary.errors, err);
+        let done = match shutdown_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    wake_log(
+                        "WARN",
+                        &format!(
+                            "exiting on shutdown signal with {in_flight_count} in-flight dispatch(es) still running"
+                        ),
+                    );
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        wake_log(
+                            "WARN",
+                            &format!(
+                                "shutdown drain grace elapsed with {in_flight_count} in-flight dispatch(es)"
+                            ),
+                        );
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            Err(_) => break,
+            None => match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            },
+        };
+        apply_completion(
+            client,
+            state,
+            done,
+            &mut active_sessions,
+            &mut active_spawns,
+            &mut in_flight_count,
+            &mut summary,
+        );
+        if let Err(err) = state.save(state_path) {
+            wake_log("WARN", &format!("failed to save wake state: {err}"));
+            push_bounded_error(&mut summary.errors, err);
         }
     }
 
@@ -816,7 +1170,7 @@ fn target_has_capacity(
     if target.is_spawner() {
         let cap = match target {
             TargetEntry::Spawner { policy: sp, .. } => sp.max_concurrent,
-            TargetEntry::Session { .. } => 1,
+            TargetEntry::Session { .. } | TargetEntry::Discovered { .. } => 1,
         };
         active_spawns.get(key).copied().unwrap_or(0) < cap
     } else {
@@ -876,7 +1230,7 @@ fn try_dispatch_message(
         FilterDecision::DeliverNow => {}
     }
 
-    if !target_has_capacity(target, active_sessions, active_spawns) {
+    if target.is_busy() || !target_has_capacity(target, active_sessions, active_spawns) {
         return DispatchAttempt::Busy(Box::new(msg));
     }
 
@@ -942,6 +1296,13 @@ fn try_dispatch_message(
     }
     *in_flight_count += 1;
     summary.dispatched += 1;
+    wake_log(
+        "INFO",
+        &format!(
+            "dispatching seq={seq} msg_id={msg_id} sender={} to {key}",
+            msg.sender
+        ),
+    );
 
     let spawner_key = target.is_spawner().then(|| key.clone());
     let ack_on_dispatch = target.ack_on_dispatch();
@@ -1024,6 +1385,18 @@ fn apply_completion(
     match done.outcome {
         DispatchOutcome::Delivered { detail } => {
             summary.succeeded += 1;
+            wake_log(
+                "INFO",
+                &format!(
+                    "delivered seq={} to {}{}",
+                    done.seq,
+                    done.agent_id,
+                    detail
+                        .as_deref()
+                        .map(|d| format!(": {d}"))
+                        .unwrap_or_default()
+                ),
+            );
             state.agent_mut(&done.agent_id).finish_record(
                 done.seq,
                 &done.msg_id,
@@ -1035,9 +1408,13 @@ fn apply_completion(
                 if let Some(read_to) = safe_ack_watermark(state.agent_mut(&done.agent_id), done.seq)
                 {
                     if let Err(err) = client.ack(&AckRequest {
-                        agent: done.agent_id,
+                        agent: done.agent_id.clone(),
                         read_to,
                     }) {
+                        wake_log(
+                            "WARN",
+                            &format!("ack {} up to {read_to} failed: {err}", done.agent_id),
+                        );
                         push_bounded_error(&mut summary.errors, err);
                     }
                 }
@@ -1045,6 +1422,10 @@ fn apply_completion(
         }
         DispatchOutcome::Failed { spawned: _, detail } => {
             summary.failed += 1;
+            wake_log(
+                "ERROR",
+                &format!("failed seq={} on {}: {detail}", done.seq, done.agent_id),
+            );
             push_bounded_error(
                 &mut summary.errors,
                 format!("{} seq {}: {}", done.agent_id, done.seq, detail),
@@ -1081,8 +1462,15 @@ fn safe_ack_watermark(st: &state::AgentWakeState, delivered_seq: u64) -> Option<
 }
 
 fn register_target(client: &AimClient, target: &TargetEntry<'_>) -> Result<String, String> {
-    let cwd = target.cwd().unwrap_or_else(|| Path::new("."));
-    let git = registration_git_context(cwd, None);
+    let git = match target.cwd() {
+        Some(cwd) => registration_git_context(cwd, None),
+        None => crate::config::GitContext {
+            repo: None,
+            worktree: None,
+            branch: None,
+            head: None,
+        },
+    };
     let mut caps = default_os_caps();
     caps.push("wake".to_string());
     if target.is_spawner() {
@@ -1101,6 +1489,7 @@ fn register_target(client: &AimClient, target: &TargetEntry<'_>) -> Result<Strin
                 240,
             ))
         }
+        TargetEntry::Discovered { note, .. } => Some(sanitize_display(note, 240)),
     };
     client
         .register(&RegisterRequest {
@@ -1981,6 +2370,8 @@ require_group = false
             cwd: None,
             timeout_secs: 10,
             pass_env: Vec::new(),
+            inherit_agentapi_env: false,
+            retry_claude_startup: false,
         };
         match execute_prepared(&prepared) {
             DispatchOutcome::Delivered { detail } => {
@@ -2086,6 +2477,8 @@ require_group = false
             cwd: None,
             timeout_secs: 10,
             pass_env: Vec::new(),
+            inherit_agentapi_env: false,
+            retry_claude_startup: false,
         };
         assert!(matches!(
             execute_prepared(&prepared),
@@ -2100,10 +2493,230 @@ require_group = false
             cwd: None,
             timeout_secs: 10,
             pass_env: Vec::new(),
+            inherit_agentapi_env: false,
+            retry_claude_startup: false,
         };
         assert!(matches!(
             execute_prepared(&ignored_stdin),
             DispatchOutcome::Failed { spawned: true, .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_prepared_captures_tail_error_after_long_banner_and_retries_claude_loading() {
+        use super::dispatch::{
+            execute_prepared, execute_prepared_with_retry_delay, DispatchOutcome, PreparedCommand,
+        };
+        use std::time::Duration;
+
+        // 1. Long >16 KiB startup banner followed by real trailing error on stderr.
+        let banner_script = PreparedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "i=0; while [ $i -lt 400 ]; do echo \"banner line $i workdir=/tmp/long-header-padding\"; i=$((i+1)); done >&2; echo 'ERROR: Your workspace is out of credits.' >&2; exit 1".into(),
+            ],
+            stdin_data: None,
+            cwd: None,
+            timeout_secs: 10,
+            pass_env: Vec::new(),
+            inherit_agentapi_env: false,
+            retry_claude_startup: false,
+        };
+        match execute_prepared(&banner_script) {
+            DispatchOutcome::Failed {
+                spawned: true,
+                detail,
+            } => {
+                assert!(
+                    detail.contains("Your workspace is out of credits"),
+                    "expected trailing error in detail, got: {detail}"
+                );
+            }
+            other => panic!("expected Failed with tail error, got: {other:?}"),
+        }
+
+        // 2. Transient Claude org-settings cold-start failure on attempt 1 recovers on attempt 2.
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("attempts");
+        let retry_script = PreparedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "if [ ! -f '{0}' ]; then touch '{0}'; echo \"Claude Code is still loading your organization's settings. This usually takes a few seconds.\" >&2; exit 1; fi; echo 'recovered ok'",
+                    marker.display()
+                ),
+            ],
+            stdin_data: None,
+            cwd: None,
+            timeout_secs: 10,
+            pass_env: Vec::new(),
+            inherit_agentapi_env: false,
+            retry_claude_startup: true,
+        };
+        match execute_prepared_with_retry_delay(&retry_script, Duration::from_millis(20)) {
+            DispatchOutcome::Delivered { detail } => {
+                assert_eq!(detail.as_deref(), Some("recovered ok"));
+            }
+            other => panic!("expected retry to succeed, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_discovery_policy_rejects_invalid_configurations() {
+        let valid_base = r#"
+enabled = true
+[discovery]
+enabled = true
+refresh_secs = 15
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+
+[discovery.claude]
+enabled = true
+max_sessions = 5
+mode = "auto"
+"#;
+        assert!(parse_policy_toml(valid_base).is_ok());
+
+        let invalid_cases = [
+            // enabled = true without agy or claude enabled
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+"#,
+            // refresh_secs < 5
+            r#"
+enabled = true
+[discovery]
+enabled = true
+refresh_secs = 2
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.claude]
+enabled = true
+"#,
+            // refresh_secs > 3600
+            r#"
+enabled = true
+[discovery]
+enabled = true
+refresh_secs = 4000
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.claude]
+enabled = true
+"#,
+            // agy.max_sessions = 0
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.agy]
+enabled = true
+max_sessions = 0
+"#,
+            // agy.max_age_secs = 0
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.agy]
+enabled = true
+max_age_secs = 0
+"#,
+            // claude.max_sessions = 0
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.claude]
+enabled = true
+max_sessions = 0
+"#,
+            // disallowed pass_env
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+pass_env = ["LD_PRELOAD"]
+[discovery.claude]
+enabled = true
+"#,
+            // disallowed secret pass_env
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+pass_env = ["AIM_KEY_FILE"]
+[discovery.claude]
+enabled = true
+"#,
+            // agentapi backend cannot combine with mode
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.agy]
+enabled = true
+backend = "agentapi"
+mode = "auto"
+"#,
+            // agentapi backend cannot combine with dangerously_skip_permissions
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.agy]
+enabled = true
+backend = "agentapi"
+dangerously_skip_permissions = true
+"#,
+            // empty trusted_sender_hosts rejected when active
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = []
+allowed_performatives = ["REQUEST"]
+[discovery.claude]
+enabled = true
+"#,
+            // empty allowed_performatives rejected when active
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = []
+[discovery.claude]
+enabled = true
+"#,
+        ];
+        for (idx, cfg) in invalid_cases.iter().enumerate() {
+            assert!(
+                parse_policy_toml(cfg).is_err(),
+                "invalid discovery config case #{idx} unexpectedly succeeded:\n{cfg}"
+            );
+        }
     }
 }

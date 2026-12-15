@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use aim_proto::names::{check_name, is_forbidden_unicode, sanitize_display};
 use aim_proto::wire::Message;
@@ -15,10 +16,14 @@ use crate::config::PeerTrust;
 
 const MAX_BODY_CHARS: usize = 8192;
 const MAX_PAYLOAD_CHARS: usize = 4096;
-const MAX_CHILD_OUTPUT_BYTES: usize = 4096;
+const MAX_CHILD_OUTPUT_BYTES: usize = 16 * 1024;
+const HEAD_CHILD_OUTPUT_BYTES: usize = 2048;
+const TAIL_CHILD_OUTPUT_BYTES: usize = MAX_CHILD_OUTPUT_BYTES - HEAD_CHILD_OUTPUT_BYTES;
 const PIPE_DRAIN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+const TRANSIENT_STARTUP_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_TRANSIENT_STARTUP_RETRIES: u32 = 2;
 
-const SAFE_BASELINE_ENV_VARS: &[&str] = &[
+pub(super) const SAFE_BASELINE_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -90,6 +95,8 @@ pub struct PreparedCommand {
     pub cwd: Option<PathBuf>,
     pub timeout_secs: u64,
     pub pass_env: Vec<String>,
+    pub inherit_agentapi_env: bool,
+    pub retry_claude_startup: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +235,8 @@ pub fn build_session_command(
         cwd: sess.cwd.clone(),
         timeout_secs: sess.effective_timeout_secs(),
         pass_env: merge_pass_env(&policy.pass_env, &sess.pass_env),
+        inherit_agentapi_env: backend == BackendKind::Agentapi,
+        retry_claude_startup: backend == BackendKind::ClaudeCli,
     })
 }
 
@@ -375,6 +384,8 @@ pub fn build_spawner_command(
         cwd: Some(spawner.cwd.clone()),
         timeout_secs: spawner.effective_timeout_secs(),
         pass_env: merge_pass_env(&policy.pass_env, &spawner.pass_env),
+        inherit_agentapi_env: backend == BackendKind::Agentapi,
+        retry_claude_startup: backend == BackendKind::ClaudeCli,
     })
 }
 
@@ -389,6 +400,63 @@ fn merge_pass_env(global: &[String], local: &[String]) -> Vec<String> {
 }
 
 pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
+    execute_prepared_with_retry_delay(prepared, TRANSIENT_STARTUP_RETRY_DELAY)
+}
+
+pub(crate) fn execute_prepared_with_retry_delay(
+    prepared: &PreparedCommand,
+    retry_delay: Duration,
+) -> DispatchOutcome {
+    let overall_deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
+    let mut attempt = 0u32;
+    loop {
+        let now = Instant::now();
+        if now >= overall_deadline || super::shutdown_requested() {
+            return DispatchOutcome::Failed {
+                spawned: true,
+                detail: if super::shutdown_requested() {
+                    "dispatch aborted due to shutdown signal".to_string()
+                } else {
+                    format!("dispatch timed out after {}s", prepared.timeout_secs)
+                },
+            };
+        }
+        let outcome = execute_prepared_once(prepared, overall_deadline);
+        if prepared.retry_claude_startup && attempt < MAX_TRANSIENT_STARTUP_RETRIES {
+            if let Some(reason) = outcome.transient_prestart_retry_reason() {
+                let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                if remaining > retry_delay && !super::shutdown_requested() {
+                    attempt += 1;
+                    super::wake_log(
+                        "WARN",
+                        &format!("{reason}; retrying dispatch ({attempt}/{MAX_TRANSIENT_STARTUP_RETRIES})"),
+                    );
+                    if !super::sleep_interruptible(retry_delay) {
+                        return outcome;
+                    }
+                    continue;
+                }
+            }
+        }
+        return outcome;
+    }
+}
+
+impl DispatchOutcome {
+    fn transient_prestart_retry_reason(&self) -> Option<&str> {
+        let Self::Failed { detail, .. } = self else {
+            return None;
+        };
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("still loading your organization's settings") {
+            Some("claude organization settings still loading")
+        } else {
+            None
+        }
+    }
+}
+
+fn execute_prepared_once(prepared: &PreparedCommand, deadline: Instant) -> DispatchOutcome {
     let mut cmd = Command::new(&prepared.program);
     cmd.env_clear();
     for var in SAFE_BASELINE_ENV_VARS {
@@ -401,6 +469,14 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
             if let Some(val) = std::env::var_os(var) {
                 cmd.env(var, val);
             }
+        }
+    }
+    let mut csrf_secret: Option<String> = None;
+    if prepared.inherit_agentapi_env {
+        if let Some((addr, token)) = resolve_agentapi_hub_env() {
+            cmd.env("ANTIGRAVITY_LS_ADDRESS", addr);
+            cmd.env("ANTIGRAVITY_CSRF_TOKEN", &token);
+            csrf_secret = Some(token);
         }
     }
     cmd.args(&prepared.args)
@@ -449,7 +525,6 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
         (None, _) => None,
     };
 
-    let deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -463,7 +538,10 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
                             detail: sanitize_display(&stdin_err, 220),
                         };
                     }
-                    let summary = sanitize_display(stdout_buf.trim(), 200);
+                    let summary = sanitize_display(
+                        &redact_secret(stdout_buf.trim(), csrf_secret.as_deref()),
+                        200,
+                    );
                     return DispatchOutcome::Delivered {
                         detail: (!summary.is_empty()).then_some(summary),
                     };
@@ -471,12 +549,10 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
                 let code = status
                     .code()
                     .map_or_else(|| "signal".to_string(), |c| c.to_string());
-                let raw_err = if stderr_buf.trim().is_empty() {
-                    stdout_buf.trim()
-                } else {
-                    stderr_buf.trim()
-                };
-                let snippet = sanitize_display(raw_err, 220);
+                let snippet = redact_secret(
+                    &extract_error_snippet(&stderr_buf, &stdout_buf, 300),
+                    csrf_secret.as_deref(),
+                );
                 let detail = if snippet.is_empty() {
                     format!("process exited with {code}")
                 } else {
@@ -540,7 +616,7 @@ fn recv_stdin_result(rx: Option<mpsc::Receiver<Result<(), String>>>) -> Result<(
     }
 }
 
-fn terminate_process_tree(child: &mut Child) {
+pub(super) fn terminate_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -567,9 +643,16 @@ fn terminate_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn recv_bounded_output(rx: Option<mpsc::Receiver<String>>) -> String {
+pub(super) fn recv_bounded_output(rx: Option<mpsc::Receiver<String>>) -> String {
     rx.and_then(|r| r.recv_timeout(PIPE_DRAIN_JOIN_TIMEOUT).ok())
         .unwrap_or_default()
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(tok) if !tok.is_empty() && text.contains(tok) => text.replace(tok, "[REDACTED]"),
+        _ => text.to_string(),
+    }
 }
 
 pub fn resolve_executable(explicit: Option<&Path>, program_name: &str) -> Result<PathBuf, String> {
@@ -694,13 +777,15 @@ fn claude_permission_mode(mode: &str) -> Result<&'static str, String> {
     }
 }
 
-fn spawn_output_drainer<R: Read + Send + 'static>(
+pub(super) fn spawn_output_drainer<R: Read + Send + 'static>(
     pipe: Option<R>,
 ) -> Option<mpsc::Receiver<String>> {
     let mut reader = pipe?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut captured = Vec::new();
+        let mut head = Vec::new();
+        let mut tail = VecDeque::new();
+        let mut truncated = false;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
@@ -708,18 +793,242 @@ fn spawn_output_drainer<R: Read + Send + 'static>(
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
                 Ok(n) => {
-                    if captured.len() < MAX_CHILD_OUTPUT_BYTES {
-                        let take = n.min(MAX_CHILD_OUTPUT_BYTES - captured.len());
-                        captured.extend_from_slice(&buf[..take]);
+                    let chunk = &buf[..n];
+                    if !truncated {
+                        if head.len() + chunk.len() <= MAX_CHILD_OUTPUT_BYTES {
+                            head.extend_from_slice(chunk);
+                        } else {
+                            let overflow = head.split_off(HEAD_CHILD_OUTPUT_BYTES);
+                            push_rolling_tail(&mut tail, &overflow, TAIL_CHILD_OUTPUT_BYTES);
+                            push_rolling_tail(&mut tail, chunk, TAIL_CHILD_OUTPUT_BYTES);
+                            truncated = true;
+                        }
+                    } else {
+                        push_rolling_tail(&mut tail, chunk, TAIL_CHILD_OUTPUT_BYTES);
                     }
                 }
             }
         }
-        let valid_end = trim_trailing_incomplete_utf8(&captured);
-        let text = String::from_utf8_lossy(&captured[..valid_end]).into_owned();
+        let text = if !truncated {
+            let valid_end = trim_trailing_incomplete_utf8(&head);
+            String::from_utf8_lossy(&head[..valid_end]).into_owned()
+        } else {
+            let head_end = trim_trailing_incomplete_utf8(&head);
+            let tail_vec: Vec<u8> = tail.into_iter().collect();
+            let tail_start = skip_leading_utf8_continuations(&tail_vec);
+            let tail_end = tail_start + trim_trailing_incomplete_utf8(&tail_vec[tail_start..]);
+            let head_str = String::from_utf8_lossy(&head[..head_end]);
+            let tail_str = String::from_utf8_lossy(&tail_vec[tail_start..tail_end]);
+            format!("{head_str}\n...[truncated]...\n{tail_str}")
+        };
         let _ = tx.send(text);
     });
     Some(rx)
+}
+
+fn push_rolling_tail(tail: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if chunk.len() >= cap {
+        tail.clear();
+        tail.extend(&chunk[chunk.len() - cap..]);
+        return;
+    }
+    let excess = (tail.len() + chunk.len()).saturating_sub(cap);
+    for _ in 0..excess {
+        tail.pop_front();
+    }
+    tail.extend(chunk);
+}
+
+fn skip_leading_utf8_continuations(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn extract_error_snippet(stderr: &str, stdout: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let stderr_clean = flatten_clean_lines(stderr, 4096);
+    let stdout_clean = flatten_clean_lines(stdout, 4096);
+    let chosen = if !stderr_clean.is_empty() && !stdout_clean.is_empty() {
+        let lower_err = stderr_clean.to_ascii_lowercase();
+        let err_has_reason = [
+            "error", "fail", "auth", "credit", "denied", "limit", "usage",
+        ]
+        .iter()
+        .any(|kw| lower_err.contains(kw));
+        if err_has_reason {
+            stderr_clean
+        } else {
+            format!("{stderr_clean} | {stdout_clean}")
+        }
+    } else if !stderr_clean.is_empty() {
+        stderr_clean
+    } else {
+        stdout_clean
+    };
+    truncate_tail_chars(&chosen, max_chars)
+}
+
+fn flatten_clean_lines(raw: &str, limit_chars: usize) -> String {
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for line in raw.lines().rev() {
+        let clean = sanitize_display(line.trim(), limit_chars);
+        if clean.is_empty() {
+            continue;
+        }
+        let add = clean.chars().count() + usize::from(!parts.is_empty()) * 3;
+        parts.push(clean);
+        total += add;
+        if total >= limit_chars {
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join(" | ")
+}
+
+fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().skip(total - max_chars).collect();
+    }
+    let keep = max_chars - 3;
+    let tail: String = text.chars().skip(total - keep).collect();
+    format!("...{tail}")
+}
+
+pub(crate) fn resolve_agentapi_hub_env() -> Option<(String, String)> {
+    if let (Ok(addr), Ok(token)) = (
+        std::env::var("ANTIGRAVITY_LS_ADDRESS"),
+        std::env::var("ANTIGRAVITY_CSRF_TOKEN"),
+    ) {
+        let addr_trimmed = addr.trim();
+        let token_trimmed = token.trim();
+        if !token_trimmed.is_empty() && !token_trimmed.chars().any(|c| c.is_control()) {
+            if let Ok(sock) = addr_trimmed.parse::<std::net::SocketAddr>() {
+                if sock.ip().is_loopback() && sock.port() > 0 {
+                    return Some((sock.to_string(), token_trimmed.to_string()));
+                }
+            }
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let daemon_dir = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("daemon");
+    resolve_agentapi_hub_env_in_dir(&daemon_dir)
+}
+
+pub(super) fn resolve_agentapi_hub_env_in_dir(daemon_dir: &Path) -> Option<(String, String)> {
+    aim_fs::verify_dir_not_writable_by_others(daemon_dir).ok()?;
+    let entries = std::fs::read_dir(daemon_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("hub_") && name.ends_with(".json")) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 32 * 1024 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        candidates.push((mtime, path));
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in candidates {
+        let Ok(raw) = aim_fs::read_trusted_config_bytes(&path, 32 * 1024) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if !is_pid_alive(pid) {
+            continue;
+        }
+        let Some(token) = val
+            .get("csrfToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        else {
+            continue;
+        };
+        let Some(port) = ["httpPort", "httpsPort"]
+            .into_iter()
+            .filter_map(|k| val.get(k)?.as_u64())
+            .filter_map(|p| u16::try_from(p).ok())
+            .find(|&p| p > 0)
+        else {
+            continue;
+        };
+        let sock = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(150)).is_ok() {
+            return Some((format!("127.0.0.1:{port}"), token.to_string()));
+        }
+    }
+    None
+}
+
+pub(super) fn is_pid_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid_t <= 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        rc == 0
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let Ok(pid_u32) = u32::try_from(pid) else {
+            return false;
+        };
+        if pid_u32 == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_u32) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        pid > 0
+    }
 }
 
 fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> usize {
@@ -964,4 +1273,114 @@ fn sanitize_multiline(text: &str, max_chars: usize) -> String {
         out.push_str("\n...[truncated]");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_agentapi_hub_env_validates_port_fallback_pid_and_permissions() {
+        let dir = TempDir::new().unwrap();
+        let daemon_dir = dir.path().join("daemon");
+        aim_fs::ensure_private_dir(&daemon_dir).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+
+        // httpPort: 0 falls back to httpsPort when PID is alive and TCP port accepts connections.
+        let hub_path = daemon_dir.join("hub_live.json");
+        let hub_json = serde_json::json!({
+            "pid": my_pid,
+            "csrfToken": "tok_abc123",
+            "httpPort": 0,
+            "httpsPort": port,
+        });
+        aim_fs::write_private_atomic(&hub_path, hub_json.to_string().as_bytes(), true).unwrap();
+
+        let resolved = resolve_agentapi_hub_env_in_dir(&daemon_dir).unwrap();
+        assert_eq!(resolved, (format!("127.0.0.1:{port}"), "tok_abc123".into()));
+
+        // Null httpPort also falls back to httpsPort.
+        let hub_null = serde_json::json!({
+            "pid": my_pid,
+            "csrfToken": "tok_null",
+            "httpPort": serde_json::Value::Null,
+            "httpsPort": port,
+        });
+        aim_fs::write_private_atomic(&hub_path, hub_null.to_string().as_bytes(), true).unwrap();
+        assert_eq!(
+            resolve_agentapi_hub_env_in_dir(&daemon_dir).unwrap(),
+            (format!("127.0.0.1:{port}"), "tok_null".into())
+        );
+
+        // Dead / invalid PID is rejected even with listening port.
+        let hub_dead = serde_json::json!({
+            "pid": 999_999_999u64,
+            "csrfToken": "tok_dead",
+            "httpPort": port,
+        });
+        aim_fs::write_private_atomic(&hub_path, hub_dead.to_string().as_bytes(), true).unwrap();
+        assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+
+        // Group/world-writable or symlinked hub file is rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let live_hub = serde_json::json!({
+                "pid": my_pid,
+                "csrfToken": "tok_perm",
+                "httpPort": port,
+            });
+            aim_fs::write_private_atomic(&hub_path, live_hub.to_string().as_bytes(), true).unwrap();
+            std::fs::set_permissions(&hub_path, std::fs::Permissions::from_mode(0o622)).unwrap();
+            assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+            std::fs::remove_file(&hub_path).unwrap();
+
+            let target = daemon_dir.join("real.json");
+            aim_fs::write_private_atomic(&target, live_hub.to_string().as_bytes(), true).unwrap();
+            std::os::unix::fs::symlink(&target, &hub_path).unwrap();
+            assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+        }
+    }
+
+    #[test]
+    fn non_claude_commands_do_not_retry_and_secret_is_redacted() {
+        assert_eq!(
+            redact_secret("err token=sec_12345 failed", Some("sec_12345")),
+            "err token=[REDACTED] failed"
+        );
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new().unwrap();
+            let marker = dir.path().join("attempts");
+            let prepared = PreparedCommand {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "if [ ! -f '{0}' ]; then touch '{0}'; echo \"Claude Code is still loading your organization's settings.\" >&2; exit 1; fi; echo 'recovered'",
+                        marker.display()
+                    ),
+                ],
+                stdin_data: None,
+                cwd: None,
+                timeout_secs: 10,
+                pass_env: Vec::new(),
+                inherit_agentapi_env: false,
+                retry_claude_startup: false,
+            };
+            match execute_prepared_with_retry_delay(&prepared, Duration::from_millis(10)) {
+                DispatchOutcome::Failed {
+                    spawned: true,
+                    detail,
+                } => {
+                    assert!(detail.contains("still loading your organization's settings"));
+                }
+                other => panic!("non-claude command must not retry, got: {other:?}"),
+            }
+        }
+    }
 }

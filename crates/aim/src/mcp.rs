@@ -406,6 +406,22 @@ fn annotate_messages_trust(cfg: &ResolvedConfig, value: Value) -> (Option<&'stat
     annotate_messages_trust_with_auth(cfg, &AgentAuthPolicy::default(), value, now_unix_ms())
 }
 
+fn classify_peer_without_sig(
+    cfg: &ResolvedConfig,
+    auth_policy: &AgentAuthPolicy,
+    peer: &str,
+) -> PeerTrust {
+    let base = cfg.classify_sender(peer);
+    if base == PeerTrust::TrustedAgent
+        && (auth_policy.require_trusted_agent_auth
+            || auth_policy.trusted_agent_keys.contains_key(peer))
+    {
+        PeerTrust::Untrusted
+    } else {
+        base
+    }
+}
+
 pub fn annotate_messages_trust_with_auth(
     cfg: &ResolvedConfig,
     auth_policy: &AgentAuthPolicy,
@@ -430,17 +446,7 @@ pub fn annotate_messages_trust_with_auth(
                 Err(_) => msg
                     .get("sender")
                     .and_then(Value::as_str)
-                    .map(|sender| {
-                        let base = cfg.classify_sender(sender);
-                        if base == PeerTrust::TrustedAgent
-                            && (auth_policy.require_trusted_agent_auth
-                                || auth_policy.trusted_agent_keys.contains_key(sender))
-                        {
-                            PeerTrust::Untrusted
-                        } else {
-                            base
-                        }
-                    })
+                    .map(|sender| classify_peer_without_sig(cfg, auth_policy, sender))
                     .unwrap_or(PeerTrust::Untrusted),
             }
         } else {
@@ -454,6 +460,116 @@ pub fn annotate_messages_trust_with_auth(
         }
         if let Some(obj) = msg.as_object_mut() {
             obj.insert("trust".into(), Value::String(trust.as_str().into()));
+        }
+    }
+
+    let notice = if all_trusted {
+        TRUSTED_PEER_NOTICE
+    } else {
+        UNTRUSTED_NOTICE
+    };
+    (Some(notice), value)
+}
+
+/// Annotate `aim_status` entries (`agents`, `claims`, `open_requests`) with local
+/// `"trust"` metadata and gate the top-level notice on whether every entry is trusted.
+pub fn annotate_status_trust_with_auth(
+    cfg: &ResolvedConfig,
+    auth_policy: &AgentAuthPolicy,
+    value: Value,
+) -> (Option<&'static str>, Value) {
+    let mut value = strip_wire_notice(value);
+    let has_agents = value
+        .get("agents")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_claims = value
+        .get("claims")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_open_requests = value
+        .get("open_requests")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_agents && !has_claims && !has_open_requests {
+        return (None, value);
+    }
+
+    let mut all_trusted = true;
+
+    if let Some(agents) = value.get_mut("agents").and_then(Value::as_array_mut) {
+        for agent in agents.iter_mut() {
+            let trust = match agent.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    let host_matches = aim_proto::AgentId::parse_full(id).is_ok_and(|parsed| {
+                        agent
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| parsed.host == h)
+                    });
+                    if host_matches {
+                        classify_peer_without_sig(cfg, auth_policy, id)
+                    } else {
+                        PeerTrust::Untrusted
+                    }
+                }
+                None => PeerTrust::Untrusted,
+            };
+            if !trust.is_trusted() {
+                all_trusted = false;
+            }
+            if let Some(obj) = agent.as_object_mut() {
+                obj.insert("trust".into(), Value::String(trust.as_str().into()));
+            }
+        }
+    }
+
+    if let Some(claims) = value.get_mut("claims").and_then(Value::as_array_mut) {
+        for claim in claims.iter_mut() {
+            let trust = claim
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(|a| classify_peer_without_sig(cfg, auth_policy, a))
+                .unwrap_or(PeerTrust::Untrusted);
+            if !trust.is_trusted() {
+                all_trusted = false;
+            }
+            if let Some(obj) = claim.as_object_mut() {
+                obj.insert("trust".into(), Value::String(trust.as_str().into()));
+            }
+        }
+    }
+
+    if let Some(reqs) = value.get_mut("open_requests").and_then(Value::as_array_mut) {
+        for req in reqs.iter_mut() {
+            let sender_trust = req
+                .get("sender")
+                .and_then(Value::as_str)
+                .map(|s| classify_peer_without_sig(cfg, auth_policy, s))
+                .unwrap_or(PeerTrust::Untrusted);
+            let acceptor_trust = match req.get("accepted_by") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(acceptor)) => {
+                    Some(classify_peer_without_sig(cfg, auth_policy, acceptor))
+                }
+                Some(_) => Some(PeerTrust::Untrusted),
+            };
+            let entry_trust = match acceptor_trust {
+                Some(acc) if !acc.is_trusted() => PeerTrust::Untrusted,
+                _ => sender_trust,
+            };
+            if !entry_trust.is_trusted() {
+                all_trusted = false;
+            }
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("trust".into(), Value::String(entry_trust.as_str().into()));
+                if let Some(acc) = acceptor_trust {
+                    obj.insert(
+                        "accepted_by_trust".into(),
+                        Value::String(acc.as_str().into()),
+                    );
+                }
+            }
         }
     }
 
@@ -768,16 +884,8 @@ fn execute_tool(
         "aim_status" => {
             let include_stale = opt_bool(args, "include_stale")?.unwrap_or(false);
             let res = client.status_filtered(!include_stale)?;
-            let notice =
-                if res.agents.is_empty() && res.claims.is_empty() && res.open_requests.is_empty() {
-                    None
-                } else {
-                    Some(UNTRUSTED_NOTICE)
-                };
-            Ok((
-                notice,
-                strip_wire_notice(serde_json::to_value(res).map_err(|e| e.to_string())?),
-            ))
+            let val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            Ok(annotate_status_trust_with_auth(cfg, auth_policy, val))
         }
         "aim_thread" => {
             let thread = opt_str(args, "thread")?.ok_or("thread is required")?;
@@ -1246,6 +1354,180 @@ mod tests {
         );
         assert_eq!(notice, Some(UNTRUSTED_NOTICE));
         assert_eq!(out["messages"][0]["trust"], "untrusted");
+    }
+
+    #[test]
+    fn status_trust_annotations_and_notice_gating_follow_allowlist_and_auth() {
+        let mut cfg = ResolvedConfig {
+            url: url::Url::parse("https://aim.example.internal:11460/aim").unwrap(),
+            ca_cert: PathBuf::from("ca.crt"),
+            key_file: PathBuf::from("host.key"),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: aim_proto::crypto::CryptoPolicy::default(),
+            default_agent: None,
+            caps: Vec::new(),
+            timeout_secs: 15,
+            trusted_hosts: vec!["mac".into(), "lubuntu".into()],
+            trusted_agents: vec!["mini-pc:claude:lead".into()],
+        };
+        let default_auth = AgentAuthPolicy::default();
+
+        // Empty status returns None notice.
+        let empty = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "host": "mac",
+            "seq_head": 10,
+            "agents": [],
+            "claims": [],
+            "open_requests": []
+        });
+        let (notice, out) = annotate_status_trust_with_auth(&cfg, &default_auth, empty);
+        assert_eq!(notice, None);
+        assert!(out.get("notice").is_none());
+
+        // All trusted entries yield TRUSTED_PEER_NOTICE and per-entry trust fields.
+        let all_trusted = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "host": "mac",
+            "seq_head": 10,
+            "agents": [
+                { "id": "mac:agy:s1", "host": "mac" },
+                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+            ],
+            "claims": [
+                { "id": 1, "agent": "lubuntu:codex:c1", "repo": "aim", "path": "src/" }
+            ],
+            "open_requests": [
+                {
+                    "seq": 5,
+                    "thread": "thr-1",
+                    "sender": "lubuntu:agy:a1",
+                    "accepted_by": "mac:agy:s1"
+                }
+            ]
+        });
+        let (notice, out) = annotate_status_trust_with_auth(&cfg, &default_auth, all_trusted);
+        assert_eq!(notice, Some(TRUSTED_PEER_NOTICE));
+        assert_eq!(out["agents"][0]["trust"], "trusted_host");
+        assert_eq!(out["agents"][1]["trust"], "trusted_agent");
+        assert_eq!(out["claims"][0]["trust"], "trusted_host");
+        assert_eq!(out["open_requests"][0]["trust"], "trusted_host");
+
+        // An untrusted acceptor in open_requests forces UNTRUSTED_NOTICE.
+        let untrusted_acceptor = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "host": "mac",
+            "seq_head": 10,
+            "agents": [{ "id": "mac:agy:s1", "host": "mac" }],
+            "claims": [],
+            "open_requests": [
+                {
+                    "seq": 5,
+                    "thread": "thr-1",
+                    "sender": "lubuntu:agy:a1",
+                    "accepted_by": "stranger:codex:x"
+                }
+            ]
+        });
+        let (notice, bad_acc_out) =
+            annotate_status_trust_with_auth(&cfg, &default_auth, untrusted_acceptor);
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(bad_acc_out["open_requests"][0]["trust"], "untrusted");
+        assert_eq!(
+            bad_acc_out["open_requests"][0]["accepted_by_trust"],
+            "untrusted"
+        );
+
+        // require_trusted_agent_auth downgrades unsigned trusted_agents while keeping trusted_hosts.
+        let strict_auth = AgentAuthPolicy {
+            require_trusted_agent_auth: true,
+            ..AgentAuthPolicy::default()
+        };
+        let status_with_agent = json!({
+            "notice": UNTRUSTED_NOTICE,
+            "host": "mac",
+            "seq_head": 10,
+            "agents": [
+                { "id": "mac:agy:s1", "host": "mac" },
+                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+            ],
+            "claims": [],
+            "open_requests": []
+        });
+        let (notice, out) = annotate_status_trust_with_auth(&cfg, &strict_auth, status_with_agent);
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(out["agents"][0]["trust"], "trusted_host");
+        assert_eq!(out["agents"][1]["trust"], "untrusted");
+
+        // Empty allowlist defaults fail-closed to untrusted.
+        cfg.trusted_hosts.clear();
+        cfg.trusted_agents.clear();
+        let (notice, out) = annotate_status_trust_with_auth(
+            &cfg,
+            &default_auth,
+            json!({
+                "notice": UNTRUSTED_NOTICE,
+                "agents": [{ "id": "mac:agy:s1", "host": "mac" }],
+                "claims": [],
+                "open_requests": []
+            }),
+        );
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(out["agents"][0]["trust"], "untrusted");
+
+        // Spoofed/missing host, missing ID/sender, malformed accepted_by, and configured
+        // agent keys (even with require_trusted_agent_auth=false) must all fail closed.
+        let mut strict_cfg = ResolvedConfig {
+            url: url::Url::parse("https://127.0.0.1:9443/aim").unwrap(),
+            ca_cert: PathBuf::from("ca.crt"),
+            key_file: PathBuf::from("host.key"),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: aim_proto::crypto::CryptoPolicy::default(),
+            default_agent: None,
+            caps: Vec::new(),
+            timeout_secs: 5,
+            trusted_hosts: vec!["mac".into()],
+            trusted_agents: vec!["mini-pc:claude:lead".into()],
+        };
+        let mut keyed_auth = AgentAuthPolicy::default();
+        keyed_auth.trusted_agent_keys.insert(
+            "mini-pc:claude:lead".into(),
+            zeroize::Zeroizing::new(vec![7u8; 32]),
+        );
+        let malformed = json!({
+            "agents": [
+                { "id": "mac:agy:s1", "host": "evil" },
+                { "id": "mac:agy:s2" },
+                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+            ],
+            "claims": [
+                { "repo": "aim" }
+            ],
+            "open_requests": [
+                { "seq": 1, "sender": "mac:agy:s1", "accepted_by": 123 },
+                { "seq": 2 }
+            ]
+        });
+        let (notice, out) = annotate_status_trust_with_auth(&strict_cfg, &keyed_auth, malformed);
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
+        assert_eq!(out["agents"][0]["trust"], "untrusted");
+        assert_eq!(out["agents"][1]["trust"], "untrusted");
+        assert_eq!(out["agents"][2]["trust"], "untrusted");
+        assert_eq!(out["claims"][0]["trust"], "untrusted");
+        assert_eq!(out["open_requests"][0]["trust"], "untrusted");
+        assert_eq!(out["open_requests"][0]["accepted_by_trust"], "untrusted");
+        assert_eq!(out["open_requests"][1]["trust"], "untrusted");
+
+        // All-empty notice remains None.
+        strict_cfg.trusted_hosts.clear();
+        let (notice, _) = annotate_status_trust_with_auth(
+            &strict_cfg,
+            &default_auth,
+            json!({ "agents": [], "claims": [], "open_requests": [] }),
+        );
+        assert_eq!(notice, None);
     }
 
     #[test]
