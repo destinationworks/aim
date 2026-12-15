@@ -342,6 +342,8 @@ pass_env = [{dangerous:?}]
             cwd: None,
             timeout_secs: 10,
             pass_env: vec!["AIM_TEST_ALLOWED_VAR".into()],
+            inherit_agentapi_env: false,
+            retry_claude_startup: false,
         };
         match execute_prepared(&cmd) {
             DispatchOutcome::Delivered { detail } => {
