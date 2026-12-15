@@ -19,6 +19,49 @@ use tempfile::TempDir;
 use url::Url;
 use zeroize::Zeroizing;
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+fn lock_and_clear_aim_env() -> (std::sync::MutexGuard<'static, ()>, EnvRestore) {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let restore = EnvRestore(vec![
+        ("AIM_URL", std::env::var_os("AIM_URL")),
+        ("AIM_CA_CERT", std::env::var_os("AIM_CA_CERT")),
+        ("AIM_KEY_FILE", std::env::var_os("AIM_KEY_FILE")),
+        ("AIM_CRYPTO_POLICY", std::env::var_os("AIM_CRYPTO_POLICY")),
+        (
+            "AIM_TEST_UNRELATED_SECRET",
+            std::env::var_os("AIM_TEST_UNRELATED_SECRET"),
+        ),
+        (
+            "AIM_TEST_ALLOWED_VAR",
+            std::env::var_os("AIM_TEST_ALLOWED_VAR"),
+        ),
+    ]);
+    for var in [
+        "AIM_URL",
+        "AIM_CA_CERT",
+        "AIM_KEY_FILE",
+        "AIM_CRYPTO_POLICY",
+        "AIM_TEST_UNRELATED_SECRET",
+        "AIM_TEST_ALLOWED_VAR",
+    ] {
+        std::env::remove_var(var);
+    }
+    (guard, restore)
+}
+
 fn sample_resolved_config(key_file: PathBuf) -> ResolvedConfig {
     ResolvedConfig {
         url: Url::parse("https://aim.example.internal:11460/aim").unwrap(),
@@ -328,6 +371,7 @@ pass_env = [{dangerous:?}]
     // 4. execute_prepared strips AIM_KEY_FILE / unrelated secrets and forwards only baseline + pass_env.
     #[cfg(unix)]
     {
+        let (_guard, _restore) = lock_and_clear_aim_env();
         std::env::set_var("AIM_KEY_FILE", "/secret/host.key");
         std::env::set_var("AIM_TEST_UNRELATED_SECRET", "top-secret-token");
         std::env::set_var("AIM_TEST_ALLOWED_VAR", "allowed-value");
@@ -354,9 +398,6 @@ pass_env = [{dangerous:?}]
                 panic!("env sanitization command failed: {detail}");
             }
         }
-        std::env::remove_var("AIM_KEY_FILE");
-        std::env::remove_var("AIM_TEST_UNRELATED_SECRET");
-        std::env::remove_var("AIM_TEST_ALLOWED_VAR");
     }
 }
 
@@ -796,6 +837,7 @@ fn group_signed_agent_auth_v3_verifies_and_rejects_replay() {
 
 #[test]
 fn client_config_monotonic_policy_floor_blocks_downgrade() {
+    let (_guard, _restore) = lock_and_clear_aim_env();
     let dir = TempDir::new().unwrap();
     let ca_path = dir.path().join("ca.crt");
     let key_path = dir.path().join("host.key");
@@ -826,26 +868,7 @@ fn client_config_monotonic_policy_floor_blocks_downgrade() {
 
 #[test]
 fn client_config_env_only_enforces_floor_and_defaults_safely() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (k, v) in self.0.drain(..) {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
-    }
-
-    let _guard = ENV_LOCK.lock().unwrap();
-    let _restore = EnvRestore(vec![
-        ("AIM_URL", std::env::var_os("AIM_URL")),
-        ("AIM_CA_CERT", std::env::var_os("AIM_CA_CERT")),
-        ("AIM_KEY_FILE", std::env::var_os("AIM_KEY_FILE")),
-        ("AIM_CRYPTO_POLICY", std::env::var_os("AIM_CRYPTO_POLICY")),
-    ]);
+    let (_guard, _restore) = lock_and_clear_aim_env();
 
     let dir = TempDir::new().unwrap();
     let ca_path = dir.path().join("ca.crt");
