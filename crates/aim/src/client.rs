@@ -535,19 +535,33 @@ fn build_https_agent(
     }
     let manifest_path = ca_cert_path.with_file_name("ca-trust-manifest.json");
     let pub_path = ca_cert_path.with_file_name("ca-trust-signing.pub.json");
-    match (manifest_path.exists(), pub_path.exists()) {
+    let has_manifest = std::fs::symlink_metadata(&manifest_path).is_ok();
+    let has_pub = std::fs::symlink_metadata(&pub_path).is_ok();
+    match (has_manifest, has_pub) {
         (true, true) => {
             let man_bytes = aim_fs::read_trusted_config_bytes(&manifest_path, 512 * 1024)?;
             let pub_bytes = aim_fs::read_trusted_config_bytes(&pub_path, 128 * 1024)?;
-            aim_proto::crypto::verify_trust_manifest_der(
-                &man_bytes,
-                &pub_bytes,
-                raw_certs[0].as_ref(),
-                None,
-                policy,
-            )?;
+            for der in &raw_certs {
+                aim_proto::crypto::verify_trust_manifest_der(
+                    &man_bytes,
+                    &pub_bytes,
+                    der.as_ref(),
+                    None,
+                    policy,
+                )?;
+            }
         }
-        (false, false) => {}
+        (false, false) => {
+            if policy.requires_cnsa2_certs() {
+                return Err(format!(
+                    "{} policy requires dual-signed trust manifest companion files ({} and {}) next to {}",
+                    policy.as_str(),
+                    manifest_path.display(),
+                    pub_path.display(),
+                    ca_cert_path.display()
+                ));
+            }
+        }
         _ => {
             return Err(format!(
                 "incomplete dual-signed trust manifest companion files next to {}",

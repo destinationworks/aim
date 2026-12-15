@@ -371,6 +371,9 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     resp
 }
 
+#[derive(Clone, Copy)]
+struct QuotaExceededAudit;
+
 async fn audit_auth_middleware(
     State(state): State<HubState>,
     req: axum::extract::Request,
@@ -389,9 +392,15 @@ async fn audit_auth_middleware(
                 .record_auth_deny(peer_ip.as_deref(), &method, "unauthorized");
         }
         StatusCode::TOO_MANY_REQUESTS => {
-            state
-                .audit
-                .record_auth_deny(peer_ip.as_deref(), &method, "rate_limited");
+            if resp.extensions().get::<QuotaExceededAudit>().is_some() {
+                state
+                    .audit
+                    .record_quota_exceeded(peer_ip.as_deref(), &method, "quota_exceeded");
+            } else {
+                state
+                    .audit
+                    .record_auth_deny(peer_ip.as_deref(), &method, "rate_limited");
+            }
         }
         _ => {}
     }
@@ -490,6 +499,7 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let is_quota = matches!(self.0, StoreError::QuotaExceeded(_));
         let (status, msg) = match self.0 {
             StoreError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             StoreError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
@@ -505,7 +515,11 @@ impl IntoResponse for ApiError {
                 )
             }
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+        if is_quota {
+            resp.extensions_mut().insert(QuotaExceededAudit);
+        }
+        resp
     }
 }
 

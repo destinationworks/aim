@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use aim_proto::crypto::{
@@ -13,6 +12,7 @@ use aim_proto::guard::find_secret;
 use aim_proto::names::{check_name, is_forbidden_unicode, valid_name};
 use aim_proto::wire::{Message, SendRequest};
 use aim_proto::AgentId;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -432,6 +432,16 @@ impl ResolvedConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ResolvedHealthConfig {
+    pub url: Url,
+    pub ca_cert: PathBuf,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    pub crypto_policy: CryptoPolicy,
+    pub timeout_secs: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
     pub config_path: Option<PathBuf>,
@@ -703,61 +713,176 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-impl ResolvedConfig {
-    pub fn load(overrides: &Overrides) -> Result<Self, String> {
-        let cfg_path = match &overrides.config_path {
-            Some(p) => p.clone(),
-            None => default_config_path()?,
-        };
-        let cfg_dir = cfg_path.parent().map(Path::to_path_buf);
+type LoadedConfigParts = (
+    PathBuf,
+    Option<PathBuf>,
+    Option<ConfigFile>,
+    ArtifactPathConfig,
+    AgentAuthConfig,
+);
 
-        let (file_cfg, artifact_cfg, auth_cfg) = match std::fs::symlink_metadata(&cfg_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("refusing symlinked config {}", cfg_path.display()));
-                }
-                let bytes = aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024)?;
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| format!("{} is not valid UTF-8", cfg_path.display()))?;
-                let (cfg, art, auth) = parse_config_toml_full(&text)?;
-                (Some(cfg), art, auth)
+fn load_config_parts(overrides: &Overrides) -> Result<LoadedConfigParts, String> {
+    let cfg_path = match &overrides.config_path {
+        Some(p) => p.clone(),
+        None => default_config_path()?,
+    };
+    let cfg_dir = cfg_path.parent().map(Path::to_path_buf);
+
+    let (file_cfg, artifact_cfg, auth_cfg) = match std::fs::symlink_metadata(&cfg_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked config {}", cfg_path.display()));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                None,
-                ArtifactPathConfig::default(),
-                AgentAuthConfig::default(),
-            ),
-            Err(e) => return Err(format!("cannot read {}: {e}", cfg_path.display())),
-        };
+            let bytes = aim_fs::read_trusted_config_bytes(&cfg_path, 64 * 1024)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("{} is not valid UTF-8", cfg_path.display()))?;
+            let (cfg, art, auth) = parse_config_toml_full(&text)?;
+            (Some(cfg), art, auth)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            None,
+            ArtifactPathConfig::default(),
+            AgentAuthConfig::default(),
+        ),
+        Err(e) => return Err(format!("cannot read {}: {e}", cfg_path.display())),
+    };
 
-        let env_url = non_empty_env("AIM_URL");
-        let env_ca = non_empty_env("AIM_CA_CERT").map(PathBuf::from);
+    Ok((cfg_path, cfg_dir, file_cfg, artifact_cfg, auth_cfg))
+}
+
+fn resolve_url_and_ca(
+    overrides: &Overrides,
+    cfg_path: &Path,
+    cfg_dir: Option<&Path>,
+    file_cfg: Option<&ConfigFile>,
+) -> Result<(Url, PathBuf), String> {
+    let env_url = non_empty_env("AIM_URL");
+    let env_ca = non_empty_env("AIM_CA_CERT").map(PathBuf::from);
+
+    let raw_url = overrides
+        .url
+        .clone()
+        .or(env_url)
+        .or_else(|| file_cfg.and_then(|c| c.url.clone()))
+        .ok_or_else(|| {
+            format!(
+                "AIM URL is not configured; run `aim init --url https://aim.example.internal:11460/aim --ca-cert ... --key-file ...` or create {}",
+                cfg_path.display()
+            )
+        })?;
+    let url = normalize_base_url(&raw_url)?;
+
+    let ca_cert = overrides
+        .ca_cert
+        .clone()
+        .or(env_ca)
+        .or_else(|| {
+            file_cfg
+                .and_then(|c| c.ca_cert.clone())
+                .map(|p| resolve_rel(cfg_dir, p))
+        })
+        .ok_or("AIM ca_cert is not configured (set ca_cert in config.toml or AIM_CA_CERT)")?;
+
+    Ok((url, ca_cert))
+}
+
+fn resolve_mtls_paths(
+    cfg_dir: Option<&Path>,
+    file_cfg: Option<&ConfigFile>,
+    cli_cert: Option<&Path>,
+    cli_key: Option<&Path>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+    let env_cert = non_empty_env("AIM_CLIENT_CERT").map(PathBuf::from);
+    let env_key = non_empty_env("AIM_CLIENT_KEY").map(PathBuf::from);
+    let client_cert = cli_cert.map(Path::to_path_buf).or(env_cert).or_else(|| {
+        file_cfg
+            .and_then(|c| c.client_cert.clone())
+            .map(|p| resolve_rel(cfg_dir, p))
+    });
+    let client_key = cli_key.map(Path::to_path_buf).or(env_key).or_else(|| {
+        file_cfg
+            .and_then(|c| c.client_key.clone())
+            .map(|p| resolve_rel(cfg_dir, p))
+    });
+    if client_cert.is_some() != client_key.is_some() {
+        return Err("client_cert and client_key must both be configured together for mTLS".into());
+    }
+    Ok((client_cert, client_key))
+}
+
+fn resolve_effective_policy(
+    cfg_path: &Path,
+    file_cfg: Option<&ConfigFile>,
+    explicit_override: Option<CryptoPolicy>,
+) -> Result<CryptoPolicy, String> {
+    let env_policy = non_empty_env("AIM_CRYPTO_POLICY")
+        .map(|raw| CryptoPolicy::from_wire(&raw))
+        .transpose()?;
+    let requested = explicit_override.or(env_policy);
+    let persisted_floor = read_client_policy_floor(cfg_path)?;
+
+    let effective = match file_cfg {
+        Some(cfg) => match requested {
+            Some(policy) if policy.rank() < cfg.crypto_policy.rank() => {
+                return Err(format!(
+                    "refusing crypto_policy '{}' below configured config.toml policy '{}'",
+                    policy.as_str(),
+                    cfg.crypto_policy.as_str()
+                ));
+            }
+            Some(policy) => policy,
+            None => cfg.crypto_policy,
+        },
+        None => match requested {
+            Some(policy) => policy,
+            None => match persisted_floor {
+                Some(floor) if floor.rank() >= CryptoPolicy::Pqc.rank() => floor,
+                _ => CryptoPolicy::Pqc,
+            },
+        },
+    };
+    enforce_client_policy_floor(cfg_path, effective)?;
+    Ok(effective)
+}
+
+impl ResolvedConfig {
+    pub fn load_for_health(
+        overrides: &Overrides,
+        policy_override: Option<CryptoPolicy>,
+        client_cert_override: Option<&Path>,
+        client_key_override: Option<&Path>,
+    ) -> Result<ResolvedHealthConfig, String> {
+        let (cfg_path, cfg_dir, file_cfg, _, _) = load_config_parts(overrides)?;
+        let (url, ca_cert) =
+            resolve_url_and_ca(overrides, &cfg_path, cfg_dir.as_deref(), file_cfg.as_ref())?;
+        let (client_cert, client_key) = resolve_mtls_paths(
+            cfg_dir.as_deref(),
+            file_cfg.as_ref(),
+            client_cert_override,
+            client_key_override,
+        )?;
+        let crypto_policy =
+            resolve_effective_policy(&cfg_path, file_cfg.as_ref(), policy_override)?;
+        let timeout_secs = file_cfg
+            .as_ref()
+            .and_then(|c| c.timeout_secs)
+            .unwrap_or(15)
+            .clamp(2, 120);
+        Ok(ResolvedHealthConfig {
+            url,
+            ca_cert,
+            client_cert,
+            client_key,
+            crypto_policy,
+            timeout_secs,
+        })
+    }
+
+    pub fn load(overrides: &Overrides) -> Result<Self, String> {
+        let (cfg_path, cfg_dir, file_cfg, artifact_cfg, auth_cfg) = load_config_parts(overrides)?;
+        let (url, ca_cert) =
+            resolve_url_and_ca(overrides, &cfg_path, cfg_dir.as_deref(), file_cfg.as_ref())?;
         let env_key = non_empty_env("AIM_KEY_FILE").map(PathBuf::from);
-
-        let raw_url = overrides
-            .url
-            .clone()
-            .or(env_url)
-            .or_else(|| file_cfg.as_ref().and_then(|c| c.url.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "AIM URL is not configured; run `aim init --url https://aim.example.internal:11460/aim --ca-cert ... --key-file ...` or create {}",
-                    cfg_path.display()
-                )
-            })?;
-        let url = normalize_base_url(&raw_url)?;
-
-        let ca_cert = overrides
-            .ca_cert
-            .clone()
-            .or(env_ca)
-            .or_else(|| {
-                file_cfg
-                    .as_ref()
-                    .and_then(|c| c.ca_cert.clone())
-                    .map(|p| resolve_rel(cfg_dir.as_deref(), p))
-            })
-            .ok_or("AIM ca_cert is not configured (set ca_cert in config.toml or AIM_CA_CERT)")?;
 
         let key_file = overrides
             .key_file
@@ -773,46 +898,19 @@ impl ResolvedConfig {
                 "AIM key_file is not configured (set key_file in config.toml or AIM_KEY_FILE)",
             )?;
 
-        let has_config_file = file_cfg.is_some();
-        let (
-            client_cert,
-            client_key,
-            crypto_policy,
-            default_agent,
-            caps,
-            timeout_secs,
-            trusted_hosts,
-            trusted_agents,
-        ) = match file_cfg {
+        let (client_cert, client_key) =
+            resolve_mtls_paths(cfg_dir.as_deref(), file_cfg.as_ref(), None, None)?;
+        let crypto_policy = resolve_effective_policy(&cfg_path, file_cfg.as_ref(), None)?;
+        let (default_agent, caps, timeout_secs, trusted_hosts, trusted_agents) = match file_cfg {
             Some(c) => (
-                c.client_cert.map(|p| resolve_rel(cfg_dir.as_deref(), p)),
-                c.client_key.map(|p| resolve_rel(cfg_dir.as_deref(), p)),
-                c.crypto_policy,
                 c.default_agent,
                 c.caps,
                 c.timeout_secs.unwrap_or(15).clamp(2, 120),
                 c.trusted_hosts,
                 c.trusted_agents,
             ),
-            None => (
-                None,
-                None,
-                CryptoPolicy::default(),
-                None,
-                Vec::new(),
-                15,
-                Vec::new(),
-                Vec::new(),
-            ),
+            None => (None, Vec::new(), 15, Vec::new(), Vec::new()),
         };
-        if client_cert.is_some() != client_key.is_some() {
-            return Err(
-                "client_cert and client_key must both be configured together for mTLS".into(),
-            );
-        }
-        if has_config_file {
-            enforce_client_policy_floor(&cfg_path, crypto_policy)?;
-        }
 
         let resolved = Self {
             url,
@@ -940,9 +1038,9 @@ pub fn load_key_from_path(key_file: &Path) -> Result<SecretKey, String> {
     SecretKey::from_raw(raw)
 }
 
-fn enforce_client_policy_floor(cfg_path: &Path, active_policy: CryptoPolicy) -> Result<(), String> {
+pub(crate) fn read_client_policy_floor(cfg_path: &Path) -> Result<Option<CryptoPolicy>, String> {
     let floor_path = cfg_path.with_file_name("crypto_policy.floor");
-    let current_floor = match std::fs::symlink_metadata(&floor_path) {
+    match std::fs::symlink_metadata(&floor_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!(
@@ -951,11 +1049,19 @@ fn enforce_client_policy_floor(cfg_path: &Path, active_policy: CryptoPolicy) -> 
                 ));
             }
             let raw = aim_fs::read_private_string(&floor_path, 128)?;
-            Some(CryptoPolicy::from_wire(raw.trim())?)
+            Ok(Some(CryptoPolicy::from_wire(raw.trim())?))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {}: {e}", floor_path.display())),
-    };
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", floor_path.display())),
+    }
+}
+
+pub(crate) fn enforce_client_policy_floor(
+    cfg_path: &Path,
+    active_policy: CryptoPolicy,
+) -> Result<(), String> {
+    let floor_path = cfg_path.with_file_name("crypto_policy.floor");
+    let current_floor = read_client_policy_floor(cfg_path)?;
     if let Some(floor) = current_floor {
         if active_policy.rank() < floor.rank() {
             return Err(format!(
@@ -1099,7 +1205,6 @@ const AGENT_AUTH_FIELD: &str = "_aim_auth";
 /// `artifact_download_dir` is not configured.
 const DEFAULT_DOWNLOAD_DIR_NAME: &str = "aim-downloads";
 const AGENT_AUTH_DOMAIN: &[u8] = b"aim-agent-auth-v3\0";
-static AGENT_AUTH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MAX_AGENT_AUTH_REPLAY_ENTRIES: usize = 4096;
 
 #[derive(Default)]
@@ -1718,15 +1823,10 @@ fn build_agent_auth_transcript(
     buf
 }
 
-fn next_auth_nonce(ts_ms: i64) -> String {
-    let seq = AGENT_AUTH_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut h = Sha256::new();
-    h.update(b"aim-agent-nonce-v1");
-    h.update(std::process::id().to_be_bytes());
-    h.update(ts_ms.to_be_bytes());
-    h.update(seq.to_be_bytes());
-    let digest = h.finalize();
-    hex_encode(&digest[..16])
+fn next_auth_nonce() -> String {
+    let mut raw = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    hex_encode(&raw)
 }
 
 /// Signs an outgoing `SendRequest` with a per-agent HMAC-SHA384 envelope (`v: 3`) in `payload._aim_auth`.
@@ -1743,7 +1843,7 @@ pub fn sign_send_request(
             "signer_id '{signer_id}' must be canonical HOST:HARNESS:SESSION"
         ));
     }
-    let nonce = next_auth_nonce(ts_ms);
+    let nonce = next_auth_nonce();
     let payload_json = canonical_payload_without_auth(req.payload.as_ref())?;
     let transcript = build_agent_auth_transcript(
         signer_id,

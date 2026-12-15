@@ -620,6 +620,24 @@ pub fn verify_trust_manifest_files_strict(
     let pub_bytes = aim_fs::read_trusted_config_bytes(public_bundle_path, 128 * 1024)?;
     let ca_der = cert_pem_der(ca_cert_path)?;
     let srv_der = server_cert_path.map(cert_pem_der).transpose()?;
+    if active_policy.requires_cnsa2_certs() {
+        aim_proto::crypto::validate_cnsa2_certificate_der(&ca_der).map_err(|e| {
+            format!(
+                "CA certificate {} rejected by {} policy: {e}",
+                ca_cert_path.display(),
+                active_policy.as_str()
+            )
+        })?;
+        if let (Some(srv_path), Some(der)) = (server_cert_path, srv_der.as_deref()) {
+            aim_proto::crypto::validate_cnsa2_certificate_der(der).map_err(|e| {
+                format!(
+                    "server certificate {} rejected by {} policy: {e}",
+                    srv_path.display(),
+                    active_policy.as_str()
+                )
+            })?;
+        }
+    }
     verify_trust_manifest_der(
         &man_bytes,
         &pub_bytes,
@@ -636,8 +654,8 @@ pub fn verify_companion_trust_manifest_if_present(
 ) -> Result<Option<TrustManifestPayload>, String> {
     let manifest_path = ca_cert_path.with_file_name("ca-trust-manifest.json");
     let pub_path = ca_cert_path.with_file_name("ca-trust-signing.pub.json");
-    let has_man = manifest_path.exists();
-    let has_pub = pub_path.exists();
+    let has_man = std::fs::symlink_metadata(&manifest_path).is_ok();
+    let has_pub = std::fs::symlink_metadata(&pub_path).is_ok();
     match (has_man, has_pub) {
         (true, true) => verify_trust_manifest_files_strict(
             &manifest_path,

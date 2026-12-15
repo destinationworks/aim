@@ -821,3 +821,138 @@ fn client_config_monotonic_policy_floor_blocks_downgrade() {
         "expected monotonic floor rejection"
     );
 }
+
+#[test]
+fn client_config_env_only_enforces_floor_and_defaults_safely() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore(vec![
+        ("AIM_URL", std::env::var_os("AIM_URL")),
+        ("AIM_CA_CERT", std::env::var_os("AIM_CA_CERT")),
+        ("AIM_KEY_FILE", std::env::var_os("AIM_KEY_FILE")),
+        ("AIM_CRYPTO_POLICY", std::env::var_os("AIM_CRYPTO_POLICY")),
+    ]);
+
+    let dir = TempDir::new().unwrap();
+    let ca_path = dir.path().join("ca.crt");
+    let key_path = dir.path().join("host.key");
+    let missing_cfg = dir.path().join("config.toml");
+    std::fs::write(&ca_path, "dummy-ca").unwrap();
+    aim_fs::write_private_atomic(&key_path, b"aim2_dummy_secret_key", false).unwrap();
+
+    std::env::set_var("AIM_URL", "https://aim.example.internal:11460/aim");
+    std::env::set_var("AIM_CA_CERT", &ca_path);
+    std::env::set_var("AIM_KEY_FILE", &key_path);
+    std::env::remove_var("AIM_CRYPTO_POLICY");
+
+    let overrides = aim::config::Overrides {
+        config_path: Some(missing_cfg.clone()),
+        url: None,
+        ca_cert: None,
+        key_file: None,
+    };
+
+    // Without config.toml or persisted floor, env-only mode defaults safely to Pqc (not LegacyCompat).
+    let default_loaded = ResolvedConfig::load(&overrides).unwrap();
+    assert_eq!(default_loaded.crypto_policy, CryptoPolicy::Pqc);
+    let floor_path = dir.path().join("crypto_policy.floor");
+    assert_eq!(std::fs::read_to_string(&floor_path).unwrap().trim(), "pqc");
+
+    // Once floor reaches cnsa2-strict, env-only mode without AIM_CRYPTO_POLICY honors cnsa2-strict
+    // and never drops silently to LegacyCompat or Pqc.
+    aim_fs::write_private_atomic(&floor_path, b"cnsa2-strict", true).unwrap();
+    let strict_loaded = ResolvedConfig::load(&overrides).unwrap();
+    assert_eq!(strict_loaded.crypto_policy, CryptoPolicy::Cnsa2Strict);
+
+    // Explicit env downgrade below persisted floor fails closed.
+    for weak in ["legacy-compat", "pqc"] {
+        std::env::set_var("AIM_CRYPTO_POLICY", weak);
+        let err = ResolvedConfig::load(&overrides).unwrap_err();
+        assert!(
+            err.contains("monotonic floor"),
+            "expected monotonic floor rejection for {weak}"
+        );
+    }
+}
+
+#[test]
+fn agent_auth_v3_nonce_is_non_deterministic_csprng() {
+    let key = Zeroizing::new(vec![0x3c; 48]);
+    let ts_ms = 1_700_000_123_456;
+    let base_req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["workstation:agy:worker".into()],
+        performative: Performative::Announce,
+        thread: Some("thr-nonce-1".into()),
+        reply_to: None,
+        body: "Nonce randomness check".into(),
+        payload: Some(serde_json::json!({ "ok": true })),
+        idempotency_key: None,
+        expires_in_secs: None,
+        lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
+    };
+
+    let mut req1 = base_req.clone();
+    let mut req2 = base_req;
+    sign_send_request(&mut req1, "shared-host:codex:lead", &key, ts_ms).unwrap();
+    sign_send_request(&mut req2, "shared-host:codex:lead", &key, ts_ms).unwrap();
+
+    let n1 = req1.payload.as_ref().unwrap()["_aim_auth"]["nonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let n2 = req2.payload.as_ref().unwrap()["_aim_auth"]["nonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        n1, n2,
+        "repeated _aim_auth signatures at same ts_ms must use fresh CSPRNG nonces"
+    );
+    assert!(n1.len() >= 32 && n1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(n2.len() >= 32 && n2.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let mut msg1 = sample_message("shared-host:codex:lead", &req1.body);
+    msg1.msg_id = "m-nonce-1".into();
+    msg1.performative = Performative::Announce;
+    msg1.thread = "thr-nonce-1".into();
+    msg1.to = req1.to.clone();
+    msg1.payload = req1.payload;
+    verify_message_agent_auth(
+        &msg1,
+        "shared-host:codex:lead",
+        &key,
+        ts_ms + 500,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .unwrap();
+
+    let mut msg2 = sample_message("shared-host:codex:lead", &req2.body);
+    msg2.msg_id = "m-nonce-2".into();
+    msg2.performative = Performative::Announce;
+    msg2.thread = "thr-nonce-1".into();
+    msg2.to = req2.to.clone();
+    msg2.payload = req2.payload;
+    verify_message_agent_auth(
+        &msg2,
+        "shared-host:codex:lead",
+        &key,
+        ts_ms + 500,
+        DEFAULT_AGENT_AUTH_SKEW_MS,
+    )
+    .unwrap();
+}

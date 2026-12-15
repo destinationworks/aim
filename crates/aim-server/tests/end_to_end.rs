@@ -39,6 +39,10 @@ impl Drop for Harness {
 }
 
 impl Harness {
+    fn isolated_config(&self) -> PathBuf {
+        self._dir.path().join("isolated-client.toml")
+    }
+
     fn client_for(&self, key_file: &Path) -> AimClient {
         let cfg = ResolvedConfig {
             url: self.base_url.clone(),
@@ -1477,6 +1481,7 @@ async fn mcp_stdio_roundtrip_against_live_tls_hub() {
     let res = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", h.isolated_config())
             .env("AIM_URL", h.base_url.as_str())
             .env("AIM_CA_CERT", &h.ca_cert)
             .env("AIM_KEY_FILE", &h.mac_key)
@@ -1749,11 +1754,13 @@ async fn cli_inbox_ack_waits_for_successful_stdout_and_mcp_ack_is_explicit() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let client_key = h.mac_key.clone();
+    let isolated_cfg = h.isolated_config();
 
     tokio::task::spawn_blocking(move || {
         let run_cli = |agent: &str, args: &[&str], output: Option<Stdio>| {
             let mut cmd = Command::new(&aim_bin);
-            cmd.arg("--url")
+            cmd.env("AIM_CONFIG", &isolated_cfg)
+                .arg("--url")
                 .arg(&url)
                 .arg("--ca-cert")
                 .arg(&ca_cert)
@@ -1837,9 +1844,11 @@ async fn cli_inbox_ack_waits_for_successful_stdout_and_mcp_ack_is_explicit() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let client_key = h.mac_key.clone();
+    let isolated_cfg2 = h.isolated_config();
     tokio::task::spawn_blocking(move || {
         let mut child = Command::new(aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", &isolated_cfg2)
             .env("AIM_URL", url)
             .env("AIM_CA_CERT", ca_cert)
             .env("AIM_KEY_FILE", client_key)
@@ -2124,9 +2133,11 @@ async fn mcp_compact_json_single_notice_and_cli_watch_over_tls() {
     let mcp_url = h.base_url.to_string();
     let mcp_ca = h.ca_cert.clone();
     let mcp_key = h.mac_key.clone();
+    let mcp_cfg = h.isolated_config();
     let res = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", &mcp_cfg)
             .env("AIM_URL", &mcp_url)
             .env("AIM_CA_CERT", &mcp_ca)
             .env("AIM_KEY_FILE", &mcp_key)
@@ -2190,9 +2201,11 @@ async fn mcp_compact_json_single_notice_and_cli_watch_over_tls() {
     let mcp_url2 = h.base_url.to_string();
     let mcp_ca2 = h.ca_cert.clone();
     let mcp_key2 = h.mac_key.clone();
+    let mcp_cfg2 = h.isolated_config();
     let res2 = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin_msg)
             .arg("mcp")
+            .env("AIM_CONFIG", &mcp_cfg2)
             .env("AIM_URL", &mcp_url2)
             .env("AIM_CA_CERT", &mcp_ca2)
             .env("AIM_KEY_FILE", &mcp_key2)
@@ -2236,8 +2249,10 @@ async fn mcp_compact_json_single_notice_and_cli_watch_over_tls() {
     let watch_base = h.base_url.to_string();
     let watch_ca = h.ca_cert.clone();
     let watch_key = h.mac_key.clone();
+    let watch_cfg = h.isolated_config();
     let watch_task = tokio::task::spawn_blocking(move || {
         Command::new(&aim_bin2)
+            .env("AIM_CONFIG", &watch_cfg)
             .env("AIM_URL", watch_base)
             .env("AIM_CA_CERT", watch_ca)
             .env("AIM_KEY_FILE", watch_key)
@@ -2569,6 +2584,7 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
             .arg(&policy_path)
             .arg("--state")
             .arg(&state_path)
+            .env("AIM_CONFIG", &untrusted_cfg)
             .env("AIM_URL", base_url.as_str())
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -2962,8 +2978,12 @@ require_group = false
         }));
 
         // Run 5: With workstation in config.toml trusted_hosts, the wake prompt marks it trusted and omits untrusted/unsafe wording.
-        aim_fs::write_private_atomic(&trusted_cfg, b"trusted_hosts = [\"workstation\"]\n", true)
-            .unwrap();
+        aim_fs::write_private_atomic(
+            &trusted_cfg,
+            b"crypto_policy = \"pqc\"\ntrusted_hosts = [\"workstation\"]\n",
+            true,
+        )
+        .unwrap();
         wks.send(&SendRequest {
             agent: "codex:lead".into(),
             to: vec!["macbook:codex:codex-worker".into()],
@@ -3088,8 +3108,10 @@ async fn deregister_cli_mcp_and_cross_host_guard_work_end_to_end() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
+    let dereg_cfg = h.isolated_config();
     tokio::task::spawn_blocking(move || {
         let out = Command::new(&aim_bin)
+            .env("AIM_CONFIG", &dereg_cfg)
             .env("AIM_URL", &url)
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -3113,9 +3135,11 @@ async fn deregister_cli_mcp_and_cross_host_guard_work_end_to_end() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
+    let mcp_dereg_cfg = h.isolated_config();
     let mcp_out = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", &mcp_dereg_cfg)
             .env("AIM_URL", &url)
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -3194,6 +3218,7 @@ async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let wks_key = h.wks_key.clone();
+    let sender_cfg = h.isolated_config();
     let s_path = standalone_path.display().to_string();
     let t_path = text_attach_path.display().to_string();
     let b_path = bin_attach_path.display().to_string();
@@ -3202,6 +3227,7 @@ async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
     let sender_stdout = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", &sender_cfg)
             .env("AIM_URL", &url)
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &wks_key)
@@ -3274,12 +3300,14 @@ async fn mcp_artifacts_put_attach_paths_and_get_work_end_to_end() {
     let url = h.base_url.to_string();
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
+    let reader_cfg = h.isolated_config();
     let dl_bin = download_bin_name.clone();
     let dl_large = download_large_name.clone();
 
     let (text_sha, bin_sha, large_sha) = tokio::task::spawn_blocking(move || {
         let mut child = Command::new(&aim_bin)
             .arg("mcp")
+            .env("AIM_CONFIG", &reader_cfg)
             .env("AIM_URL", &url)
             .env("AIM_CA_CERT", &ca_cert)
             .env("AIM_KEY_FILE", &mac_key)
@@ -3529,6 +3557,16 @@ async fn cnsa2_strict_tls_ml_dsa_87_ml_kem_1024_mtls_and_anti_downgrade() {
     .unwrap();
     init_client_cert(
         &ca_cert, &ca_key, &cli_cert, &cli_key, "macbook", 365, false,
+    )
+    .unwrap();
+    aim_server::certs::init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "cnsa2-strict",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
+        false,
     )
     .unwrap();
 
@@ -3850,6 +3888,16 @@ async fn cnsa2_strict_rejects_classical_p256_leaf_certs_signed_by_p384_ca() {
         false,
     )
     .unwrap();
+    aim_server::certs::init_trust_manifest(
+        &ca_cert,
+        None,
+        "pqc",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
+        false,
+    )
+    .unwrap();
 
     // Sign classical P-256 server & client leaf certs using the P-384 CA.
     let ca_cert_pem = std::fs::read_to_string(&ca_cert).unwrap();
@@ -4079,12 +4127,14 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
-    let ca_cert = root.join("ca.crt");
-    let ca_key = root.join("ca.key");
-    let srv_cert = root.join("server.crt");
-    let srv_key = root.join("server.key");
-    let cli_cert = root.join("client.crt");
-    let cli_key = root.join("client.key");
+    let strict_dir = root.join("strict");
+    std::fs::create_dir_all(&strict_dir).unwrap();
+    let ca_cert = strict_dir.join("ca.crt");
+    let ca_key = strict_dir.join("ca.key");
+    let srv_cert = strict_dir.join("server.crt");
+    let srv_key = strict_dir.join("server.key");
+    let cli_cert = strict_dir.join("client.crt");
+    let cli_key = strict_dir.join("client.key");
     init_ca(&ca_cert, &ca_key, "Test ML-DSA CA", 365, false).unwrap();
     init_server_cert(
         &ca_cert,
@@ -4098,6 +4148,16 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
     .unwrap();
     init_client_cert(
         &ca_cert, &ca_key, &cli_cert, &cli_key, "macbook", 365, false,
+    )
+    .unwrap();
+    aim_server::certs::init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "cnsa2-strict",
+        &strict_dir.join("ca-trust-signing.key.json"),
+        &strict_dir.join("ca-trust-signing.pub.json"),
+        &strict_dir.join("ca-trust-manifest.json"),
+        false,
     )
     .unwrap();
 
@@ -4191,12 +4251,29 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
 
     // 2. LegacyCompat omitted-field rollout: ServerConfig omitting `crypto_policy` accepts classical
     // TLS KEX + legacy `aim1_` SHA-256 keys without breaking existing hosts.
+    let legacy_dir = root.join("legacy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_ca_cert = legacy_dir.join("ca.crt");
+    let legacy_ca_key = legacy_dir.join("ca.key");
+    let legacy_srv_cert = legacy_dir.join("server.crt");
+    let legacy_srv_key = legacy_dir.join("server.key");
+    init_ca(&legacy_ca_cert, &legacy_ca_key, "Legacy CA", 365, false).unwrap();
+    init_server_cert(
+        &legacy_ca_cert,
+        &legacy_ca_key,
+        &legacy_srv_cert,
+        &legacy_srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
     let legacy_tok = format!("aim1_{}", "a".repeat(48));
     let omitted_toml = format!(
         "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\n\n[[keys]]\nhost = \"legacyhost\"\nsha256 = \"{}\"\nenabled = true\n",
         root.join("data-legacy").to_string_lossy(),
-        srv_cert.to_string_lossy(),
-        srv_key.to_string_lossy(),
+        legacy_srv_cert.to_string_lossy(),
+        legacy_srv_key.to_string_lossy(),
         hash_token_hex(&legacy_tok),
     );
     let legacy_cfg: ServerConfig = toml::from_str(&omitted_toml).unwrap();
@@ -4212,7 +4289,7 @@ async fn aim_health_cli_honors_crypto_policy_and_mtls_and_legacy_compat_rollout(
 
     let legacy_resp = tokio::task::spawn_blocking(move || {
         use rustls::pki_types::pem::PemObject;
-        let ca_ders: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&ca_cert)
+        let ca_ders: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(&legacy_ca_cert)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -4286,6 +4363,16 @@ async fn sighup_atomically_reloads_tls_and_crypto_policy() {
         &srv_key,
         &["127.0.0.1".into(), "localhost".into()],
         365,
+        false,
+    )
+    .unwrap();
+    aim_server::certs::init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "legacy-compat",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
         false,
     )
     .unwrap();
@@ -4444,6 +4531,16 @@ async fn mtls_rejects_client_cert_cn_mismatch_and_aim_init_accepts_sealed_keys()
         false,
     )
     .unwrap();
+    aim_server::certs::init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "cnsa2-strict",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
+        false,
+    )
+    .unwrap();
 
     let mac_tok = generate_token();
     let mac_key = root.join("mac.key");
@@ -4528,4 +4625,784 @@ async fn mtls_rejects_client_cert_cn_mismatch_and_aim_init_accepts_sealed_keys()
         "expected unauthorized on mTLS CN mismatch, got: {status_err}"
     );
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn cnsa2_strict_client_requires_trust_manifest_and_rejects_multi_cert_ca_bypass() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::certs::init_trust_manifest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca1_dir = root.join("ca1");
+    let rogue_dir = root.join("rogue");
+    std::fs::create_dir_all(&ca1_dir).unwrap();
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+
+    let ca1_cert = ca1_dir.join("ca.crt");
+    let ca1_key = ca1_dir.join("ca.key");
+    let srv1_cert = ca1_dir.join("server.crt");
+    let srv1_key = ca1_dir.join("server.key");
+    init_ca(&ca1_cert, &ca1_key, "Pinned CA", 365, false).unwrap();
+    init_server_cert(
+        &ca1_cert,
+        &ca1_key,
+        &srv1_cert,
+        &srv1_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let rogue_ca_cert = rogue_dir.join("ca.crt");
+    let rogue_ca_key = rogue_dir.join("ca.key");
+    let rogue_srv_cert = rogue_dir.join("server.crt");
+    let rogue_srv_key = rogue_dir.join("server.key");
+    init_ca(&rogue_ca_cert, &rogue_ca_key, "Rogue CA", 365, false).unwrap();
+    init_server_cert(
+        &rogue_ca_cert,
+        &rogue_ca_key,
+        &rogue_srv_cert,
+        &rogue_srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let tok = generate_token();
+    let key_file = root.join("macbook.key");
+    aim_fs::write_private_atomic(&key_file, tok.as_bytes(), false).unwrap();
+
+    // Start rogue server signed by rogue_ca.
+    let mut rogue_cfg = ServerConfig::defaults_for(
+        rogue_dir.join("data"),
+        rogue_srv_cert.clone(),
+        rogue_srv_key.clone(),
+    );
+    rogue_cfg.listen = "127.0.0.1:0".into();
+    rogue_cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    rogue_cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+    let handle = Handle::new();
+    let srv_handle = handle.clone();
+    let addr = rogue_cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(rogue_cfg, addr, srv_handle, None).await;
+    });
+    let bound = handle.listening().await.expect("rogue server bound");
+    let url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
+
+    // 1. Under cnsa2-strict, missing ca-trust-manifest.json & ca-trust-signing.pub.json MUST fail closed.
+    let missing_manifest_cfg = ResolvedConfig {
+        url: url.clone(),
+        ca_cert: ca1_cert.clone(),
+        key_file: key_file.clone(),
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::Cnsa2Strict,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    };
+    let missing_err = AimClient::from_config(&missing_manifest_cfg)
+        .err()
+        .expect("cnsa2-strict must fail closed when trust manifest is absent");
+    assert!(
+        missing_err.contains("trust manifest"),
+        "expected missing trust manifest rejection"
+    );
+    assert!(AimClient::health_unauth_with_policy(
+        &url,
+        &ca1_cert,
+        None,
+        CryptoPolicy::Cnsa2Strict,
+        5
+    )
+    .is_err());
+
+    // 2. Issue valid trust manifest pinning ca1_cert, then combine [ca1_cert, rogue_ca_cert] into
+    // one multi-cert ca.crt. Every cert in ca.crt must verify against the manifest, rejecting the
+    // appended rogue CA before adding to RootCertStore.
+    let multi_dir = root.join("multi");
+    std::fs::create_dir_all(&multi_dir).unwrap();
+    init_trust_manifest(
+        &ca1_cert,
+        Some(&srv1_cert),
+        "cnsa2-strict",
+        &multi_dir.join("ca-trust-signing.key.json"),
+        &multi_dir.join("ca-trust-signing.pub.json"),
+        &multi_dir.join("ca-trust-manifest.json"),
+        false,
+    )
+    .unwrap();
+    let mut combined_pem = std::fs::read_to_string(&ca1_cert).unwrap();
+    combined_pem.push_str(&std::fs::read_to_string(&rogue_ca_cert).unwrap());
+    let multi_ca = multi_dir.join("ca.crt");
+    aim_fs::write_public_atomic(&multi_ca, combined_pem.as_bytes(), false).unwrap();
+
+    for policy in [CryptoPolicy::Cnsa2Strict, CryptoPolicy::Pqc] {
+        let multi_cfg = ResolvedConfig {
+            url: url.clone(),
+            ca_cert: multi_ca.clone(),
+            key_file: key_file.clone(),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: policy,
+            default_agent: None,
+            caps: Vec::new(),
+            timeout_secs: 5,
+            trusted_hosts: Vec::new(),
+            trusted_agents: Vec::new(),
+        };
+        let multi_err = AimClient::from_config(&multi_cfg)
+            .err()
+            .expect("multi-cert ca.crt with unpinned rogue CA must be rejected");
+        assert!(
+            multi_err.contains("trust manifest") || multi_err.contains("does not match"),
+            "unexpected multi-cert error for {}",
+            policy.as_str()
+        );
+        assert!(
+            AimClient::health_unauth_with_policy(&url, &multi_ca, None, policy, 5).is_err(),
+            "health_unauth_with_policy must reject unpinned second cert in ca.crt"
+        );
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn aim_health_propagates_floor_error_and_init_force_blocks_downgrade() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::certs::{init_client_cert, init_trust_manifest};
+
+    let aim_bin = aim_binary();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let cli_cert = root.join("client.crt");
+    let cli_key = root.join("client.key");
+    init_ca(&ca_cert, &ca_key, "Health Floor CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_client_cert(
+        &ca_cert, &ca_key, &cli_cert, &cli_key, "macbook", 365, false,
+    )
+    .unwrap();
+    init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "cnsa2-strict",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
+        false,
+    )
+    .unwrap();
+
+    let tok = generate_token();
+    let mac_key = root.join("mac.key");
+    aim_fs::write_private_atomic(&mac_key, tok.as_bytes(), false).unwrap();
+
+    let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert, srv_key);
+    cfg.listen = "127.0.0.1:0".into();
+    cfg.crypto_policy = CryptoPolicy::Cnsa2Strict;
+    cfg.client_ca_cert = Some(ca_cert.clone());
+    cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+    let handle = Handle::new();
+    let srv_handle = handle.clone();
+    let addr = cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_with_handle(cfg, addr, srv_handle, None).await;
+    });
+    let bound = handle.listening().await.expect("server bound");
+    let url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
+
+    let cli_root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let root = cli_root;
+
+        // 1. `aim init` with cnsa2-strict writes config.toml and persists crypto_policy.floor.
+        let cli_cfg = root.join("cli-config.toml");
+        let init_ok = Command::new(&aim_bin)
+            .args([
+                "--config",
+                &cli_cfg.display().to_string(),
+                "init",
+                "--url",
+                url.as_str(),
+                "--ca-cert",
+                &ca_cert.display().to_string(),
+                "--key-file",
+                &mac_key.display().to_string(),
+                "--crypto-policy",
+                "cnsa2-strict",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init_ok.status.success(),
+            "aim init failed: {}",
+            String::from_utf8_lossy(&init_ok.stderr)
+        );
+        let floor_path = root.join("crypto_policy.floor");
+        assert_eq!(
+            std::fs::read_to_string(&floor_path).unwrap().trim(),
+            "cnsa2-strict"
+        );
+
+        // 2. `aim init --force` attempting downgrade to pqc or legacy-compat MUST fail and preserve config.
+        let original_toml = std::fs::read_to_string(&cli_cfg).unwrap();
+        for weaker in ["pqc", "legacy-compat"] {
+            let downgrade = Command::new(&aim_bin)
+                .args([
+                    "--config",
+                    &cli_cfg.display().to_string(),
+                    "init",
+                    "--force",
+                    "--url",
+                    url.as_str(),
+                    "--ca-cert",
+                    &ca_cert.display().to_string(),
+                    "--key-file",
+                    &mac_key.display().to_string(),
+                    "--crypto-policy",
+                    weaker,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !downgrade.status.success(),
+                "aim init --force unexpectedly allowed downgrade to {weaker}"
+            );
+            let stderr = String::from_utf8_lossy(&downgrade.stderr);
+            assert!(stderr.contains("monotonic floor"), "stderr: {stderr}");
+            assert_eq!(std::fs::read_to_string(&cli_cfg).unwrap(), original_toml);
+            assert_eq!(
+                std::fs::read_to_string(&floor_path).unwrap().trim(),
+                "cnsa2-strict"
+            );
+        }
+
+        // 3. `aim health` when config.toml was tampered down to legacy-compat below persisted floor MUST
+        // return a hard error rather than falling back to hardcoded Pqc unauthenticated client.
+        let tampered = format!(
+            "url = \"{url}\"\nca_cert = {:?}\nkey_file = {:?}\ncrypto_policy = \"legacy-compat\"\n",
+            ca_cert.to_string_lossy(),
+            mac_key.to_string_lossy(),
+        );
+        aim_fs::write_private_atomic(&cli_cfg, tampered.as_bytes(), true).unwrap();
+        let health_err = Command::new(&aim_bin)
+            .args([
+                "--config",
+                &cli_cfg.display().to_string(),
+                "--url",
+                url.as_str(),
+                "--ca-cert",
+                &ca_cert.display().to_string(),
+                "health",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !health_err.status.success(),
+            "aim health unexpectedly fell back instead of returning monotonic floor error"
+        );
+        let health_stderr = String::from_utf8_lossy(&health_err.stderr);
+        assert!(
+            health_stderr.contains("monotonic floor"),
+            "expected monotonic floor error in stderr, got: {health_stderr}"
+        );
+
+        // 4. `aim health` without config.toml/key_file supports --crypto-policy + --client-cert/--client-key
+        // against a cnsa2-strict + mTLS hub (install-server.sh flow).
+        let probe_cfg = root.join("probe-missing.toml");
+        let probe_ok = Command::new(&aim_bin)
+            .args([
+                "--config",
+                &probe_cfg.display().to_string(),
+                "--url",
+                url.as_str(),
+                "--ca-cert",
+                &ca_cert.display().to_string(),
+                "health",
+                "--crypto-policy",
+                "cnsa2-strict",
+                "--client-cert",
+                &cli_cert.display().to_string(),
+                "--client-key",
+                &cli_key.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            probe_ok.status.success(),
+            "aim health probe with explicit cnsa2-strict + mTLS failed: {}",
+            String::from_utf8_lossy(&probe_ok.stderr)
+        );
+
+        // 5. Env-only CLI invocation against persisted cnsa2-strict floor refuses AIM_CRYPTO_POLICY=legacy-compat.
+        let env_downgrade = Command::new(&aim_bin)
+            .env("AIM_CONFIG", &probe_cfg)
+            .env("AIM_URL", url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_CRYPTO_POLICY", "legacy-compat")
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(!env_downgrade.status.success());
+        assert!(
+            String::from_utf8_lossy(&env_downgrade.stderr).contains("monotonic floor"),
+            "stderr: {}",
+            String::from_utf8_lossy(&env_downgrade.stderr)
+        );
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn audit_429_quota_exceeded_is_distinct_from_auth_deny_and_rate_limited() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::handlers::build_router;
+    use aim_server::{build_hub_state, load_tls_config_with_policy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    init_ca(&ca_cert, &ca_key, "Audit 429 CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let tok = generate_token();
+    let mac_key = root.join("mac.key");
+    aim_fs::write_private_atomic(&mac_key, tok.as_bytes(), false).unwrap();
+
+    let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert, srv_key);
+    cfg.listen = "127.0.0.1:0".into();
+    cfg.base_path = "/aim".into();
+    cfg.crypto_policy = CryptoPolicy::Pqc;
+    cfg.max_agents_per_host = 1;
+    cfg.writes_per_minute_per_host = 2;
+    cfg.keys = vec![KeyEntry::with_sha384(
+        "macbook",
+        hash_token_sha384_hex(&tok),
+        true,
+    )];
+
+    let tls = load_tls_config_with_policy(
+        &cfg.tls_cert,
+        &cfg.tls_key,
+        cfg.client_ca_cert.as_deref(),
+        cfg.crypto_policy,
+    )
+    .await
+    .unwrap();
+    let state = build_hub_state(&cfg).unwrap();
+    let audit = state.audit.clone();
+    let app = build_router(&cfg.base_path, state);
+    let handle = Handle::new();
+    let srv_handle = handle.clone();
+    let addr = cfg.listen_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum_server::bind_rustls(addr, tls)
+            .handle(srv_handle)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await;
+    });
+    let bound = handle.listening().await.expect("audit server bound");
+    let base_url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
+
+    let client = AimClient::from_config(&ResolvedConfig {
+        url: base_url,
+        ca_cert,
+        key_file: mac_key,
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::Pqc,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    })
+    .unwrap();
+
+    // Write 1 succeeds; Write 2 hits max_agents_per_host (429 quota_exceeded);
+    // Write 3 hits write rate limiter (429 rate_limited).
+    let (quota_err, rate_err) = tokio::task::spawn_blocking(move || {
+        client
+            .register(&RegisterRequest {
+                agent: "codex:first".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let quota_err = client
+            .register(&RegisterRequest {
+                agent: "codex:second".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        let rate_err = client
+            .register(&RegisterRequest {
+                agent: "codex:third".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        (quota_err, rate_err)
+    })
+    .await
+    .unwrap();
+
+    assert!(quota_err.contains("429"), "{quota_err}");
+    assert!(rate_err.contains("429"), "{rate_err}");
+
+    let records = audit.snapshot();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.event == "quota_exceeded"
+                && r.outcome == "deny"
+                && r.reason.as_deref() == Some("quota_exceeded"))
+            .count(),
+        1,
+        "expected exactly one distinct quota_exceeded audit record: {records:?}"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.event == "auth_deny" && r.reason.as_deref() == Some("rate_limited"))
+            .count(),
+        1,
+        "expected only the actual rate-limit 429 to audit as rate_limited: {records:?}"
+    );
+    handle.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_verifies_ca_and_server_cert_trust_manifest_without_client_ca() {
+    use aim_proto::crypto::CryptoPolicy;
+    use aim_server::certs::init_trust_manifest;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let srv_bin = PathBuf::from(env!("CARGO_BIN_EXE_aim-server"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let bad_srv_cert = root.join("server-unpinned.crt");
+    let bad_srv_key = root.join("server-unpinned.key");
+    init_ca(&ca_cert, &ca_key, "SIGHUP Manifest CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &bad_srv_cert,
+        &bad_srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "pqc",
+        &root.join("ca-trust-signing.key.json"),
+        &root.join("ca-trust-signing.pub.json"),
+        &root.join("ca-trust-manifest.json"),
+        false,
+    )
+    .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let tok = generate_token();
+    let cfg_path = root.join("server.toml");
+    let data_dir = root.join("data");
+    // Note: client_ca_cert is intentionally NOT set.
+    let toml_cfg = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"pqc\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
+        hash_token_sha384_hex(&tok),
+    );
+    aim_fs::write_private_atomic(&cfg_path, toml_cfg.as_bytes(), false).unwrap();
+
+    let stderr_path = root.join("server-stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = ChildGuard(
+        Command::new(&srv_bin)
+            .args(["serve", "--config", &cfg_path.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .unwrap(),
+    );
+
+    let url = Url::parse(&format!("https://{listen_addr}/aim")).unwrap();
+    let ready = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let ca_cert = ca_cert.clone();
+        move || {
+            for _ in 0..50 {
+                if AimClient::health_unauth_with_policy(&url, &ca_cert, None, CryptoPolicy::Pqc, 2)
+                    .is_ok()
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ready, "aim-server child failed to start");
+
+    // Replace server.crt/server.key on disk with unpinned cert (signed by same CA, but mismatching
+    // trust manifest's server_cert_sha384) and send SIGHUP.
+    let bad_cert_bytes = std::fs::read(&bad_srv_cert).unwrap();
+    let bad_key_bytes = aim_fs::read_private_bytes(&bad_srv_key, 1024 * 1024).unwrap();
+    aim_fs::write_public_atomic(&srv_cert, &bad_cert_bytes, true).unwrap();
+    aim_fs::write_private_atomic(&srv_key, &bad_key_bytes, true).unwrap();
+
+    let pid = child.0.id().to_string();
+    let kill_status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+    assert!(kill_status.success());
+
+    let rejected = tokio::task::spawn_blocking({
+        let stderr_path = stderr_path.clone();
+        move || {
+            for _ in 0..50 {
+                let text = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                if text.contains("tls_reload_failed")
+                    && text.contains("server certificate does not match")
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        rejected,
+        "SIGHUP must verify ca.crt + server.crt trust manifest even when client_ca_cert is unset; stderr={}",
+        std::fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+
+    // Existing valid TLS config stays active.
+    let health_ok = tokio::task::spawn_blocking(move || {
+        AimClient::health_unauth_with_policy(&url, &ca_cert, None, CryptoPolicy::Pqc, 5)
+    })
+    .await
+    .unwrap();
+    assert!(health_ok.is_ok());
+}
+
+#[test]
+fn verify_trust_manifest_cli_validates_server_cert_and_policy() {
+    use aim_server::certs::init_trust_manifest;
+
+    let srv_bin = PathBuf::from(env!("CARGO_BIN_EXE_aim-server"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    let other_srv_cert = root.join("other-server.crt");
+    let other_srv_key = root.join("other-server.key");
+    init_ca(&ca_cert, &ca_key, "CLI Verify CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into()],
+        365,
+        false,
+    )
+    .unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &other_srv_cert,
+        &other_srv_key,
+        &["127.0.0.1".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let sig_key = root.join("ca-trust-signing.key.json");
+    let pub_bundle = root.join("ca-trust-signing.pub.json");
+    let manifest = root.join("ca-trust-manifest.json");
+    init_trust_manifest(
+        &ca_cert,
+        Some(&srv_cert),
+        "cnsa2-strict",
+        &sig_key,
+        &pub_bundle,
+        &manifest,
+        false,
+    )
+    .unwrap();
+
+    // Matching server.crt + cnsa2-strict passes.
+    let ok = Command::new(&srv_bin)
+        .args([
+            "verify-trust-manifest",
+            "--manifest",
+            &manifest.display().to_string(),
+            "--public-bundle",
+            &pub_bundle.display().to_string(),
+            "--ca-cert",
+            &ca_cert.display().to_string(),
+            "--server-cert",
+            &srv_cert.display().to_string(),
+            "--crypto-policy",
+            "cnsa2-strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "verify-trust-manifest failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Mismatched server.crt fails.
+    let bad_srv = Command::new(&srv_bin)
+        .args([
+            "verify-trust-manifest",
+            "--manifest",
+            &manifest.display().to_string(),
+            "--public-bundle",
+            &pub_bundle.display().to_string(),
+            "--ca-cert",
+            &ca_cert.display().to_string(),
+            "--server-cert",
+            &other_srv_cert.display().to_string(),
+            "--crypto-policy",
+            "cnsa2-strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_srv.status.success());
+
+    // Weaker --crypto-policy pqc fails against cnsa2-strict manifest.
+    let weak_pol = Command::new(&srv_bin)
+        .args([
+            "verify-trust-manifest",
+            "--manifest",
+            &manifest.display().to_string(),
+            "--public-bundle",
+            &pub_bundle.display().to_string(),
+            "--ca-cert",
+            &ca_cert.display().to_string(),
+            "--server-cert",
+            &srv_cert.display().to_string(),
+            "--crypto-policy",
+            "pqc",
+        ])
+        .output()
+        .unwrap();
+    assert!(!weak_pol.status.success());
+
+    // Manifest without server_cert_sha384 fails if --server-cert is explicitly requested.
+    let ca_only_man = root.join("ca-only.manifest.json");
+    let ca_only_pub = root.join("ca-only.pub.json");
+    let ca_only_key = root.join("ca-only.key.json");
+    init_trust_manifest(
+        &ca_cert,
+        None,
+        "cnsa2-strict",
+        &ca_only_key,
+        &ca_only_pub,
+        &ca_only_man,
+        false,
+    )
+    .unwrap();
+    let unpinned_srv = Command::new(&srv_bin)
+        .args([
+            "verify-trust-manifest",
+            "--manifest",
+            &ca_only_man.display().to_string(),
+            "--public-bundle",
+            &ca_only_pub.display().to_string(),
+            "--ca-cert",
+            &ca_cert.display().to_string(),
+            "--server-cert",
+            &srv_cert.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!unpinned_srv.status.success());
 }

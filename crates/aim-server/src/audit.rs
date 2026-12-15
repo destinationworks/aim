@@ -213,6 +213,14 @@ impl AuditLogger {
         self.record(rec);
     }
 
+    pub fn record_quota_exceeded(&self, peer_ip: Option<&str>, method: &str, reason: &str) {
+        let mut rec = AuditRecord::base("quota_exceeded", "deny");
+        rec.peer_ip = peer_ip.map(str::to_string);
+        rec.method = Some(method.to_string());
+        rec.reason = Some(reason.to_string());
+        self.record(rec);
+    }
+
     pub fn record_authz_deny(&self, host: &str, action: &str, reason: &str) {
         let mut rec = AuditRecord::base("authz_deny", "deny");
         rec.host = Some(host.to_string());
