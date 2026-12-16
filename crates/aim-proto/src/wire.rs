@@ -95,6 +95,33 @@ pub struct RegisterRequest {
     pub note: Option<String>,
 }
 
+/// A wake process may only retire a row it created, using the same private state token.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WakePresence {
+    pub registration: RegisterRequest,
+    pub owner: String,
+    #[serde(default)]
+    pub retire: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WakePresenceResponse {
+    pub host: String,
+    /// An older implementation may acknowledge presence without granting retirement rights.
+    #[serde(default)]
+    pub owned: bool,
+}
+
+impl WakePresence {
+    pub fn validate(&self) -> Result<(), String> {
+        self.registration.validate()?;
+        if self.owner.len() != 32 || !self.owner.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid wake owner".into());
+        }
+        Ok(())
+    }
+}
+
 impl RegisterRequest {
     pub fn validate(&self) -> Result<(), String> {
         AgentId::validate_identity(&self.agent)?;
@@ -670,6 +697,26 @@ pub fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_wire_shapes_do_not_grant_ownership_or_optional_wake_permissions() {
+        let registration: RegisterRequest =
+            serde_json::from_str(r#"{"agent":"agy:desk"}"#).unwrap();
+        let original = serde_json::to_value(&registration).unwrap();
+        assert_eq!(original, serde_json::json!({"agent":"agy:desk"}));
+        let presence = serde_json::json!({"registration": original, "owner":"a".repeat(32)});
+        let request: WakePresence = serde_json::from_value(presence).unwrap();
+        assert!(!request.retire);
+        assert!(request.validate().is_ok());
+        let reply: WakePresenceResponse = serde_json::from_str(r#"{"host":"mac"}"#).unwrap();
+        assert!(!reply.owned);
+        assert!(serde_json::from_str::<WakePresenceResponse>(r#"{"owned":true}"#).is_err());
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "seq":1, "msg_id":"request", "sender":"mac:agy:desk", "to":["mini-pc:claude:delegate"],
+            "created_ms":1000, "expires_ms":5000, "performative":"REQUEST", "thread":"task", "body":"review"
+        })).unwrap();
+        assert!(message.task_category.is_none() && message.not_before_ms.is_none());
+    }
 
     fn send(performative: Performative, body: &str) -> SendRequest {
         SendRequest {

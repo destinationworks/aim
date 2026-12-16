@@ -94,6 +94,52 @@ impl Store {
         host: &str,
         req: RegisterRequest,
     ) -> Result<RegisterResponse, StoreError> {
+        self.register_inner(host, req, None)
+            .map(|(response, _)| response)
+    }
+
+    pub fn wake_presence(
+        &self,
+        host: &str,
+        req: aim_proto::wire::WakePresence,
+    ) -> Result<aim_proto::wire::WakePresenceResponse, StoreError> {
+        req.validate().map_err(StoreError::BadRequest)?;
+        if !req.retire {
+            let (_, owned) = self.register_inner(host, req.registration, Some(&req.owner))?;
+            return Ok(aim_proto::wire::WakePresenceResponse {
+                host: host.into(),
+                owned,
+            });
+        }
+        let id =
+            AgentId::from_local(host, &req.registration.agent).map_err(StoreError::BadRequest)?;
+        self.authz()
+            .check_agent_identity(&id)
+            .map_err(StoreError::Forbidden)?;
+        let agent = id.to_string();
+        let db = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
+        // Compare and delete in one statement, including after a concurrent interactive takeover.
+        db.execute(
+            "DELETE FROM agents WHERE id=?1
+            AND EXISTS (SELECT 1 FROM wake_owners WHERE agent=?1 AND owner=?2)
+            AND NOT EXISTS (SELECT 1 FROM claims WHERE agent=?1 AND expires_ms>?3)",
+            params![agent, req.owner, now_ms()],
+        )?;
+        Ok(aim_proto::wire::WakePresenceResponse {
+            host: host.into(),
+            owned: false,
+        })
+    }
+
+    fn register_inner(
+        &self,
+        host: &str,
+        req: RegisterRequest,
+        owner: Option<&str>,
+    ) -> Result<(RegisterResponse, bool), StoreError> {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
         let authz = self.authz();
@@ -116,35 +162,60 @@ impl Store {
         self.reap_stale_agents_for_host(&tx, &agent_id.host, now, Some(&agent_str))?;
         self.check_agent_quota(&tx, &agent_str)?;
 
-        tx.execute(
-            "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, read_position)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
-             ON CONFLICT(id) DO UPDATE SET
-               host=excluded.host,
-               harness=excluded.harness,
-               session=excluded.session,
-               repo=excluded.repo,
-               worktree=excluded.worktree,
-               branch=excluded.branch,
-               head=excluded.head,
-               caps_json=excluded.caps_json,
-               note=excluded.note,
-               seen_ms=excluded.seen_ms",
-            params![
-                agent_str,
-                agent_id.host,
-                agent_id.harness,
-                agent_id.session,
-                req.repo,
-                req.worktree,
-                req.branch,
-                req.head,
-                caps_json,
-                req.note,
-                now,
-            ],
-        )?;
-
+        if let Some(token) = owner {
+            let inserted = tx.execute(
+                "INSERT INTO agents(id, host, harness, session, caps_json, note, seen_ms, read_position)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,0) ON CONFLICT(id) DO NOTHING",
+                params![agent_str,agent_id.host,agent_id.harness,agent_id.session,caps_json,req.note,now])?;
+            if inserted == 1 {
+                tx.execute(
+                    "INSERT INTO wake_owners(agent,owner) VALUES(?1,?2)",
+                    params![agent_str, token],
+                )?;
+            } else {
+                // Another wake state sharing the identity makes exclusive ownership ambiguous.
+                tx.execute(
+                    "DELETE FROM wake_owners WHERE agent=?1 AND owner!=?2",
+                    params![agent_str, token],
+                )?;
+                tx.execute(
+                    "UPDATE agents SET seen_ms=?2,
+                    note=CASE WHEN EXISTS(SELECT 1 FROM wake_owners WHERE agent=?1 AND owner=?3)
+                        THEN ?4 ELSE note END WHERE id=?1",
+                    params![agent_str, now, token, req.note],
+                )?;
+            }
+        } else {
+            tx.execute("DELETE FROM wake_owners WHERE agent=?1", [&agent_str])?;
+            tx.execute(
+                "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, read_position)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                   host=excluded.host,
+                   harness=excluded.harness,
+                   session=excluded.session,
+                   repo=excluded.repo,
+                   worktree=excluded.worktree,
+                   branch=excluded.branch,
+                   head=excluded.head,
+                   caps_json=excluded.caps_json,
+                   note=excluded.note,
+                   seen_ms=excluded.seen_ms",
+                params![
+                    agent_str,
+                    agent_id.host,
+                    agent_id.harness,
+                    agent_id.session,
+                    req.repo,
+                    req.worktree,
+                    req.branch,
+                    req.head,
+                    caps_json,
+                    req.note,
+                    now,
+                ],
+            )?;
+        }
         let read_position: i64 = tx.query_row(
             "SELECT read_position FROM agents WHERE id=?1",
             [&agent_str],
@@ -184,16 +255,28 @@ impl Store {
             }
         }
 
+        let owned = if let Some(token) = owner {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wake_owners WHERE agent=?1 AND owner=?2)",
+                params![agent_str, token],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
         tx.commit()?;
-        Ok(RegisterResponse {
-            notice: UNTRUSTED_NOTICE.to_string(),
-            agent: agent_str,
-            host: host.to_string(),
-            seq_head: seq_head.max(0) as u64,
-            read_position: read_position.max(0) as u64,
-            live_agents: live_agents.max(0) as usize,
-            conflicts,
-        })
+        Ok((
+            RegisterResponse {
+                notice: UNTRUSTED_NOTICE.to_string(),
+                agent: agent_str,
+                host: host.to_string(),
+                seq_head: seq_head.max(0) as u64,
+                read_position: read_position.max(0) as u64,
+                live_agents: live_agents.max(0) as usize,
+                conflicts,
+            },
+            owned,
+        ))
     }
 
     pub fn deregister(
@@ -212,6 +295,9 @@ impl Store {
         }
         let agent_id =
             AgentId::from_local(caller_host, &req.agent).map_err(StoreError::BadRequest)?;
+        self.authz()
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
         let agent_str = agent_id.to_string();
 
         let mut db = self

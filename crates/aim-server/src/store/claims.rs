@@ -13,6 +13,9 @@ impl Store {
     pub fn claim(&self, host: &str, mut req: ClaimRequest) -> Result<ClaimResponse, StoreError> {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
+        self.authz()
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
         let agent_str = agent_id.to_string();
         let authz = self.authz();
         if !authz.host_allows_repo(host, &req.repo) {
@@ -58,6 +61,7 @@ impl Store {
             .max_claims_per_host
             .saturating_sub(current_claims as usize);
 
+        tx.execute("DELETE FROM wake_owners WHERE agent=?1", [&agent_str])?;
         // Keep agent last-seen fresh
         self.check_agent_quota(&tx, &agent_str)?;
         tx.execute(
@@ -155,6 +159,9 @@ impl Store {
     pub fn release(&self, host: &str, req: ReleaseRequest) -> Result<usize, StoreError> {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
+        self.authz()
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
         let agent_str = agent_id.to_string();
 
         let mut db = self

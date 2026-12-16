@@ -19,47 +19,22 @@ use tempfile::TempDir;
 use url::Url;
 use zeroize::Zeroizing;
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (k, v) in self.0.drain(..) {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
+fn isolated(test: &str, home: &Path, case: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env_clear()
+        .args(["--exact", test, "--test-threads=1"])
+        .env("AIM_TEST_CASE", case)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TEMP", home)
+        .env("TMP", home);
+    for key in ["SystemRoot", "PATH", "WINDIR", "ComSpec"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
         }
     }
-}
-
-fn lock_and_clear_aim_env() -> (std::sync::MutexGuard<'static, ()>, EnvRestore) {
-    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let restore = EnvRestore(vec![
-        ("AIM_URL", std::env::var_os("AIM_URL")),
-        ("AIM_CA_CERT", std::env::var_os("AIM_CA_CERT")),
-        ("AIM_KEY_FILE", std::env::var_os("AIM_KEY_FILE")),
-        ("AIM_CRYPTO_POLICY", std::env::var_os("AIM_CRYPTO_POLICY")),
-        (
-            "AIM_TEST_UNRELATED_SECRET",
-            std::env::var_os("AIM_TEST_UNRELATED_SECRET"),
-        ),
-        (
-            "AIM_TEST_ALLOWED_VAR",
-            std::env::var_os("AIM_TEST_ALLOWED_VAR"),
-        ),
-    ]);
-    for var in [
-        "AIM_URL",
-        "AIM_CA_CERT",
-        "AIM_KEY_FILE",
-        "AIM_CRYPTO_POLICY",
-        "AIM_TEST_UNRELATED_SECRET",
-        "AIM_TEST_ALLOWED_VAR",
-    ] {
-        std::env::remove_var(var);
-    }
-    (guard, restore)
+    cmd
 }
 
 fn sample_resolved_config(key_file: PathBuf) -> ResolvedConfig {
@@ -350,6 +325,8 @@ require_group = false
 
     // 3. Reject dangerous pass_env names in wake.toml.
     for dangerous in [
+        "ANTIGRAVITY_LS_ADDRESS",
+        "antigravity_csrf_token",
         "AIM_KEY_FILE",
         "AIM_KEY_PASSPHRASE",
         "LD_PRELOAD",
@@ -371,16 +348,27 @@ pass_env = [{dangerous:?}]
     // 4. execute_prepared strips AIM_KEY_FILE / unrelated secrets and forwards only baseline + pass_env.
     #[cfg(unix)]
     {
-        let (_guard, _restore) = lock_and_clear_aim_env();
-        std::env::set_var("AIM_KEY_FILE", "/secret/host.key");
-        std::env::set_var("AIM_TEST_UNRELATED_SECRET", "top-secret-token");
-        std::env::set_var("AIM_TEST_ALLOWED_VAR", "allowed-value");
-
+        if std::env::var_os("AIM_TEST_CASE").is_none() {
+            let home = TempDir::new().unwrap();
+            assert!(isolated(
+                "wake_hardening_uses_stdin_sandbox_and_sanitizes_child_environment",
+                home.path(),
+                "env"
+            )
+            .env("AIM_KEY_FILE", "/secret/host.key")
+            .env("AIM_TEST_UNRELATED_SECRET", "top-secret-token")
+            .env("AIM_TEST_ALLOWED_VAR", "allowed-value")
+            .env("ANTIGRAVITY_CSRF_TOKEN", "synthetic-canary")
+            .status()
+            .unwrap()
+            .success());
+            return;
+        }
         let cmd = PreparedCommand {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "printf 'key=%s|sec=%s|ok=%s|path=%s' \"$AIM_KEY_FILE\" \"$AIM_TEST_UNRELATED_SECRET\" \"$AIM_TEST_ALLOWED_VAR\" \"${PATH:+set}\"".into(),
+                r#"test -z "$AIM_KEY_FILE$AIM_TEST_UNRELATED_SECRET$ANTIGRAVITY_CSRF_TOKEN" && test "$AIM_TEST_ALLOWED_VAR" = allowed-value && test -n "$PATH""#.into(),
             ],
             stdin_data: None,
             cwd: None,
@@ -390,9 +378,9 @@ pass_env = [{dangerous:?}]
             retry_claude_startup: false,
         };
         match execute_prepared(&cmd) {
+            DispatchOutcome::Cancelled => panic!("unexpected cancellation"),
             DispatchOutcome::Delivered { detail } => {
-                let out = detail.unwrap();
-                assert_eq!(out, "key=|sec=|ok=allowed-value|path=set");
+                assert!(detail.is_none());
             }
             DispatchOutcome::Failed { detail, .. } => {
                 panic!("env sanitization command failed: {detail}");
@@ -837,7 +825,18 @@ fn group_signed_agent_auth_v3_verifies_and_rejects_replay() {
 
 #[test]
 fn client_config_monotonic_policy_floor_blocks_downgrade() {
-    let (_guard, _restore) = lock_and_clear_aim_env();
+    if std::env::var_os("AIM_TEST_CASE").is_none() {
+        let home = TempDir::new().unwrap();
+        assert!(isolated(
+            "client_config_monotonic_policy_floor_blocks_downgrade",
+            home.path(),
+            "floor"
+        )
+        .status()
+        .unwrap()
+        .success());
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let ca_path = dir.path().join("ca.crt");
     let key_path = dir.path().join("host.key");
@@ -868,47 +867,46 @@ fn client_config_monotonic_policy_floor_blocks_downgrade() {
 
 #[test]
 fn client_config_env_only_enforces_floor_and_defaults_safely() {
-    let (_guard, _restore) = lock_and_clear_aim_env();
-
+    if let Ok(case) = std::env::var("AIM_TEST_CASE") {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let loaded = ResolvedConfig::load(&aim::config::Overrides {
+            config_path: Some(home.join("config.toml")),
+            url: None,
+            ca_cert: None,
+            key_file: None,
+        });
+        match case.as_str() {
+            "default" => assert_eq!(loaded.unwrap().crypto_policy, CryptoPolicy::Pqc),
+            "floor" => assert_eq!(loaded.unwrap().crypto_policy, CryptoPolicy::Cnsa2Strict),
+            _ => assert!(loaded.unwrap_err().contains("monotonic floor")),
+        }
+        return;
+    }
     let dir = TempDir::new().unwrap();
-    let ca_path = dir.path().join("ca.crt");
-    let key_path = dir.path().join("host.key");
-    let missing_cfg = dir.path().join("config.toml");
-    std::fs::write(&ca_path, "dummy-ca").unwrap();
-    aim_fs::write_private_atomic(&key_path, b"aim2_dummy_secret_key", false).unwrap();
-
-    std::env::set_var("AIM_URL", "https://aim.example.internal:11460/aim");
-    std::env::set_var("AIM_CA_CERT", &ca_path);
-    std::env::set_var("AIM_KEY_FILE", &key_path);
-    std::env::remove_var("AIM_CRYPTO_POLICY");
-
-    let overrides = aim::config::Overrides {
-        config_path: Some(missing_cfg.clone()),
-        url: None,
-        ca_cert: None,
-        key_file: None,
-    };
-
-    // Without config.toml or persisted floor, env-only mode defaults safely to Pqc (not LegacyCompat).
-    let default_loaded = ResolvedConfig::load(&overrides).unwrap();
-    assert_eq!(default_loaded.crypto_policy, CryptoPolicy::Pqc);
-    let floor_path = dir.path().join("crypto_policy.floor");
-    assert_eq!(std::fs::read_to_string(&floor_path).unwrap().trim(), "pqc");
-
-    // Once floor reaches cnsa2-strict, env-only mode without AIM_CRYPTO_POLICY honors cnsa2-strict
-    // and never drops silently to LegacyCompat or Pqc.
-    aim_fs::write_private_atomic(&floor_path, b"cnsa2-strict", true).unwrap();
-    let strict_loaded = ResolvedConfig::load(&overrides).unwrap();
-    assert_eq!(strict_loaded.crypto_policy, CryptoPolicy::Cnsa2Strict);
-
-    // Explicit env downgrade below persisted floor fails closed.
-    for weak in ["legacy-compat", "pqc"] {
-        std::env::set_var("AIM_CRYPTO_POLICY", weak);
-        let err = ResolvedConfig::load(&overrides).unwrap_err();
-        assert!(
-            err.contains("monotonic floor"),
-            "expected monotonic floor rejection for {weak}"
+    let home = dir.path();
+    std::fs::write(home.join("ca.crt"), "dummy-ca").unwrap();
+    aim_fs::write_private_atomic(&home.join("host.key"), b"aim2_dummy_secret_key", false).unwrap();
+    let run = |case: &str, policy: Option<&str>| {
+        let mut cmd = isolated(
+            "client_config_env_only_enforces_floor_and_defaults_safely",
+            home,
+            case,
         );
+        cmd.env("AIM_URL", "https://aim.example.internal:11460/aim")
+            .env("AIM_CA_CERT", home.join("ca.crt"))
+            .env("AIM_KEY_FILE", home.join("host.key"));
+        if let Some(value) = policy {
+            cmd.env("AIM_CRYPTO_POLICY", value);
+        }
+        assert!(cmd.status().unwrap().success());
+    };
+    run("default", None);
+    let floor = home.join("crypto_policy.floor");
+    assert_eq!(std::fs::read_to_string(&floor).unwrap().trim(), "pqc");
+    aim_fs::write_private_atomic(&floor, b"cnsa2-strict", true).unwrap();
+    run("floor", None);
+    for weak in ["legacy-compat", "pqc"] {
+        run("weak", Some(weak));
     }
 }
 

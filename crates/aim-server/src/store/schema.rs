@@ -280,6 +280,11 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_agents_host_seen ON agents(host, seen_ms);
 
+            CREATE TABLE IF NOT EXISTS wake_owners (
+                agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS messages (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 msg_id TEXT NOT NULL UNIQUE,

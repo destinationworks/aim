@@ -1,0 +1,46 @@
+# Copy to a private wake.toml on each receiving host. Replace both placeholders.
+# Each name must match the host authenticated by the hub. pc-2 is named lubuntu.
+enabled = true
+
+[sessions.desk]
+enabled = true
+harness = "agy"
+backend = "agentapi"
+target_id = "REPLACE_WITH_LOCAL_AGY_ID"
+trusted_sender_hosts = ["mac", "mini-pc", "lubuntu"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+allow_broadcast = false
+ack_on_dispatch = false
+
+[spawners.delegate]
+enabled = true
+harness = "claude"
+backend = "claude_cli"
+cwd = "/REPLACE_WITH_LOCAL_WORKSPACE"
+trusted_sender_hosts = ["mac", "mini-pc", "lubuntu"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+require_group = false
+allow_broadcast = false
+max_concurrent = 1
+ack_on_dispatch = false
+
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac", "mini-pc", "lubuntu"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+allow_broadcast = false
+allow_legacy_registered_wake = false
+share_titles = false
+log_working_dirs = false
+ack_on_dispatch = false
+
+[discovery.agy]
+enabled = true
+backend = "agentapi"
+
+[discovery.claude]
+enabled = true
+skip_busy = true

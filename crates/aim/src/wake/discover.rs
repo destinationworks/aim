@@ -1,23 +1,71 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 
 use aim_proto::names::{check_name, is_forbidden_unicode, sanitize_display};
 use aim_proto::AgentId;
 use serde::Deserialize;
 
 use super::config::{DiscoveryPolicy, SessionPolicy};
-use super::dispatch::{
-    is_pid_alive, resolve_agentapi_hub_env, terminate_process_tree, SAFE_BASELINE_ENV_VARS,
-};
+use super::dispatch::{is_pid_alive, resolve_agentapi_hub_env, SAFE_BASELINE_ENV_VARS};
 
 const MAX_SESSION_JSON_BYTES: usize = 64 * 1024;
 const MAX_PBTXT_BYTES: usize = 32 * 1024;
 const MAX_AGENTAPI_META_BYTES: usize = 64 * 1024;
 const AGENTAPI_META_TIMEOUT: Duration = Duration::from_secs(3);
-const AGY_META_FAILURE_TTL: Duration = Duration::from_secs(60);
+const MAX_ENTRIES: usize = 1024;
+const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const SCAN_TIME: Duration = Duration::from_secs(4);
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+pub enum Mode<'a> {
+    Inspect,
+    Live(Option<&'a Path>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Classification {
+    VerifiedRoot,
+    Subagent,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Stamp {
+    identity: (u64, u64),
+    modified: SystemTime,
+    len: u64,
+}
+
+impl Stamp {
+    fn read(file: &std::fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Some(Self {
+            identity: aim_fs::identity(file).ok()?,
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Source {
+    Claude {
+        path: PathBuf,
+        pid: u64,
+    },
+    Agy {
+        db: PathBuf,
+        annotation: PathBuf,
+        origin: [Stamp; 2],
+        checked: Instant,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub struct DiscoveredSession {
@@ -29,18 +77,82 @@ pub struct DiscoveredSession {
     pub busy: bool,
     pub skip_busy: bool,
     pub policy: SessionPolicy,
+    pub classification: Classification,
+    pub directory_id: Option<(u64, u64)>,
+    source: Source,
+}
+
+impl DiscoveredSession {
+    pub fn dispatchable(&self) -> bool {
+        if self.classification != Classification::VerifiedRoot {
+            return false;
+        }
+        if let Some(path) = &self.cwd {
+            if aim_fs::open_local_dir(path).and_then(|d| d.identity()).ok() != self.directory_id {
+                return false;
+            }
+        }
+        match &self.source {
+            Source::Claude { path, pid } => {
+                let Ok(raw) = read_bounded_utf8(path, MAX_SESSION_JSON_BYTES) else {
+                    return false;
+                };
+                let Ok(session) = serde_json::from_str::<ClaudeSessionFile>(&raw) else {
+                    return false;
+                };
+                session.pid == Some(*pid)
+                    && is_pid_alive(*pid)
+                    && session.kind.as_deref() == Some("interactive")
+                    && session.session_id.as_deref() == Some(&self.id)
+                    && session.cwd.as_deref().map(Path::new) == self.cwd.as_deref()
+                    && (!self.skip_busy || session.status.as_deref() == Some("idle"))
+            }
+            Source::Agy {
+                db,
+                annotation,
+                origin,
+                checked,
+            } => {
+                checked.elapsed() < CACHE_TTL
+                    && [db, annotation]
+                        .into_iter()
+                        .zip(origin)
+                        .all(|(path, stamp)| {
+                            trusted_file(path).and_then(|f| Stamp::read(&f)).as_ref() == Some(stamp)
+                        })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct AgyMetaCacheEntry {
-    pub is_subagent: bool,
-    pub cwd: Option<PathBuf>,
+struct AgyMetadata {
+    classification: Classification,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct Cached {
+    origin: [Stamp; 2],
+    checked: Instant,
+    metadata: AgyMetadata,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DiscoveryCache {
-    pub agy_meta: BTreeMap<String, AgyMetaCacheEntry>,
-    pub agy_meta_failures: BTreeMap<String, Instant>,
+    agy_meta: BTreeMap<String, Cached>,
+}
+
+fn trusted_file(path: &Path) -> Option<std::fs::File> {
+    aim_fs::open_trusted_local_file(path).ok()
+}
+
+fn note(harness: &str, title: Option<&str>, share: bool) -> String {
+    let generic = format!("aim-wake discovered {harness} session");
+    if let Some(title) = title.filter(|s| share && aim_proto::guard::find_secret(s).is_none()) {
+        return sanitize_display(&format!("{generic}: {title}"), 240);
+    }
+    generic
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,7 +162,6 @@ struct ClaudeSessionFile {
     session_id: Option<String>,
     cwd: Option<String>,
     kind: Option<String>,
-    entrypoint: Option<String>,
     status: Option<String>,
     name: Option<String>,
     #[serde(rename = "updatedAt")]
@@ -59,29 +170,42 @@ struct ClaudeSessionFile {
 
 pub fn discover_all(
     policy: &DiscoveryPolicy,
-    agentapi_bin: Option<&Path>,
+    mode: Mode<'_>,
+    reserved: &BTreeSet<String>,
     cache: &mut DiscoveryCache,
 ) -> Vec<DiscoveredSession> {
-    if !policy.enabled {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    if policy.agy.enabled {
-        out.extend(discover_agy_sessions(policy, agentapi_bin, cache));
+    if !policy.enabled {
+        return out;
     }
+    let deadline = Instant::now() + SCAN_TIME;
     if policy.claude.enabled {
-        out.extend(discover_claude_sessions(policy));
+        out.extend(claude(policy, reserved, deadline));
+    }
+    if policy.agy.enabled {
+        out.extend(agy(policy, mode, reserved, cache, deadline));
     }
     out
 }
 
 pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSession> {
+    claude(policy, &BTreeSet::new(), Instant::now() + SCAN_TIME)
+}
+
+fn claude(
+    policy: &DiscoveryPolicy,
+    reserved: &BTreeSet<String>,
+    deadline: Instant,
+) -> Vec<DiscoveredSession> {
     let Some(dir) = policy
         .claude
         .sessions_dir
         .clone()
         .or_else(default_claude_sessions_dir)
     else {
+        return Vec::new();
+    };
+    let Ok(_pin) = aim_fs::open_local_dir(&dir) else {
         return Vec::new();
     };
     if aim_fs::verify_dir_not_writable_by_others(&dir).is_err() {
@@ -92,21 +216,19 @@ pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSessi
     };
 
     let mut rows: Vec<(i64, DiscoveredSession)> = Vec::new();
-    for entry in entries.flatten() {
+    let mut bytes = 0;
+    for entry in entries.take(MAX_ENTRIES).flatten() {
+        if super::shutdown_requested() || Instant::now() >= deadline || bytes >= MAX_SCAN_BYTES {
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Some(file) = trusted_file(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() > MAX_SESSION_JSON_BYTES as u64
-        {
-            continue;
-        }
-        let Ok(raw) = read_bounded_utf8(&path, MAX_SESSION_JSON_BYTES) else {
+        let Some(raw) = bounded_utf8(file, MAX_SESSION_JSON_BYTES, &mut bytes) else {
             continue;
         };
         let Ok(parsed) = serde_json::from_str::<ClaudeSessionFile>(&raw) else {
@@ -115,19 +237,14 @@ pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSessi
         if parsed.kind.as_deref() != Some("interactive") {
             continue;
         }
-        let Some(sid) = parsed
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(sid) = parsed.session_id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
         if check_name("session ID", sid).is_err() {
             continue;
         }
         let agent_id = format!("claude:{sid}");
-        if AgentId::validate_identity(&agent_id).is_err() {
+        if reserved.contains(&agent_id) || AgentId::validate_identity(&agent_id).is_err() {
             continue;
         }
         let Some(pid) = parsed.pid else {
@@ -137,27 +254,24 @@ pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSessi
             continue;
         }
 
-        let cwd = parsed.cwd.as_deref().and_then(validate_existing_safe_dir);
-        let entrypoint = parsed
-            .entrypoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("cli");
-        let title = parsed
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let note_raw = match title {
-            Some(t) => format!("aim-wake discovered claude ({entrypoint}): {t}"),
-            None => format!("aim-wake discovered claude ({entrypoint})"),
+        let Some(path_cwd) = parsed.cwd.as_deref().and_then(validate_existing_safe_dir) else {
+            continue;
         };
-        let note = sanitize_display(&note_raw, 240);
-        let busy = parsed.status.as_deref() == Some("busy");
+        let Ok(identity) = aim_fs::open_local_dir(&path_cwd).and_then(|d| d.identity()) else {
+            continue;
+        };
+        let cwd = Some(path_cwd);
+        let note = note("claude", parsed.name.as_deref(), policy.share_titles);
+        let busy = parsed.status.as_deref() != Some("idle");
         let updated_at = parsed.updated_at.unwrap_or(0);
         let session_policy = policy.to_claude_session_policy(cwd.clone());
 
+        if let Some(i) = rows.iter().position(|(_, s)| s.id == sid) {
+            if rows[i].0 >= updated_at {
+                continue;
+            }
+            rows.swap_remove(i);
+        }
         rows.push((
             updated_at,
             DiscoveredSession {
@@ -169,29 +283,23 @@ pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSessi
                 busy,
                 skip_busy: policy.claude.skip_busy,
                 policy: session_policy,
+                source: Source::Claude { path, pid },
+                classification: Classification::VerifiedRoot,
+                directory_id: Some(identity),
             },
         ));
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        rows.truncate(policy.claude.max_sessions);
     }
-
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (_, sess) in rows {
-        if !seen.insert(sess.id.clone()) {
-            continue;
-        }
-        out.push(sess);
-        if out.len() >= policy.claude.max_sessions {
-            break;
-        }
-    }
-    out
+    rows.into_iter().map(|(_, s)| s).collect()
 }
 
-pub fn discover_agy_sessions(
+fn agy(
     policy: &DiscoveryPolicy,
-    agentapi_bin: Option<&Path>,
+    mode: Mode<'_>,
+    reserved: &BTreeSet<String>,
     cache: &mut DiscoveryCache,
+    deadline: Instant,
 ) -> Vec<DiscoveredSession> {
     let Some(conv_dir) = policy
         .agy
@@ -209,6 +317,12 @@ pub fn discover_agy_sessions(
     else {
         return Vec::new();
     };
+    let (Ok(_db_pin), Ok(_ann_pin)) = (
+        aim_fs::open_local_dir(&conv_dir),
+        aim_fs::open_local_dir(&ann_dir),
+    ) else {
+        return Vec::new();
+    };
     if aim_fs::verify_dir_not_writable_by_others(&conv_dir).is_err()
         || aim_fs::verify_dir_not_writable_by_others(&ann_dir).is_err()
     {
@@ -217,103 +331,120 @@ pub fn discover_agy_sessions(
     let Ok(entries) = std::fs::read_dir(&conv_dir) else {
         return Vec::new();
     };
-
-    let now_sys = SystemTime::now();
-    let max_age = Duration::from_secs(policy.agy.max_age_secs);
-    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    let mut active_ids = BTreeSet::new();
-
-    for entry in entries.flatten() {
+    let mut candidates = Vec::new();
+    let now = SystemTime::now();
+    let limit = policy.agy.max_sessions.saturating_mul(2).min(128);
+    for entry in entries.take(MAX_ENTRIES).flatten() {
+        if super::shutdown_requested() || Instant::now() >= deadline {
+            break;
+        }
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("db") {
+        if path.extension().and_then(|s| s.to_str()) != Some("db") {
             continue;
         }
         let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if check_name("session ID", id).is_err() {
+        let agent = format!("agy:{id}");
+        if reserved.contains(&agent) || AgentId::validate_identity(&agent).is_err() {
             continue;
         }
-        let agent_id = format!("agy:{id}");
-        if AgentId::validate_identity(&agent_id).is_err() {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Some(db) = trusted_file(&path).and_then(|f| Stamp::read(&f)) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if let Ok(age) = now_sys.duration_since(mtime) {
-            if age > max_age {
-                continue;
-            }
-        }
-        let pbtxt_path = ann_dir.join(format!("{id}.pbtxt"));
-        let Ok(pb_meta) = std::fs::symlink_metadata(&pbtxt_path) else {
+        let Ok(age) = now.duration_since(db.modified) else {
             continue;
         };
-        if pb_meta.file_type().is_symlink() || !pb_meta.is_file() {
+        if age > Duration::from_secs(policy.agy.max_age_secs) {
             continue;
         }
-        active_ids.insert(id.to_string());
-        candidates.push((mtime, id.to_string(), pbtxt_path));
+        let annotation = ann_dir.join(format!("{id}.pbtxt"));
+        let Some(ann) = trusted_file(&annotation).and_then(|f| Stamp::read(&f)) else {
+            continue;
+        };
+        if ann.len > MAX_PBTXT_BYTES as u64 || ann.modified > now {
+            continue;
+        }
+        candidates.push((std::cmp::Reverse(db.modified), id.to_owned(), [db, ann]));
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(limit);
     }
-
-    cache.agy_meta.retain(|id, _| active_ids.contains(id));
-    let now_inst = Instant::now();
-    cache.agy_meta_failures.retain(|id, failed_at| {
-        active_ids.contains(id) && now_inst.duration_since(*failed_at) < AGY_META_FAILURE_TTL
-    });
-
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let scan_limit = policy.agy.max_sessions.saturating_mul(2);
-
     let mut out = Vec::new();
-    for (_, id, pbtxt_path) in candidates.into_iter().take(scan_limit) {
-        if super::shutdown_requested() {
+    let mut bytes = 0;
+    let previous = std::mem::take(&mut cache.agy_meta);
+    for (_, id, origin) in candidates {
+        if super::shutdown_requested() || Instant::now() >= deadline || bytes >= MAX_SCAN_BYTES {
             break;
         }
-        let cached = if let Some(existing) = cache.agy_meta.get(&id) {
-            Some(existing.clone())
-        } else if cache.agy_meta_failures.contains_key(&id) {
-            None
-        } else if let Some(bin) = agentapi_bin {
-            if let Some(fetched) = query_agy_metadata(bin, &id) {
-                cache.agy_meta.insert(id.clone(), fetched.clone());
-                cache.agy_meta_failures.remove(&id);
-                Some(fetched)
-            } else {
-                cache.agy_meta_failures.insert(id.clone(), Instant::now());
-                None
+        let db = conv_dir.join(format!("{id}.db"));
+        let annotation = ann_dir.join(format!("{id}.pbtxt"));
+        let Some(file) = trusted_file(&annotation) else {
+            continue;
+        };
+        if Stamp::read(&file).as_ref() != Some(&origin[1]) {
+            continue;
+        }
+        let Some(raw) = bounded_utf8(file, MAX_PBTXT_BYTES, &mut bytes) else {
+            continue;
+        };
+        let cached = match mode {
+            Mode::Inspect => Cached {
+                origin: origin.clone(),
+                checked: Instant::now(),
+                metadata: AgyMetadata::default(),
+            },
+            Mode::Live(bin) => {
+                let hit = previous
+                    .get(&id)
+                    .filter(|v| v.origin == origin && v.checked.elapsed() < CACHE_TTL);
+                let item = hit.cloned().unwrap_or_else(|| Cached {
+                    origin: origin.clone(),
+                    checked: Instant::now(),
+                    metadata: bin
+                        .and_then(|p| {
+                            let end = deadline.min(Instant::now() + AGENTAPI_META_TIMEOUT);
+                            query_agy_metadata(p, &id, end, resolve_agentapi_hub_env(end))
+                        })
+                        .unwrap_or_default(),
+                });
+                cache.agy_meta.insert(id.clone(), item.clone());
+                item
             }
+        };
+        let classification = cached.metadata.classification;
+        if matches!(mode, Mode::Live(_)) && classification != Classification::VerifiedRoot {
+            continue;
+        }
+        let cwd = cached.metadata.cwd;
+        let directory_id = if let Some(path) = &cwd {
+            let Ok(identity) = aim_fs::open_local_dir(path).and_then(|d| d.identity()) else {
+                continue;
+            };
+            Some(identity)
         } else {
             None
         };
-
-        if cached.as_ref().is_some_and(|c| c.is_subagent) {
-            continue;
-        }
-        let cwd = cached.and_then(|c| c.cwd);
-        let title = parse_pbtxt_title(&pbtxt_path);
-        let note_raw = match title {
-            Some(t) => format!("aim-wake discovered agy: {t}"),
-            None => "aim-wake discovered agy session".to_string(),
-        };
-        let note = sanitize_display(&note_raw, 240);
-        let session_policy = policy.to_agy_session_policy(cwd.clone());
-        let agent_id = format!("agy:{id}");
-        out.push(DiscoveredSession {
+        let session = DiscoveredSession {
+            agent_id: format!("agy:{id}"),
             id,
-            agent_id,
-            harness: "agy".to_string(),
-            cwd,
-            note,
+            harness: "agy".into(),
+            note: note("agy", parse_title(&raw).as_deref(), policy.share_titles),
             busy: false,
             skip_busy: false,
-            policy: session_policy,
-        });
+            policy: policy.to_agy_session_policy(cwd.clone()),
+            cwd,
+            classification,
+            directory_id,
+            source: Source::Agy {
+                db,
+                annotation,
+                origin,
+                checked: cached.checked,
+            },
+        };
+        if matches!(mode, Mode::Inspect) || session.dispatchable() {
+            out.push(session)
+        }
         if out.len() >= policy.agy.max_sessions {
             break;
         }
@@ -321,125 +452,72 @@ pub fn discover_agy_sessions(
     out
 }
 
-fn query_agy_metadata(agentapi_bin: &Path, id: &str) -> Option<AgyMetaCacheEntry> {
-    query_agy_metadata_with_timeout(agentapi_bin, id, AGENTAPI_META_TIMEOUT)
-}
-
-fn query_agy_metadata_with_timeout(
-    agentapi_bin: &Path,
+fn query_agy_metadata(
+    bin: &Path,
     id: &str,
-    timeout: Duration,
-) -> Option<AgyMetaCacheEntry> {
-    let mut cmd = Command::new(agentapi_bin);
+    deadline: Instant,
+    hub: Option<(String, String)>,
+) -> Option<AgyMetadata> {
+    let mut cmd = Command::new(bin);
     cmd.env_clear();
     for var in SAFE_BASELINE_ENV_VARS {
         if let Some(val) = std::env::var_os(var) {
             cmd.env(var, val);
         }
     }
-    if let Some((addr, token)) = resolve_agentapi_hub_env() {
-        cmd.env("ANTIGRAVITY_LS_ADDRESS", addr);
-        cmd.env("ANTIGRAVITY_CSRF_TOKEN", token);
+    if let Some((addr, token)) = hub {
+        cmd.env("ANTIGRAVITY_LS_ADDRESS", addr)
+            .env("ANTIGRAVITY_CSRF_TOKEN", token);
     }
-    cmd.args(["get-conversation-metadata", id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    cmd.args(["get-conversation-metadata", id]);
+    parse_metadata(&super::process::capture(
+        &mut cmd,
+        deadline,
+        MAX_AGENTAPI_META_BYTES,
+    )?)
+}
 
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let reader_handle = std::thread::spawn(move || {
-        let mut reader = stdout;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut overflowed = false;
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-                Ok(n) => {
-                    if !overflowed {
-                        if buf.len() + n <= MAX_AGENTAPI_META_BYTES {
-                            buf.extend_from_slice(&chunk[..n]);
-                        } else {
-                            let avail = MAX_AGENTAPI_META_BYTES.saturating_sub(buf.len());
-                            buf.extend_from_slice(&chunk[..avail]);
-                            overflowed = true;
-                        }
-                    }
-                }
-            }
-        }
-        (buf, overflowed)
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if super::shutdown_requested() || Instant::now() >= deadline {
-            terminate_process_tree(&mut child);
-            let _ = reader_handle.join();
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                terminate_process_tree(&mut child);
-                let _ = reader_handle.join();
-                return None;
-            }
-        }
-    };
-    let (buf, _overflowed) = reader_handle.join().ok()?;
-    if !status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+fn parse_metadata(buf: &[u8]) -> Option<AgyMetadata> {
+    let val: serde_json::Value = serde_json::from_slice(buf).ok()?;
     if val.get("error").is_some() {
         return None;
     }
-    let meta = val.pointer("/response/conversationMetadata/metadata")?;
-    let nesting = meta
-        .get("nestingDepth")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let has_parent = meta
-        .get("parentConversationId")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    let is_subagent = nesting > 0 || has_parent;
-
+    let meta = val
+        .pointer("/response/conversationMetadata/metadata")?
+        .as_object()?;
+    let parent = match meta.get("parentConversationId") {
+        Some(v) => v.as_str()?,
+        None => "",
+    };
+    let depth = match meta.get("nestingDepth") {
+        Some(v) => v.as_u64()?,
+        None if !parent.is_empty() => 1,
+        None => return None,
+    };
+    if depth > 0 || !parent.is_empty() {
+        return Some(AgyMetadata {
+            classification: Classification::Subagent,
+            cwd: None,
+        });
+    }
     let mut cwd = None;
-    if let Some(uris) = meta.get("workspaceUris").and_then(|v| v.as_array()) {
-        for u in uris {
-            if let Some(path) = u.as_str().and_then(file_uri_to_existing_dir) {
-                cwd = Some(path);
-                break;
+    for field in ["workspaceUris", "workspaces"] {
+        if let Some(list) = meta.get(field) {
+            for ws in list.as_array()? {
+                let uri = if field == "workspaces" {
+                    ws.get("workspaceFolderAbsoluteUri")?
+                } else {
+                    ws
+                };
+                let path = file_uri_to_existing_dir(uri.as_str()?)?;
+                cwd.get_or_insert(path);
             }
         }
     }
-    if cwd.is_none() {
-        if let Some(workspaces) = meta.get("workspaces").and_then(|v| v.as_array()) {
-            for ws in workspaces {
-                if let Some(path) = ws
-                    .get("workspaceFolderAbsoluteUri")
-                    .and_then(|v| v.as_str())
-                    .and_then(file_uri_to_existing_dir)
-                {
-                    cwd = Some(path);
-                    break;
-                }
-            }
-        }
-    }
-
-    Some(AgyMetaCacheEntry { is_subagent, cwd })
+    Some(AgyMetadata {
+        classification: Classification::VerifiedRoot,
+        cwd,
+    })
 }
 
 fn file_uri_to_existing_dir(uri: &str) -> Option<PathBuf> {
@@ -459,7 +537,8 @@ fn file_uri_to_existing_dir(uri: &str) -> Option<PathBuf> {
 
 fn validate_existing_safe_dir(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
+    if raw != trimmed
+        || trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed
             .chars()
@@ -488,11 +567,11 @@ fn validate_existing_safe_dir(raw: &str) -> Option<PathBuf> {
             }
         }
     }
-    path.is_dir().then_some(path)
+    aim_fs::open_local_dir(&path).ok()?;
+    Some(path)
 }
 
-fn parse_pbtxt_title(path: &Path) -> Option<String> {
-    let raw = read_bounded_utf8(path, MAX_PBTXT_BYTES).ok()?;
+fn parse_title(raw: &str) -> Option<String> {
     let mut search_from = 0usize;
     let key_end = loop {
         let rel = raw[search_from..].find("title:")?;
@@ -532,8 +611,18 @@ fn parse_pbtxt_title(path: &Path) -> Option<String> {
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, ()> {
-    let bytes = aim_fs::read_trusted_config_bytes(path, max_bytes).map_err(|_| ())?;
-    String::from_utf8(bytes).map_err(|_| ())
+    bounded_utf8(trusted_file(path).ok_or(())?, max_bytes, &mut 0).ok_or(())
+}
+
+fn bounded_utf8(file: std::fs::File, max: usize, bytes: &mut usize) -> Option<String> {
+    let mut data = Vec::new();
+    let cap = max.min(MAX_SCAN_BYTES.saturating_sub(*bytes));
+    file.take(cap as u64 + 1).read_to_end(&mut data).ok()?;
+    *bytes += data.len();
+    if data.len() > cap {
+        return None;
+    }
+    String::from_utf8(data).ok()
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -658,7 +747,7 @@ mod tests {
         );
         assert!(found[0].busy);
         assert_eq!(found[0].cwd.as_deref(), Some(work_dir.as_path()));
-        assert!(found[0].note.contains("rust-codex remediation"));
+        assert!(!found[0].note.contains("rust-codex remediation"));
         assert_eq!(
             found[1].agent_id,
             "claude:bab98bbc-96b9-4456-87f4-1fb5220f069d"
@@ -699,25 +788,33 @@ mod tests {
         .unwrap();
 
         let mut cache = DiscoveryCache::default();
-        cache.agy_meta.insert(
-            root_id.into(),
-            AgyMetaCacheEntry {
-                is_subagent: false,
-                cwd: Some(ws_dir.clone()),
-            },
-        );
-        cache.agy_meta.insert(
-            sub_id.into(),
-            AgyMetaCacheEntry {
-                is_subagent: true,
-                cwd: None,
-            },
-        );
+        for (id, classification) in [
+            (root_id, Classification::VerifiedRoot),
+            (sub_id, Classification::Subagent),
+        ] {
+            let origin = [
+                conv_dir.join(format!("{id}.db")),
+                ann_dir.join(format!("{id}.pbtxt")),
+            ]
+            .map(|p| Stamp::read(&trusted_file(&p).unwrap()).unwrap());
+            cache.agy_meta.insert(
+                id.into(),
+                Cached {
+                    origin,
+                    checked: Instant::now(),
+                    metadata: AgyMetadata {
+                        classification,
+                        cwd: Some(ws_dir.clone()),
+                    },
+                },
+            );
+        }
 
         let policy = DiscoveryPolicy {
             enabled: true,
             trusted_sender_hosts: vec!["mac".into()],
             allowed_performatives: vec![AllowedPerformative::Request],
+            share_titles: true,
             agy: AgyDiscoveryPolicy {
                 enabled: true,
                 conversations_dir: Some(conv_dir),
@@ -729,11 +826,24 @@ mod tests {
             ..DiscoveryPolicy::default()
         };
 
-        let found = discover_agy_sessions(&policy, None, &mut cache);
+        let found = discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].agent_id, format!("agy:{root_id}"));
         assert_eq!(found[0].cwd.as_deref(), Some(ws_dir.as_path()));
         assert!(found[0].note.contains("Unified \"Architecture\" Execution"));
+
+        cache.agy_meta.get_mut(root_id).unwrap().checked = Instant::now() - CACHE_TTL;
+        assert!(discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache).is_empty());
+        assert_eq!(
+            cache.agy_meta[root_id].metadata.classification,
+            Classification::Unknown
+        );
+        assert!(discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache).is_empty());
+        assert!(
+            discover_all(&policy, Mode::Inspect, &BTreeSet::new(), &mut cache)
+                .iter()
+                .all(|d| !d.dispatchable())
+        );
 
         let ws_uri = url::Url::from_directory_path(&ws_dir).unwrap().to_string();
         assert_eq!(
@@ -782,7 +892,7 @@ mod tests {
             "subtitle:\"Wrong\"\ntitle:\"Real\\x1b[31m\u{202E} Title\"",
         )
         .unwrap();
-        let parsed_title = parse_pbtxt_title(&pb_sub).unwrap();
+        let parsed_title = parse_title(&std::fs::read_to_string(&pb_sub).unwrap()).unwrap();
         let clean = sanitize_display(&parsed_title, 240);
         assert!(!clean.contains('\u{202E}'));
         assert!(!clean.contains('\x1b'));
@@ -862,6 +972,7 @@ mod tests {
             enabled: true,
             trusted_sender_hosts: vec!["mac".into()],
             allowed_performatives: vec![AllowedPerformative::Request],
+            share_titles: true,
             agy: AgyDiscoveryPolicy {
                 enabled: true,
                 conversations_dir: Some(conv_dir),
@@ -889,22 +1000,15 @@ mod tests {
         assert!(!found_claude[0].note.contains('\n'));
 
         let mut cache = DiscoveryCache::default();
-        cache
-            .agy_meta
-            .insert("stale-id".into(), AgyMetaCacheEntry::default());
-        cache
-            .agy_meta_failures
-            .insert("stale-fail".into(), Instant::now());
-        let found_agy = discover_agy_sessions(&policy, None, &mut cache);
+        let found_agy = agy(
+            &policy,
+            Mode::Live(None),
+            &BTreeSet::new(),
+            &mut cache,
+            Instant::now() + SCAN_TIME,
+        );
         assert!(found_agy.is_empty());
-        assert!(
-            cache.agy_meta.is_empty(),
-            "stale agy cache should be pruned"
-        );
-        assert!(
-            cache.agy_meta_failures.is_empty(),
-            "stale negative cache should be pruned"
-        );
+        assert!(cache.agy_meta.is_empty());
     }
 
     #[cfg(unix)]
@@ -946,19 +1050,24 @@ esac
         std::fs::write(&mock, script).unwrap();
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        let query_agy_metadata_with_timeout = |bin: &Path, id: &str, timeout: Duration| {
+            query_agy_metadata(bin, id, Instant::now() + timeout, None)
+        };
         let ok = query_agy_metadata_with_timeout(&mock, "root-ok", Duration::from_secs(2)).unwrap();
-        assert!(!ok.is_subagent);
+        assert_eq!(ok.classification, Classification::VerifiedRoot);
         assert_eq!(ok.cwd.as_deref(), Some(ws.as_path()));
 
         assert!(
             query_agy_metadata_with_timeout(&mock, "sub-depth", Duration::from_secs(2))
                 .unwrap()
-                .is_subagent
+                .classification
+                == Classification::Subagent
         );
         assert!(
             query_agy_metadata_with_timeout(&mock, "sub-parent", Duration::from_secs(2))
                 .unwrap()
-                .is_subagent
+                .classification
+                == Classification::Subagent
         );
 
         // >80 KiB output must not deadlock pipe; returns None after draining cleanly.
@@ -977,5 +1086,211 @@ esac
             "hung agentapi metadata query took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn unknown_metadata_never_promotes_to_root() {
+        use serde_json::json;
+        for meta in [
+            json!({}),
+            json!({"nestingDepth":null}),
+            json!({"nestingDepth":-1}),
+            json!({"nestingDepth":"0"}),
+            json!({"nestingDepth":0.5}),
+            json!({"nestingDepth":0,"parentConversationId":false}),
+            json!({"nestingDepth":0,"workspaceUris":"bad"}),
+            json!({"nestingDepth":0,"workspaceUris":["file://remote/path"]}),
+        ] {
+            let raw = json!({"response":{"conversationMetadata":{"metadata":meta}}});
+            assert!(parse_metadata(raw.to_string().as_bytes()).is_none());
+        }
+        assert!(parse_metadata(b"{}").is_none());
+        assert!(parse_metadata(b"not-json").is_none());
+    }
+
+    #[test]
+    fn reservations_precede_limits_and_live_busy_pid_and_directory_checks() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let policy = crate::wake::config::parse_policy_toml(&format!(
+            r#"
+[sessions.disabled]
+enabled=false
+harness="claude"
+require_agent_auth=true
+[sessions.alias]
+enabled=true
+harness="claude"
+target_id="underlying"
+trusted_sender_hosts=["private"]
+require_agent_auth=true
+allowed_performatives=["REQUEST"]
+[discovery]
+enabled=true
+trusted_sender_hosts=["broader"]
+allowed_performatives=["REQUEST"]
+[discovery.claude]
+enabled=true
+max_sessions=1
+sessions_dir={:?}
+"#,
+            dir.path()
+        ))
+        .unwrap();
+        let write = |id: &str, pid: u32, status: &str, ts: i64| {
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::json!({
+                    "pid":pid,"sessionId":id,"cwd":work,"kind":"interactive","status":status,
+                    "name":"private title","updatedAt":ts
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let pid = std::process::id();
+        for (i, id) in ["eligible", "underlying", "disabled", "alias"]
+            .iter()
+            .enumerate()
+        {
+            write(id, pid, "idle", i as i64);
+        }
+        let reserved = crate::wake::reserved_ids(&policy);
+        let rows = discover_all(
+            &policy.discovery,
+            Mode::Inspect,
+            &reserved,
+            &mut DiscoveryCache::default(),
+        );
+        assert_eq!(rows.len(), 1);
+        let live = &rows[0];
+        assert_eq!(live.id, "eligible");
+        assert!(!live.note.contains("private title"));
+        assert!(live.dispatchable());
+        for status in ["busy", "new-status", ""] {
+            write("eligible", pid, status, 4);
+            assert!(!live.dispatchable());
+        }
+        write("eligible", 0, "idle", 5);
+        assert!(!live.dispatchable());
+        write("eligible", pid, "idle", 6);
+        std::fs::rename(&work, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        assert!(!live.dispatchable());
+    }
+
+    #[test]
+    fn discovery_scan_caps_candidate_cache_bytes_and_elapsed_time() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for n in 0..12 {
+            std::fs::write(root.join(format!("s{n}.db")), b"db").unwrap();
+            std::fs::write(root.join(format!("s{n}.pbtxt")), b"no title").unwrap();
+        }
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                max_sessions: 2,
+                conversations_dir: Some(root.into()),
+                annotations_dir: Some(root.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut cache = DiscoveryCache::default();
+        let reserved = BTreeSet::new();
+        assert!(discover_all(&policy, Mode::Live(None), &reserved, &mut cache).is_empty());
+        assert_eq!(cache.agy_meta.len(), 4);
+        assert!(cache
+            .agy_meta
+            .values()
+            .all(|v| v.metadata.classification == Classification::Unknown));
+        assert!(agy(
+            &policy,
+            Mode::Inspect,
+            &reserved,
+            &mut cache,
+            Instant::now()
+        )
+        .is_empty());
+        assert!(claude(
+            &DiscoveryPolicy {
+                claude: ClaudeDiscoveryPolicy {
+                    sessions_dir: Some(root.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &reserved,
+            Instant::now()
+        )
+        .is_empty());
+        let file = trusted_file(&root.join("s1.pbtxt")).unwrap();
+        let mut used = MAX_SCAN_BYTES - 2;
+        assert!(bounded_utf8(file, MAX_PBTXT_BYTES, &mut used).is_none());
+        // One extra byte is sufficient to detect overflow.
+        assert_eq!(used, MAX_SCAN_BYTES + 1);
+    }
+
+    #[test]
+    fn agy_rejects_untrusted_files_and_invalidates_changed_source() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("root.db");
+        let ann = dir.path().join("root.pbtxt");
+        std::fs::write(&db, "db").unwrap();
+        std::fs::write(&ann, "no title").unwrap();
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                conversations_dir: Some(dir.path().into()),
+                annotations_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inspect = || {
+            discover_all(
+                &policy,
+                Mode::Inspect,
+                &BTreeSet::new(),
+                &mut DiscoveryCache::default(),
+            )
+        };
+        assert_eq!(inspect().len(), 1);
+        let origin = [&db, &ann].map(|p| Stamp::read(&trusted_file(p).unwrap()).unwrap());
+        let mut cache = DiscoveryCache::default();
+        cache.agy_meta.insert(
+            "root".into(),
+            Cached {
+                origin,
+                checked: Instant::now(),
+                metadata: AgyMetadata {
+                    classification: Classification::VerifiedRoot,
+                    cwd: None,
+                },
+            },
+        );
+        std::fs::write(&ann, "changed annotation").unwrap();
+        assert!(discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache).is_empty());
+        for path in [&db, &ann] {
+            let other = dir.path().join("link");
+            std::fs::hard_link(path, &other).unwrap();
+            assert!(inspect().is_empty());
+            std::fs::remove_file(other).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o622)).unwrap();
+                assert!(inspect().is_empty());
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(86400))
+            .unwrap();
+        assert!(inspect().is_empty());
     }
 }
