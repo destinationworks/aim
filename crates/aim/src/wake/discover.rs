@@ -14,11 +14,13 @@ use super::dispatch::{is_pid_alive, resolve_agentapi_hub_env, SAFE_BASELINE_ENV_
 const MAX_SESSION_JSON_BYTES: usize = 64 * 1024;
 const MAX_PBTXT_BYTES: usize = 32 * 1024;
 const MAX_AGENTAPI_META_BYTES: usize = 64 * 1024;
-const AGENTAPI_META_TIMEOUT: Duration = Duration::from_secs(3);
+const AGENTAPI_META_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ENTRIES: usize = 1024;
+const MAX_AGY_ENTRIES: usize = 16_384;
 const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
-const SCAN_TIME: Duration = Duration::from_secs(4);
-const CACHE_TTL: Duration = Duration::from_secs(60);
+const SCAN_TIME: Duration = Duration::from_secs(25);
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const AGY_META_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy)]
 pub enum Mode<'a> {
@@ -53,6 +55,12 @@ impl Stamp {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgyOrigin {
+    db_identity: (u64, u64),
+    annotation: Stamp,
+}
+
 #[derive(Clone, Debug)]
 enum Source {
     Claude {
@@ -62,7 +70,7 @@ enum Source {
     Agy {
         db: PathBuf,
         annotation: PathBuf,
-        origin: [Stamp; 2],
+        origin: AgyOrigin,
         checked: Instant,
     },
 }
@@ -114,12 +122,12 @@ impl DiscoveredSession {
                 checked,
             } => {
                 checked.elapsed() < CACHE_TTL
-                    && [db, annotation]
-                        .into_iter()
-                        .zip(origin)
-                        .all(|(path, stamp)| {
-                            trusted_file(path).and_then(|f| Stamp::read(&f)).as_ref() == Some(stamp)
-                        })
+                    && trusted_file(db).and_then(|f| aim_fs::identity(&f).ok())
+                        == Some(origin.db_identity)
+                    && trusted_file(annotation)
+                        .and_then(|f| Stamp::read(&f))
+                        .as_ref()
+                        == Some(&origin.annotation)
             }
         }
     }
@@ -133,7 +141,7 @@ struct AgyMetadata {
 
 #[derive(Clone, Debug)]
 struct Cached {
-    origin: [Stamp; 2],
+    origin: AgyOrigin,
     checked: Instant,
     metadata: AgyMetadata,
 }
@@ -333,8 +341,9 @@ fn agy(
     };
     let mut candidates = Vec::new();
     let now = SystemTime::now();
-    let limit = policy.agy.max_sessions.saturating_mul(2).min(128);
-    for entry in entries.take(MAX_ENTRIES).flatten() {
+    let limit = policy.agy.max_sessions.saturating_mul(4).min(128);
+    let max_age = Duration::from_secs(policy.agy.max_age_secs);
+    for entry in entries.take(MAX_AGY_ENTRIES).flatten() {
         if super::shutdown_requested() || Instant::now() >= deadline {
             break;
         }
@@ -349,13 +358,55 @@ fn agy(
         if reserved.contains(&agent) || AgentId::validate_identity(&agent).is_err() {
             continue;
         }
+        // Pre-filter cheaply via lstat before opening file descriptors across large stores.
+        let Ok(db_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !db_meta.is_file() {
+            continue;
+        }
+        let Ok(raw_db_mod) = db_meta.modified() else {
+            continue;
+        };
+        if raw_db_mod > now {
+            continue;
+        }
+        let wal_path = conv_dir.join(format!("{id}.db-wal"));
+        let approx_mod = match std::fs::symlink_metadata(&wal_path) {
+            Ok(wm) => {
+                if !wm.is_file() {
+                    continue;
+                }
+                let Ok(wmod) = wm.modified() else {
+                    continue;
+                };
+                if wmod > now {
+                    continue;
+                }
+                raw_db_mod.max(wmod)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw_db_mod,
+            Err(_) => continue,
+        };
+        let Ok(approx_age) = now.duration_since(approx_mod) else {
+            continue;
+        };
+        if approx_age > max_age {
+            continue;
+        }
         let Some(db) = trusted_file(&path).and_then(|f| Stamp::read(&f)) else {
             continue;
         };
-        let Ok(age) = now.duration_since(db.modified) else {
+        if db.modified > now {
+            continue;
+        }
+        let Some(activity) = effective_db_activity(&wal_path, db.modified, now) else {
             continue;
         };
-        if age > Duration::from_secs(policy.agy.max_age_secs) {
+        let Ok(age) = now.duration_since(activity) else {
+            continue;
+        };
+        if age > max_age {
             continue;
         }
         let annotation = ann_dir.join(format!("{id}.pbtxt"));
@@ -365,15 +416,33 @@ fn agy(
         if ann.len > MAX_PBTXT_BYTES as u64 || ann.modified > now {
             continue;
         }
-        candidates.push((std::cmp::Reverse(db.modified), id.to_owned(), [db, ann]));
+        candidates.push((
+            std::cmp::Reverse(activity),
+            id.to_owned(),
+            AgyOrigin {
+                db_identity: db.identity,
+                annotation: ann,
+            },
+        ));
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         candidates.truncate(limit);
     }
-    let mut out = Vec::new();
+
+    struct CandidateItem {
+        id: String,
+        db: PathBuf,
+        annotation: PathBuf,
+        origin: AgyOrigin,
+        raw: String,
+        cached: Option<Cached>,
+    }
+
     let mut bytes = 0;
     let previous = std::mem::take(&mut cache.agy_meta);
+    let mut items = Vec::with_capacity(candidates.len());
+    let mut miss_indices = Vec::new();
     for (_, id, origin) in candidates {
-        if super::shutdown_requested() || Instant::now() >= deadline || bytes >= MAX_SCAN_BYTES {
+        if super::shutdown_requested() || bytes >= MAX_SCAN_BYTES {
             break;
         }
         let db = conv_dir.join(format!("{id}.db"));
@@ -381,36 +450,97 @@ fn agy(
         let Some(file) = trusted_file(&annotation) else {
             continue;
         };
-        if Stamp::read(&file).as_ref() != Some(&origin[1]) {
+        if Stamp::read(&file).as_ref() != Some(&origin.annotation) {
             continue;
         }
         let Some(raw) = bounded_utf8(file, MAX_PBTXT_BYTES, &mut bytes) else {
             continue;
         };
         let cached = match mode {
-            Mode::Inspect => Cached {
+            Mode::Inspect => Some(Cached {
                 origin: origin.clone(),
                 checked: Instant::now(),
                 metadata: AgyMetadata::default(),
-            },
+            }),
             Mode::Live(bin) => {
                 let hit = previous
                     .get(&id)
-                    .filter(|v| v.origin == origin && v.checked.elapsed() < CACHE_TTL);
-                let item = hit.cloned().unwrap_or_else(|| Cached {
-                    origin: origin.clone(),
-                    checked: Instant::now(),
-                    metadata: bin
-                        .and_then(|p| {
-                            let end = deadline.min(Instant::now() + AGENTAPI_META_TIMEOUT);
-                            query_agy_metadata(p, &id, end, resolve_agentapi_hub_env(end))
-                        })
-                        .unwrap_or_default(),
-                });
-                cache.agy_meta.insert(id.clone(), item.clone());
-                item
+                    .filter(|v| v.origin == origin && v.checked.elapsed() < CACHE_TTL)
+                    .cloned();
+                if hit.is_none() && bin.is_none() {
+                    Some(Cached {
+                        origin: origin.clone(),
+                        checked: Instant::now(),
+                        metadata: AgyMetadata::default(),
+                    })
+                } else {
+                    hit
+                }
             }
         };
+        let item_idx = items.len();
+        if cached.is_none() {
+            miss_indices.push(item_idx);
+        }
+        items.push(CandidateItem {
+            id,
+            db,
+            annotation,
+            origin,
+            raw,
+            cached,
+        });
+    }
+
+    if let Mode::Live(Some(bin)) = mode {
+        if !miss_indices.is_empty() && !super::shutdown_requested() && Instant::now() < deadline {
+            let hub = resolve_agentapi_hub_env(deadline);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Option<Cached>>> = (0..miss_indices.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let workers = AGY_META_CONCURRENCY.min(miss_indices.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        if super::shutdown_requested() || Instant::now() >= deadline {
+                            break;
+                        }
+                        let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= miss_indices.len() {
+                            break;
+                        }
+                        let item_idx = miss_indices[pos];
+                        let item = &items[item_idx];
+                        let end = deadline.min(Instant::now() + AGENTAPI_META_TIMEOUT);
+                        let metadata = query_agy_metadata(bin, &item.id, end, hub.clone());
+                        if metadata.is_some() || Instant::now() < deadline {
+                            let entry = Cached {
+                                origin: item.origin.clone(),
+                                checked: Instant::now(),
+                                metadata: metadata.unwrap_or_default(),
+                            };
+                            if let Ok(mut slot) = results[pos].lock() {
+                                *slot = Some(entry);
+                            }
+                        }
+                    });
+                }
+            });
+            for (pos, item_idx) in miss_indices.into_iter().enumerate() {
+                if let Some(entry) = results[pos].lock().ok().and_then(|mut g| g.take()) {
+                    items[item_idx].cached = Some(entry);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(cached) = item.cached else {
+            continue;
+        };
+        cache.agy_meta.insert(item.id.clone(), cached.clone());
         let classification = cached.metadata.classification;
         if matches!(mode, Mode::Live(_)) && classification != Classification::VerifiedRoot {
             continue;
@@ -425,10 +555,14 @@ fn agy(
             None
         };
         let session = DiscoveredSession {
-            agent_id: format!("agy:{id}"),
-            id,
+            agent_id: format!("agy:{}", item.id),
+            id: item.id,
             harness: "agy".into(),
-            note: note("agy", parse_title(&raw).as_deref(), policy.share_titles),
+            note: note(
+                "agy",
+                parse_title(&item.raw).as_deref(),
+                policy.share_titles,
+            ),
             busy: false,
             skip_busy: false,
             policy: policy.to_agy_session_policy(cwd.clone()),
@@ -436,20 +570,38 @@ fn agy(
             classification,
             directory_id,
             source: Source::Agy {
-                db,
-                annotation,
-                origin,
+                db: item.db,
+                annotation: item.annotation,
+                origin: item.origin,
                 checked: cached.checked,
             },
         };
         if matches!(mode, Mode::Inspect) || session.dispatchable() {
-            out.push(session)
+            out.push(session);
         }
         if out.len() >= policy.agy.max_sessions {
             break;
         }
     }
     out
+}
+
+fn effective_db_activity(
+    wal_path: &Path,
+    db_modified: SystemTime,
+    now: SystemTime,
+) -> Option<SystemTime> {
+    match std::fs::symlink_metadata(wal_path) {
+        Ok(_) => {
+            let wal_stamp = trusted_file(wal_path).and_then(|f| Stamp::read(&f))?;
+            if wal_stamp.modified > now {
+                return None;
+            }
+            Some(db_modified.max(wal_stamp.modified))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(db_modified),
+        Err(_) => None,
+    }
 }
 
 fn query_agy_metadata(
@@ -469,6 +621,7 @@ fn query_agy_metadata(
         cmd.env("ANTIGRAVITY_LS_ADDRESS", addr)
             .env("ANTIGRAVITY_CSRF_TOKEN", token);
     }
+    cmd.env("ANTIGRAVITY_CONVERSATION_ID", id);
     cmd.args(["get-conversation-metadata", id]);
     parse_metadata(&super::process::capture(
         &mut cmd,
@@ -509,8 +662,20 @@ fn parse_metadata(buf: &[u8]) -> Option<AgyMetadata> {
                 } else {
                     ws
                 };
-                let path = file_uri_to_existing_dir(uri.as_str()?)?;
-                cwd.get_or_insert(path);
+                let path = parse_safe_local_file_uri(uri.as_str()?)?;
+                match aim_fs::open_local_dir(&path) {
+                    Ok(_) => {
+                        cwd.get_or_insert(path);
+                    }
+                    Err(_) => {
+                        if std::fs::symlink_metadata(&path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            continue;
+                        }
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -520,7 +685,7 @@ fn parse_metadata(buf: &[u8]) -> Option<AgyMetadata> {
     })
 }
 
-fn file_uri_to_existing_dir(uri: &str) -> Option<PathBuf> {
+fn parse_safe_local_file_uri(uri: &str) -> Option<PathBuf> {
     let parsed = url::Url::parse(uri.trim()).ok()?;
     if parsed.scheme() != "file" {
         return None;
@@ -532,10 +697,17 @@ fn file_uri_to_existing_dir(uri: &str) -> Option<PathBuf> {
     }
     let path = parsed.to_file_path().ok()?;
     let text = path.to_str()?;
-    validate_existing_safe_dir(text)
+    validate_safe_dir_syntax(text)
 }
 
-fn validate_existing_safe_dir(raw: &str) -> Option<PathBuf> {
+#[cfg(test)]
+fn file_uri_to_existing_dir(uri: &str) -> Option<PathBuf> {
+    let path = parse_safe_local_file_uri(uri)?;
+    aim_fs::open_local_dir(&path).ok()?;
+    Some(path)
+}
+
+fn validate_safe_dir_syntax(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if raw != trimmed
         || trimmed.is_empty()
@@ -567,6 +739,11 @@ fn validate_existing_safe_dir(raw: &str) -> Option<PathBuf> {
             }
         }
     }
+    Some(path)
+}
+
+fn validate_existing_safe_dir(raw: &str) -> Option<PathBuf> {
+    let path = validate_safe_dir_syntax(raw)?;
     aim_fs::open_local_dir(&path).ok()?;
     Some(path)
 }
@@ -792,15 +969,18 @@ mod tests {
             (root_id, Classification::VerifiedRoot),
             (sub_id, Classification::Subagent),
         ] {
-            let origin = [
-                conv_dir.join(format!("{id}.db")),
-                ann_dir.join(format!("{id}.pbtxt")),
-            ]
-            .map(|p| Stamp::read(&trusted_file(&p).unwrap()).unwrap());
+            let db_identity =
+                aim_fs::identity(&trusted_file(&conv_dir.join(format!("{id}.db"))).unwrap())
+                    .unwrap();
+            let annotation =
+                Stamp::read(&trusted_file(&ann_dir.join(format!("{id}.pbtxt"))).unwrap()).unwrap();
             cache.agy_meta.insert(
                 id.into(),
                 Cached {
-                    origin,
+                    origin: AgyOrigin {
+                        db_identity,
+                        annotation,
+                    },
                     checked: Instant::now(),
                     metadata: AgyMetadata {
                         classification,
@@ -1202,7 +1382,7 @@ sessions_dir={:?}
         let mut cache = DiscoveryCache::default();
         let reserved = BTreeSet::new();
         assert!(discover_all(&policy, Mode::Live(None), &reserved, &mut cache).is_empty());
-        assert_eq!(cache.agy_meta.len(), 4);
+        assert_eq!(cache.agy_meta.len(), 8);
         assert!(cache
             .agy_meta
             .values()
@@ -1260,12 +1440,16 @@ sessions_dir={:?}
             )
         };
         assert_eq!(inspect().len(), 1);
-        let origin = [&db, &ann].map(|p| Stamp::read(&trusted_file(p).unwrap()).unwrap());
+        let db_identity = aim_fs::identity(&trusted_file(&db).unwrap()).unwrap();
+        let annotation = Stamp::read(&trusted_file(&ann).unwrap()).unwrap();
         let mut cache = DiscoveryCache::default();
         cache.agy_meta.insert(
             "root".into(),
             Cached {
-                origin,
+                origin: AgyOrigin {
+                    db_identity,
+                    annotation,
+                },
                 checked: Instant::now(),
                 metadata: AgyMetadata {
                     classification: Classification::VerifiedRoot,
@@ -1292,5 +1476,286 @@ sessions_dir={:?}
         file.set_modified(SystemTime::now() + Duration::from_secs(86400))
             .unwrap();
         assert!(inspect().is_empty());
+    }
+
+    #[test]
+    fn agy_in_place_db_write_preserves_cache_and_dispatchable_while_inode_swap_invalidates() {
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let ann_dir = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+
+        let id = "11111111-1111-1111-1111-111111111111";
+        let db = conv_dir.join(format!("{id}.db"));
+        let ann = ann_dir.join(format!("{id}.pbtxt"));
+        std::fs::write(&db, b"initial").unwrap();
+        std::fs::write(&ann, br#"title:"Active""#).unwrap();
+
+        let db_identity = aim_fs::identity(&trusted_file(&db).unwrap()).unwrap();
+        let annotation = Stamp::read(&trusted_file(&ann).unwrap()).unwrap();
+        let mut cache = DiscoveryCache::default();
+        cache.agy_meta.insert(
+            id.into(),
+            Cached {
+                origin: AgyOrigin {
+                    db_identity,
+                    annotation,
+                },
+                checked: Instant::now(),
+                metadata: AgyMetadata {
+                    classification: Classification::VerifiedRoot,
+                    cwd: None,
+                },
+            },
+        );
+
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            trusted_sender_hosts: vec!["host-a".into()],
+            allowed_performatives: vec![AllowedPerformative::Request],
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                conversations_dir: Some(conv_dir),
+                annotations_dir: Some(ann_dir),
+                max_sessions: 4,
+                max_age_secs: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let found = discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].dispatchable());
+
+        // Appending to .db in place keeps the same file identity and stays dispatchable & cached.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&db).unwrap();
+            f.write_all(b"-more-sqlite-pages").unwrap();
+        }
+        assert!(found[0].dispatchable());
+        let found2 = discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache);
+        assert_eq!(found2.len(), 1);
+        assert!(found2[0].dispatchable());
+
+        // Replacing .db with a new inode invalidates dispatchable() and cache hit.
+        let replacement = dir.path().join("replacement.db");
+        std::fs::write(&replacement, b"replaced").unwrap();
+        std::fs::rename(&replacement, &db).unwrap();
+        assert!(!found2[0].dispatchable());
+        assert!(discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache).is_empty());
+    }
+
+    #[test]
+    fn agy_wal_mtime_revives_older_db_and_ranks_ahead_of_older_sessions() {
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let ann_dir = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+
+        let wal_id = "22222222-2222-2222-2222-222222222222";
+        let newer_db_id = "33333333-3333-3333-3333-333333333333";
+
+        let now = SystemTime::now();
+        let old_db_time = now - Duration::from_secs(7200);
+        let mid_db_time = now - Duration::from_secs(600);
+
+        let wal_db = conv_dir.join(format!("{wal_id}.db"));
+        let wal_file = conv_dir.join(format!("{wal_id}.db-wal"));
+        std::fs::write(&wal_db, b"old-db").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal_db)
+            .unwrap()
+            .set_modified(old_db_time)
+            .unwrap();
+        std::fs::write(&wal_file, b"fresh-wal").unwrap();
+        std::fs::write(ann_dir.join(format!("{wal_id}.pbtxt")), br#"title:"WAL""#).unwrap();
+
+        let newer_db = conv_dir.join(format!("{newer_db_id}.db"));
+        std::fs::write(&newer_db, b"mid-db").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&newer_db)
+            .unwrap()
+            .set_modified(mid_db_time)
+            .unwrap();
+        std::fs::write(
+            ann_dir.join(format!("{newer_db_id}.pbtxt")),
+            br#"title:"Mid""#,
+        )
+        .unwrap();
+
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                conversations_dir: Some(conv_dir),
+                annotations_dir: Some(ann_dir),
+                max_sessions: 4,
+                max_age_secs: 1800,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let found = discover_all(
+            &policy,
+            Mode::Inspect,
+            &BTreeSet::new(),
+            &mut DiscoveryCache::default(),
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, wal_id);
+        assert_eq!(found[1].id, newer_db_id);
+    }
+
+    #[test]
+    fn parse_metadata_tolerates_deleted_local_workspace_while_rejecting_unsafe_uris() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let existing_ws = dir.path().join("existing-repo");
+        std::fs::create_dir(&existing_ws).unwrap();
+        let deleted_ws = dir.path().join("deleted-worktree");
+        let file_ws = dir.path().join("not-a-dir");
+        std::fs::write(&file_ws, b"file").unwrap();
+
+        let deleted_uri = url::Url::from_directory_path(&deleted_ws)
+            .unwrap()
+            .to_string();
+        let existing_uri = url::Url::from_directory_path(&existing_ws)
+            .unwrap()
+            .to_string();
+        let file_uri = url::Url::from_file_path(&file_ws).unwrap().to_string();
+
+        // Deleted first workspace falls back to existing second workspace.
+        let both = json!({
+            "response": {"conversationMetadata": {"metadata": {
+                "nestingDepth": 0,
+                "workspaceUris": [deleted_uri, existing_uri]
+            }}}
+        });
+        let parsed = parse_metadata(both.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.classification, Classification::VerifiedRoot);
+        assert_eq!(parsed.cwd.as_deref(), Some(existing_ws.as_path()));
+
+        // Only deleted workspace still classifies as VerifiedRoot with cwd=None.
+        let only_deleted = json!({
+            "response": {"conversationMetadata": {"metadata": {
+                "nestingDepth": 0,
+                "workspaces": [{"workspaceFolderAbsoluteUri": deleted_uri}]
+            }}}
+        });
+        let parsed_del = parse_metadata(only_deleted.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed_del.classification, Classification::VerifiedRoot);
+        assert_eq!(parsed_del.cwd, None);
+
+        // Regular file (non-directory) or remote host still fails closed.
+        let file_meta = json!({
+            "response": {"conversationMetadata": {"metadata": {
+                "nestingDepth": 0,
+                "workspaceUris": [file_uri]
+            }}}
+        });
+        assert!(parse_metadata(file_meta.to_string().as_bytes()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_agy_metadata_sets_conversation_id_and_preserves_cached_hits_across_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let ann_dir = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+
+        let hit_id = "44444444-4444-4444-4444-444444444444";
+        let slow_id = "55555555-5555-5555-5555-555555555555";
+        for id in [hit_id, slow_id] {
+            std::fs::write(conv_dir.join(format!("{id}.db")), b"db").unwrap();
+            std::fs::write(ann_dir.join(format!("{id}.pbtxt")), br#"title:"Test""#).unwrap();
+        }
+
+        let mock = dir.path().join("mock-agentapi");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$ANTIGRAVITY_CONVERSATION_ID" != "$2" ]; then
+  exit 2
+fi
+case "$2" in
+  {hit_id})
+    printf '{{"response":{{"conversationMetadata":{{"metadata":{{"nestingDepth":0}}}}}}}}'
+    ;;
+  {slow_id})
+    sleep 2
+    printf '{{"response":{{"conversationMetadata":{{"metadata":{{"nestingDepth":0}}}}}}}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#
+        );
+        std::fs::write(&mock, script).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            query_agy_metadata(&mock, hit_id, Instant::now() + Duration::from_secs(2), None)
+                .unwrap()
+                .classification,
+            Classification::VerifiedRoot
+        );
+
+        let db_identity =
+            aim_fs::identity(&trusted_file(&conv_dir.join(format!("{hit_id}.db"))).unwrap())
+                .unwrap();
+        let annotation =
+            Stamp::read(&trusted_file(&ann_dir.join(format!("{hit_id}.pbtxt"))).unwrap()).unwrap();
+        let mut cache = DiscoveryCache::default();
+        cache.agy_meta.insert(
+            hit_id.into(),
+            Cached {
+                origin: AgyOrigin {
+                    db_identity,
+                    annotation,
+                },
+                checked: Instant::now(),
+                metadata: AgyMetadata {
+                    classification: Classification::VerifiedRoot,
+                    cwd: None,
+                },
+            },
+        );
+
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                conversations_dir: Some(conv_dir),
+                annotations_dir: Some(ann_dir),
+                max_sessions: 4,
+                max_age_secs: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Even when a slow miss exhausts the scan deadline, unexpired cache hit is preserved and returned.
+        let found = agy(
+            &policy,
+            Mode::Live(Some(&mock)),
+            &BTreeSet::new(),
+            &mut cache,
+            Instant::now() + Duration::from_millis(150),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, hit_id);
+        assert!(cache.agy_meta.contains_key(hit_id));
+        assert!(!cache.agy_meta.contains_key(slow_id));
     }
 }
