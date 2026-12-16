@@ -294,8 +294,8 @@ impl ResolvedConfig {
         // `ts_ms`) does not.
         let _ = now_ms;
         let base = self.classify_sender(&msg.sender);
-        if base != PeerTrust::TrustedAgent {
-            return base;
+        if base == PeerTrust::Untrusted {
+            return PeerTrust::Untrusted;
         }
         if let Some(key) = auth_policy.trusted_agent_keys.get(&msg.sender) {
             if verify_message_agent_auth(
@@ -311,10 +311,12 @@ impl ResolvedConfig {
             }
             return PeerTrust::Untrusted;
         }
-        if require_signed || auth_policy.require_trusted_agent_auth {
+        if base == PeerTrust::TrustedAgent
+            && (require_signed || auth_policy.require_trusted_agent_auth)
+        {
             return PeerTrust::Untrusted;
         }
-        PeerTrust::TrustedAgent
+        base
     }
 
     pub fn artifact_policy(&self) -> ArtifactPathPolicy {
@@ -1355,6 +1357,7 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
         ".vscode",
         ".azure",
         ".cargo",
+        ".gemini",
     ];
     if comps.iter().any(|c| SENSITIVE_DIRS.contains(&c.as_str())) {
         return true;
@@ -1427,6 +1430,7 @@ fn is_sensitive_path_lexically(path: &Path) -> bool {
             ".pgpass",
             "claude.md",
             "agents.md",
+            "gemini.md",
             "credentials.json",
         ];
         if SENSITIVE_FILES.contains(&leaf.as_str())

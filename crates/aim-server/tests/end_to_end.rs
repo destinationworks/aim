@@ -5882,3 +5882,178 @@ skip_busy = false
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_failed_policy_upgrade_preserves_floor_and_allows_subsequent_pqc_reload() {
+    use aim_proto::crypto::CryptoPolicy;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let srv_bin = PathBuf::from(env!("CARGO_BIN_EXE_aim-server"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    init_ca(&ca_cert, &ca_key, "AIM Floor Rollback CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let tok1 = generate_token();
+    let tok2 = generate_token();
+    let cfg_path = root.join("server.toml");
+    let data_dir = root.join("data");
+    let key1_path = root.join("mac-v1.key");
+    let key2_path = root.join("mac-v2.key");
+    aim_fs::write_private_atomic(&key1_path, tok1.as_bytes(), false).unwrap();
+    aim_fs::write_private_atomic(&key2_path, tok2.as_bytes(), false).unwrap();
+
+    let pqc_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"pqc\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
+        hash_token_sha384_hex(&tok1),
+    );
+    aim_fs::write_private_atomic(&cfg_path, pqc_toml.as_bytes(), false).unwrap();
+
+    let stderr_path = root.join("server-stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = ChildGuard(
+        Command::new(&srv_bin)
+            .args(["serve", "--config", &cfg_path.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .unwrap(),
+    );
+
+    let url = Url::parse(&format!("https://{listen_addr}/aim")).unwrap();
+    let ready = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let ca_cert = ca_cert.clone();
+        move || {
+            for _ in 0..50 {
+                if AimClient::health_unauth_with_policy(&url, &ca_cert, None, CryptoPolicy::Pqc, 2)
+                    .is_ok()
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ready, "aim-server failed to start");
+
+    // Attempt a SIGHUP upgrade to cnsa2-strict with missing tls_cert so TLS reload fails.
+    let bad_upgrade_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"cnsa2-strict\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        root.join("missing-server.crt").to_string_lossy(),
+        srv_key.to_string_lossy(),
+        hash_token_sha384_hex(&tok1),
+    );
+    aim_fs::write_private_atomic(&cfg_path, bad_upgrade_toml.as_bytes(), true).unwrap();
+
+    let pid = child.0.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .unwrap()
+        .success());
+
+    let saw_tls_fail = tokio::task::spawn_blocking({
+        let stderr_path = stderr_path.clone();
+        move || {
+            for _ in 0..50 {
+                let text = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                if text.contains("tls_reload_failed") {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        saw_tls_fail,
+        "expected tls_reload_failed on invalid cnsa2-strict reload"
+    );
+
+    // Floor on disk must still be "pqc" (not ratcheted to "cnsa2-strict").
+    let floor_raw =
+        aim_fs::read_private_string(&data_dir.join("crypto_policy.floor"), 128).unwrap();
+    assert_eq!(floor_raw.trim(), "pqc");
+
+    // Reverting to pqc + rotating key via SIGHUP must still succeed.
+    let pqc_rotate_toml = format!(
+        "listen = \"{listen_addr}\"\ndata_dir = {:?}\ntls_cert = {:?}\ntls_key = {:?}\ncrypto_policy = \"pqc\"\n\n[[keys]]\nhost = \"macbook\"\nsha384 = \"{}\"\nenabled = true\n",
+        data_dir.to_string_lossy(),
+        srv_cert.to_string_lossy(),
+        srv_key.to_string_lossy(),
+        hash_token_sha384_hex(&tok2),
+    );
+    aim_fs::write_private_atomic(&cfg_path, pqc_rotate_toml.as_bytes(), true).unwrap();
+    assert!(Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .unwrap()
+        .success());
+
+    let client2 = AimClient::from_config(&ResolvedConfig {
+        url,
+        ca_cert,
+        key_file: key2_path,
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::Pqc,
+        default_agent: None,
+        caps: Vec::new(),
+        timeout_secs: 5,
+        trusted_hosts: Vec::new(),
+        trusted_agents: Vec::new(),
+    })
+    .unwrap();
+    let rotated = tokio::task::spawn_blocking(move || {
+        for _ in 0..50 {
+            if client2.status().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(
+        rotated,
+        "subsequent pqc SIGHUP reload after failed upgrade must succeed; stderr={}",
+        std::fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+}
