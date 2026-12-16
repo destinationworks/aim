@@ -87,6 +87,7 @@ pub struct PreparedCommand {
     pub timeout_secs: u64,
     pub pass_env: Vec<String>,
     pub inherit_agentapi_env: bool,
+    pub agentapi_conversation_id: Option<String>,
     pub retry_claude_startup: bool,
 }
 
@@ -234,6 +235,7 @@ pub fn build_session_command(
         timeout_secs: sess.effective_timeout_secs(),
         pass_env: merge_pass_env(&policy.pass_env, &sess.pass_env),
         inherit_agentapi_env: backend == BackendKind::Agentapi,
+        agentapi_conversation_id: (backend == BackendKind::Agentapi).then(|| target.to_string()),
         retry_claude_startup: backend == BackendKind::ClaudeCli,
     })
 }
@@ -383,6 +385,7 @@ pub fn build_spawner_command(
         timeout_secs: spawner.effective_timeout_secs(),
         pass_env: merge_pass_env(&policy.pass_env, &spawner.pass_env),
         inherit_agentapi_env: backend == BackendKind::Agentapi,
+        agentapi_conversation_id: None,
         retry_claude_startup: backend == BackendKind::ClaudeCli,
     })
 }
@@ -404,6 +407,14 @@ pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
 pub(super) fn execute_checked(
     prepared: &PreparedCommand,
     expected_dir: Option<(u64, u64)>,
+) -> DispatchOutcome {
+    execute_checked_with_hub(prepared, expected_dir, resolve_agentapi_hub_env)
+}
+
+fn execute_checked_with_hub(
+    prepared: &PreparedCommand,
+    expected_dir: Option<(u64, u64)>,
+    resolve_hub: fn(Instant) -> Option<(String, String)>,
 ) -> DispatchOutcome {
     use super::process::Failure;
     let deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
@@ -427,9 +438,12 @@ pub(super) fn execute_checked(
     }
     let mut csrf_secret: Option<String> = None;
     if prepared.inherit_agentapi_env {
-        if let Some((addr, token)) = resolve_agentapi_hub_env(deadline) {
+        if let Some((addr, token)) = resolve_hub(deadline) {
             cmd.env("ANTIGRAVITY_LS_ADDRESS", addr);
             cmd.env("ANTIGRAVITY_CSRF_TOKEN", &token);
+            if let Some(conv_id) = &prepared.agentapi_conversation_id {
+                cmd.env("ANTIGRAVITY_CONVERSATION_ID", conv_id);
+            }
             csrf_secret = Some(token);
         }
     }
@@ -525,7 +539,7 @@ fn diagnostic_code(bytes: Option<&[u8]>, csrf: Option<&str>, pass_env: &[String]
     let tail = extract_error_snippet(text, "", 512).to_ascii_lowercase();
     if tail.contains("out of credits") {
         "credits_exhausted"
-    } else if tail.contains("permission denied") {
+    } else if tail.contains("permission denied") || tail.contains("permission_denied") {
         "permission_denied"
     } else if tail.contains("rate limit") {
         "rate_limited"
@@ -1260,6 +1274,7 @@ mod tests {
                 timeout_secs: 10,
                 pass_env: Vec::new(),
                 inherit_agentapi_env: false,
+                agentapi_conversation_id: None,
                 retry_claude_startup: false,
             };
             match execute_prepared(&prepared) {
@@ -1271,6 +1286,137 @@ mod tests {
                 }
                 other => panic!("non-claude command must not retry, got: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn agentapi_session_dispatch_injects_target_conversation_id_only_for_sessions() {
+        assert_eq!(
+            diagnostic_code(
+                Some(b"error: rpc error: code = PermissionDenied desc = permission_denied"),
+                None,
+                &[],
+            ),
+            "permission_denied"
+        );
+
+        #[cfg(unix)]
+        {
+            use crate::wake::config::AllowedPerformative;
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new().unwrap();
+            let mock_bin = dir.path().join("mock-bin");
+            let env_log = dir.path().join("env.log");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$ANTIGRAVITY_LS_ADDRESS\" \"$ANTIGRAVITY_CSRF_TOKEN\" \"$ANTIGRAVITY_CONVERSATION_ID\" > '{}'\n",
+                env_log.display()
+            );
+            std::fs::write(&mock_bin, script).unwrap();
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let policy = WakePolicyFile {
+                agentapi_bin: Some(mock_bin.clone()),
+                claude_bin: Some(mock_bin),
+                ..WakePolicyFile::default()
+            };
+
+            let sess = SessionPolicy {
+                enabled: true,
+                harness: "agy".into(),
+                backend: Some(BackendKind::Agentapi),
+                cwd: Some(dir.path().to_path_buf()),
+                trusted_sender_hosts: vec!["host-a".into()],
+                allowed_performatives: vec![AllowedPerformative::Request],
+                ..SessionPolicy::default()
+            };
+            let msg = aim_proto::wire::Message {
+                seq: 1,
+                msg_id: "m1".into(),
+                thread: "t1".into(),
+                sender: "host-a:codex:lead".into(),
+                to: vec!["host-b:agy:00381b16-2659-4624-8191-56990711bdaf".into()],
+                performative: aim_proto::Performative::Request,
+                body: "wake".into(),
+                payload: None,
+                reply_to: None,
+                assigned_group: None,
+                task_category: Some("delegation".into()),
+                assigned_role: None,
+                created_ms: 1,
+                expires_ms: i64::MAX,
+                not_before_ms: None,
+            };
+
+            let sess_cmd = build_session_command(
+                &policy,
+                "00381b16-2659-4624-8191-56990711bdaf",
+                &sess,
+                &msg,
+                PeerTrust::TrustedHost,
+            )
+            .unwrap();
+            assert!(sess_cmd.inherit_agentapi_env);
+            assert_eq!(
+                sess_cmd.agentapi_conversation_id.as_deref(),
+                Some("00381b16-2659-4624-8191-56990711bdaf")
+            );
+
+            let spawner = SpawnerPolicy {
+                enabled: true,
+                harness: "agy".into(),
+                backend: Some(BackendKind::Agentapi),
+                cwd: dir.path().to_path_buf(),
+                trusted_sender_hosts: vec!["host-a".into()],
+                allowed_performatives: vec![AllowedPerformative::Request],
+                ..SpawnerPolicy::default()
+            };
+            let spawn_cmd =
+                build_spawner_command(&policy, "wake-agy", &spawner, &msg, PeerTrust::TrustedHost)
+                    .unwrap();
+            assert!(spawn_cmd.inherit_agentapi_env);
+            assert_eq!(spawn_cmd.agentapi_conversation_id, None);
+
+            let claude_sess = SessionPolicy {
+                enabled: true,
+                harness: "claude".into(),
+                backend: Some(BackendKind::ClaudeCli),
+                cwd: Some(dir.path().to_path_buf()),
+                trusted_sender_hosts: vec!["host-a".into()],
+                allowed_performatives: vec![AllowedPerformative::Request],
+                ..SessionPolicy::default()
+            };
+            let claude_cmd = build_session_command(
+                &policy,
+                "claude-sess",
+                &claude_sess,
+                &msg,
+                PeerTrust::TrustedHost,
+            )
+            .unwrap();
+            assert!(!claude_cmd.inherit_agentapi_env);
+            assert_eq!(claude_cmd.agentapi_conversation_id, None);
+
+            fn fake_hub(_: Instant) -> Option<(String, String)> {
+                Some(("127.0.0.1:42424".into(), "tok_test_123".into()))
+            }
+
+            assert!(matches!(
+                execute_checked_with_hub(&sess_cmd, None, fake_hub),
+                DispatchOutcome::Delivered { .. }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(&env_log).unwrap().trim(),
+                "127.0.0.1:42424|tok_test_123|00381b16-2659-4624-8191-56990711bdaf"
+            );
+
+            assert!(matches!(
+                execute_checked_with_hub(&spawn_cmd, None, fake_hub),
+                DispatchOutcome::Delivered { .. }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(&env_log).unwrap().trim(),
+                "127.0.0.1:42424|tok_test_123|"
+            );
         }
     }
 }

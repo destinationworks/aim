@@ -375,6 +375,7 @@ pass_env = [{dangerous:?}]
             timeout_secs: 10,
             pass_env: vec!["AIM_TEST_ALLOWED_VAR".into()],
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: false,
         };
         match execute_prepared(&cmd) {

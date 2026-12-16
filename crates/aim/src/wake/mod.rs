@@ -2862,6 +2862,7 @@ require_group = false
             timeout_secs: 10,
             pass_env: Vec::new(),
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: false,
         };
         match execute_prepared(&prepared) {
@@ -3281,6 +3282,7 @@ require_agent_auth=true
             timeout_secs: 10,
             pass_env: Vec::new(),
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: false,
         };
         assert!(matches!(
@@ -3297,6 +3299,7 @@ require_agent_auth=true
             timeout_secs: 10,
             pass_env: Vec::new(),
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: false,
         };
         assert!(matches!(
@@ -3321,6 +3324,7 @@ require_agent_auth=true
             timeout_secs: 10,
             pass_env: Vec::new(),
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: false,
         };
         match execute_prepared(&banner_script) {
@@ -3353,6 +3357,7 @@ require_agent_auth=true
             timeout_secs: 10,
             pass_env: Vec::new(),
             inherit_agentapi_env: false,
+            agentapi_conversation_id: None,
             retry_claude_startup: true,
         };
         assert!(matches!(
