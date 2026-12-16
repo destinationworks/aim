@@ -149,6 +149,15 @@ fn default_claude_discovery_max_sessions() -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryPolicy {
+    /// On pre-presence hubs only, use live registrations already granted the wake capability.
+    #[serde(default)]
+    pub allow_legacy_registered_wake: bool,
+    #[serde(default)]
+    pub allow_broadcast: bool,
+    #[serde(default)]
+    pub share_titles: bool,
+    #[serde(default)]
+    pub log_working_dirs: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_discovery_refresh_secs")]
@@ -182,6 +191,10 @@ impl Default for DiscoveryPolicy {
         Self {
             enabled: false,
             refresh_secs: default_discovery_refresh_secs(),
+            allow_legacy_registered_wake: false,
+            allow_broadcast: false,
+            share_titles: false,
+            log_working_dirs: false,
             trusted_sender_hosts: Vec::new(),
             allowed_performatives: Vec::new(),
             allowed_groups: Vec::new(),
@@ -289,6 +302,7 @@ impl DiscoveryPolicy {
     pub fn to_agy_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
         SessionPolicy {
             enabled: true,
+            allow_broadcast: self.allow_broadcast,
             harness: "agy".to_string(),
             backend: Some(self.agy.backend.unwrap_or(BackendKind::Agentapi)),
             target_id: None,
@@ -313,6 +327,7 @@ impl DiscoveryPolicy {
     pub fn to_claude_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
         SessionPolicy {
             enabled: true,
+            allow_broadcast: self.allow_broadcast,
             harness: "claude".to_string(),
             backend: Some(BackendKind::ClaudeCli),
             target_id: None,
@@ -370,6 +385,9 @@ fn default_max_concurrent() -> u32 {
 pub struct SessionPolicy {
     #[serde(default)]
     pub enabled: bool,
+    /// Exact recipients only unless the owner explicitly enables broad selectors.
+    #[serde(default)]
+    pub allow_broadcast: bool,
     #[serde(default = "default_harness")]
     pub harness: String,
     #[serde(default)]
@@ -487,7 +505,7 @@ impl SessionPolicy {
     ) -> MessageRule<'a> {
         MessageRule {
             is_spawner: false,
-            allow_broadcast: true,
+            allow_broadcast: self.allow_broadcast,
             harness: &self.harness,
             target_session,
             local_host,
@@ -756,7 +774,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
         if sess.enabled {
             validate_rule(id, &sess.as_rule(id, None), false)?;
             if let Some(cwd) = &sess.cwd {
-                if !cwd.is_dir() {
+                if aim_fs::open_local_dir(cwd).is_err() {
                     return Err(format!(
                         "session '{id}' cwd {} does not exist or is not a directory",
                         cwd.display()
@@ -827,7 +845,7 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
         }
         if spawner.enabled {
             validate_rule(id, &spawner.as_rule(id, None), true)?;
-            if !spawner.cwd.is_dir() {
+            if aim_fs::open_local_dir(&spawner.cwd).is_err() {
                 return Err(format!(
                     "spawner '{id}' cwd {} does not exist or is not a directory",
                     spawner.cwd.display()
@@ -1117,7 +1135,9 @@ pub fn is_allowed_pass_env_name(name: &str) -> bool {
     }
     !matches!(
         upper.as_str(),
-        "AIM_KEY_FILE"
+        "ANTIGRAVITY_CSRF_TOKEN"
+            | "ANTIGRAVITY_LS_ADDRESS"
+            | "AIM_KEY_FILE"
             | "AIM_KEY_PASSPHRASE"
             | "AIM_WAKE_CONFIG"
             | "AIM_AGENT_SIGNING_KEY_FILE"
@@ -1143,7 +1163,24 @@ fn validate_pass_env_list(label: &str, vars: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn validate_local_path(field: &str, path: &Path) -> Result<(), String> {
+    use std::path::{Component, Prefix};
+    if path.components().any(|part| match part {
+        Component::Prefix(p) => !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        Component::Normal(name) => name.to_string_lossy().contains(':'),
+        _ => false,
+    }) {
+        return Err(format!(
+            "{field} must be a local path without alternate streams"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_key_file_path(field: &str, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    validate_local_path(field, path)?;
     let raw = path
         .to_str()
         .ok_or_else(|| format!("{field} must be valid UTF-8"))?;
@@ -1168,6 +1205,8 @@ fn validate_key_file_path(field: &str, path: &Path) -> Result<(), String> {
 }
 
 fn validate_bin_path(field: &str, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    validate_local_path(field, path)?;
     let raw = path
         .to_str()
         .ok_or_else(|| format!("{field} must be valid UTF-8"))?;
@@ -1312,19 +1351,29 @@ pub fn evaluate_message(
     if rule.require_group && msg.assigned_group.is_none() {
         return FilterDecision::Skip("message lacks required server-assigned group".into());
     }
-    if rule.is_spawner && !rule.allow_broadcast && msg.assigned_group.is_none() {
-        let has_targeted_recipient = msg.to.iter().any(|sel| {
-            matches!(
-                aim_proto::Selector::parse(sel),
-                Ok(aim_proto::Selector::Agent(id))
-                    if id.harness == rule.harness
-                        && id.session == rule.target_session
-                        && rule.local_host.is_none_or(|host| id.host == host)
-            )
-        });
+    if msg.performative.is_request()
+        && msg.reply_to.is_none()
+        && msg
+            .task_category
+            .as_deref()
+            .is_none_or(|cat| check_name("task category", cat).is_err())
+    {
+        return FilterDecision::Skip("automatic request requires task_category".into());
+    }
+    if !rule.allow_broadcast && msg.assigned_group.is_none() {
+        let has_targeted_recipient = msg.to.len() == 1
+            && msg.to.iter().any(|sel| {
+                matches!(
+                    aim_proto::Selector::parse(sel),
+                    Ok(aim_proto::Selector::Agent(id))
+                        if id.harness == rule.harness
+                            && id.session == rule.target_session
+                            && rule.local_host == Some(id.host.as_str())
+                )
+            });
         if !has_targeted_recipient {
             return FilterDecision::Skip(
-                "broadcast or indirect selector cannot trigger spawner without assigned_group or allow_broadcast = true"
+                "broadcast or indirect selector cannot trigger wake without assigned_group or allow_broadcast = true"
                     .into(),
             );
         }
@@ -1351,14 +1400,15 @@ pub fn evaluate_message(
         return FilterDecision::Skip("message already expired".into());
     }
     if let Some(not_before) = msg.not_before_ms {
+        let max_horizon = msg
+            .created_ms
+            .saturating_add((rule.max_schedule_delay_secs as i64).saturating_mul(1000));
+        if rule.max_schedule_delay_secs == 0 || not_before > max_horizon {
+            return FilterDecision::Skip(
+                "not_before_ms exceeds policy max_schedule_delay_secs".into(),
+            );
+        }
         if not_before > now_ms {
-            let max_horizon =
-                now_ms.saturating_add((rule.max_schedule_delay_secs as i64).saturating_mul(1000));
-            if rule.max_schedule_delay_secs == 0 || not_before > max_horizon {
-                return FilterDecision::Skip(
-                    "not_before_ms exceeds policy max_schedule_delay_secs".into(),
-                );
-            }
             return FilterDecision::DeferUntil(not_before);
         }
     }

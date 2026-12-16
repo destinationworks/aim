@@ -49,6 +49,16 @@ impl WaiterTracker {
         }
     }
 
+    pub fn active_for(&self, host: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_per_host
+            .get(host)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn try_acquire(self: &Arc<Self>, host: &str) -> Result<WaiterGuard, String> {
         let mut state = self
             .state
@@ -418,6 +428,7 @@ async fn audit_auth_middleware(
 pub fn build_router(base_path: &str, state: HubState) -> Router {
     let write_limited = Router::new()
         .route("/v1/register", post(register_handler))
+        .route("/v1/wake/presence", post(wake_presence_handler))
         .route("/v1/deregister", post(deregister_handler))
         .route("/v1/send", post(send_handler))
         .route("/v1/claim", post(claim_handler))
@@ -551,6 +562,24 @@ async fn health_handler() -> Json<HealthResponse> {
 
 async fn version_handler() -> Json<BuildInfo> {
     Json(aim_proto::local_build_info(false))
+}
+
+async fn wake_presence_handler(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    Json(req): Json<aim_proto::wire::WakePresence>,
+) -> Result<Json<aim_proto::wire::WakePresenceResponse>, ApiError> {
+    let store = state.store.clone();
+    let caller = host.clone();
+    let result = blocking(move || store.wake_presence(&caller, req)).await;
+    if let Err(ApiError(err)) = &result {
+        if is_authz_denial(err) {
+            state
+                .audit
+                .record_authz_deny(&host, "wake_presence", store_error_reason(err));
+        }
+    }
+    result.map(Json)
 }
 
 async fn register_handler(

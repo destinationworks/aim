@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{load_agent_auth_key, sign_send_request, ResolvedConfig, SecretKey};
 
-const MAX_JSON_RESPONSE: u64 = 4 * 1024 * 1024;
+pub(crate) const RESPONSE_LIMIT_ERROR: &str = "AIM response exceeds JSON byte limit";
 
 fn validate_agent(agent: &str) -> Result<(), String> {
     aim_proto::AgentId::validate_identity(agent)
@@ -173,6 +173,20 @@ impl AimClient {
     pub fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, String> {
         req.validate()?;
         self.post_json("/v1/register", req)
+    }
+
+    /// Unsupported endpoints are distinct from registration denial or a transport failure.
+    /// Never replace a presence update with a metadata-overwriting register call.
+    pub fn wake_presence_if_supported(
+        &self,
+        req: &aim_proto::wire::WakePresence,
+    ) -> Result<Option<aim_proto::wire::WakePresenceResponse>, String> {
+        req.validate()?;
+        let resp = self.post_response("/v1/wake/presence", req)?;
+        if matches!(resp.status().as_u16(), 404 | 405 | 501) {
+            return Ok(None);
+        }
+        parse_json_response(resp).map(Some)
     }
 
     pub fn deregister(&self, req: &DeregisterRequest) -> Result<DeregisterResponse, String> {
@@ -472,15 +486,17 @@ impl AimClient {
         suffix: &str,
         body: &Req,
     ) -> Result<Resp, String> {
+        parse_json_response(self.post_response(suffix, body)?)
+    }
+
+    fn post_response(&self, suffix: &str, body: &impl Serialize) -> Result<Response<Body>, String> {
         let url = self.endpoint(suffix)?;
         let auth = self.key.bearer_header();
-        let resp = self
-            .agent
+        self.agent
             .post(url.as_str())
             .header("Authorization", auth.as_str())
             .send_json(body)
-            .map_err(|e| format!("HTTPS request failed: {e}"))?;
-        parse_json_response(resp)
+            .map_err(|e| format!("HTTPS request failed: {e}"))
     }
 }
 
@@ -752,10 +768,21 @@ fn parse_json_response<T: DeserializeOwned>(mut resp: Response<Body>) -> Result<
     if status >= 400 {
         return Err(extract_error_message(status, &mut resp));
     }
-    resp.body_mut()
+    // Keep the transport size signal distinct from a JSON syntax error. Streaming
+    // through serde_json first can wrap a read-limit error as a parse failure.
+    let bytes = resp
+        .body_mut()
         .with_config()
-        .limit(MAX_JSON_RESPONSE)
-        .read_json::<T>()
+        .limit(aim_proto::MAX_JSON_RESPONSE_BYTES as u64 + 1)
+        .read_to_vec()
+        .map_err(|e| match e {
+            ureq::Error::BodyExceedsLimit(_) => RESPONSE_LIMIT_ERROR.to_owned(),
+            _ => format!("failed to read AIM response: {e}"),
+        })?;
+    if bytes.len() > aim_proto::MAX_JSON_RESPONSE_BYTES {
+        return Err(RESPONSE_LIMIT_ERROR.to_owned());
+    }
+    serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid JSON response from AIM server: {e}"))
 }
 
@@ -777,5 +804,29 @@ fn extract_error_message(status: u16, resp: &mut Response<Body>) -> String {
         format!("AIM server error ({status})")
     } else {
         format!("AIM server error ({status}): {snippet}")
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn response_limit_is_distinct_from_bad_json_and_accepts_exact_budget() {
+        let parse = |size| {
+            let mut bytes = vec![b' '; size];
+            bytes[0] = b'7';
+            parse_json_response::<u8>(Response::new(Body::builder().data(bytes)))
+        };
+        let max = aim_proto::MAX_JSON_RESPONSE_BYTES;
+        assert_eq!(parse(max).unwrap(), 7);
+        for size in [max + 1, max + 1024] {
+            assert_eq!(parse(size).unwrap_err(), RESPONSE_LIMIT_ERROR);
+        }
+        let invalid = Response::new(Body::builder().data(b"{".to_vec()));
+        assert_ne!(
+            parse_json_response::<Value>(invalid).unwrap_err(),
+            RESPONSE_LIMIT_ERROR
+        );
     }
 }

@@ -94,6 +94,24 @@ async fn start_harness_with(
     groups: Vec<GroupConfig>,
     tweak: impl FnOnce(&mut ServerConfig),
 ) -> Harness {
+    start_controlled_harness(groups, tweak, None).await
+}
+
+#[derive(Clone, Default)]
+struct WakeControls {
+    waiters:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<aim_server::handlers::WaiterTracker>>>,
+    fail_chunk_zero: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deny_presence: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    legacy_code: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    presence_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn start_controlled_harness(
+    groups: Vec<GroupConfig>,
+    tweak: impl FnOnce(&mut ServerConfig),
+    controls: Option<WakeControls>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -146,9 +164,66 @@ async fn start_harness_with(
     let handle = Handle::new();
     let srv_handle = handle.clone();
     let addr: SocketAddr = cfg.listen_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = serve_with_handle(cfg, addr, srv_handle, None).await;
-    });
+    if let Some(control) = controls {
+        use axum::{
+            extract::Request,
+            http::StatusCode,
+            middleware::{from_fn, Next},
+            response::IntoResponse,
+        };
+        use std::sync::atomic::Ordering;
+        let tls = aim_server::load_tls_config(&cfg.tls_cert, &cfg.tls_key)
+            .await
+            .unwrap();
+        let state = aim_server::build_hub_state(&cfg).unwrap();
+        assert!(control.waiters.set(state.waiter_tracker.clone()).is_ok());
+        let app = aim_server::handlers::build_router(&cfg.base_path, state).layer(from_fn(
+            move |req: Request, next: Next| {
+                let flags = control.clone();
+                async move {
+                    let presence = req.uri().path().ends_with("/wake/presence");
+                    if presence {
+                        flags.presence_calls.fetch_add(1, Ordering::SeqCst);
+                        if flags.deny_presence.load(Ordering::SeqCst) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                    }
+                    let legacy = flags.legacy_code.load(Ordering::SeqCst);
+                    if legacy != 0 && (presence || req.uri().path().ends_with("/inbox/multi")) {
+                        return StatusCode::from_u16(legacy).unwrap().into_response();
+                    }
+                    if req.uri().path().ends_with("/inbox/multi")
+                        && flags.fail_chunk_zero.load(Ordering::SeqCst)
+                    {
+                        let (parts, body) = req.into_parts();
+                        let data = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                        let multi: aim_proto::wire::MultiInboxRequest =
+                            serde_json::from_slice(&data).unwrap();
+                        if multi
+                            .agents
+                            .iter()
+                            .any(|a| a.agent == "claude:static-sess-00")
+                        {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        return next.run(Request::from_parts(parts, data.into())).await;
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        tokio::spawn(async move {
+            axum_server::bind_rustls(addr, tls)
+                .handle(srv_handle)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = serve_with_handle(cfg, addr, srv_handle, None).await;
+        });
+    }
 
     let bound = handle.listening().await.expect("server bound");
     let base_url = Url::parse(&format!("https://127.0.0.1:{}/aim", bound.port())).unwrap();
@@ -2469,6 +2544,22 @@ async fn version_cli_http_and_mcp_work_end_to_end() {
     .unwrap();
 }
 
+fn wake_command(binary: &Path, root: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.env_clear()
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("TMPDIR", root)
+        .env("TEMP", root)
+        .env("TMP", root);
+    for key in ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
 fn compile_mock_cli(dir: &Path) -> PathBuf {
     let src = dir.join("mock_cli.rs");
     let bin = dir.join(if cfg!(windows) {
@@ -2495,6 +2586,17 @@ fn escape_json(s: &str) -> String {
     out
 }
 fn main() {
+    if std::env::args().nth(1).as_deref()==Some("get-conversation-metadata") {
+        let root=std::env::current_exe().unwrap().parent().unwrap().to_owned();
+        std::fs::write(root.join("metadata.called"),b"yes").unwrap();
+        match std::env::args().nth(2).unwrap().as_str() {
+            "fail"=>std::process::exit(1),
+            "malformed"=>println!("{{}}"),
+            "subagent"=>println!("{{\"response\":{{\"conversationMetadata\":{{\"metadata\":{{\"nestingDepth\":1,\"parentConversationId\":\"root\"}}}}}}}}"),
+            _=>println!("{{\"response\":{{\"conversationMetadata\":{{\"metadata\":{{\"nestingDepth\":0,\"workspaceUris\":[]}}}}}}}}"),
+        }
+        return
+    }
     let log = std::env::var("AIM_WAKE_MOCK_LOG").expect("AIM_WAKE_MOCK_LOG");
     let cwd = std::env::current_dir().unwrap().display().to_string();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2514,7 +2616,15 @@ fn main() {
     );
     let mut f = OpenOptions::new().create(true).append(true).open(log).unwrap();
     f.write_all(line.as_bytes()).unwrap();
-    println!("mock-dispatched");
+    println!("mock-private-stdout-canary");
+    if stdin_buf.contains("fail-after-side-effect"){
+        eprintln!("{}mock-private-stderr-canary Claude Code is still loading your organization's settings.", "x".repeat(16380));
+        std::process::exit(1);
+    }
+    if stdin_buf.contains("hold-active-dispatch") {
+        std::fs::write("running.pid",std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }
 "#;
     std::fs::write(&src, code).unwrap();
@@ -2567,7 +2677,7 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
         let trusted_cfg = root.join("trusted-config.toml");
 
         // 1. Missing policy fails closed on `--once`, while `--status` reports enabled=false.
-        let status_out = Command::new(&aim_bin)
+        let status_out = wake_command(&aim_bin, root)
             .args(["wake", "--status", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2579,7 +2689,7 @@ async fn aim_wake_e2e_handles_session_wake_group_spawn_schedule_and_fail_closed(
         assert_eq!(status_json["enabled"], false);
         assert_eq!(status_json["policy_exists"], false);
 
-        let disabled_once = Command::new(&aim_bin)
+        let disabled_once = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2688,7 +2798,7 @@ require_group = false
         .unwrap();
 
         // Run 1: registers all 6 targets on hub and sets initial seq_head baseline.
-        let run1 = Command::new(&aim_bin)
+        let run1 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2838,7 +2948,7 @@ require_group = false
         .unwrap();
 
         // Run 2: delivers A, B, agy-cli, codex, orust; skips C; defers D.
-        let run2 = Command::new(&aim_bin)
+        let run2 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2858,7 +2968,7 @@ require_group = false
         assert_eq!(run2_json["deferred"], 1);
 
         // Run 3 immediately: idempotent, 0 new dispatches.
-        let run3 = Command::new(&aim_bin)
+        let run3 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2883,7 +2993,7 @@ require_group = false
         if wait_ms > 0 {
             std::thread::sleep(Duration::from_millis(wait_ms as u64));
         }
-        let run4 = Command::new(&aim_bin)
+        let run4 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -2999,7 +3109,7 @@ require_group = false
             not_before_ms: None,
         })
         .unwrap();
-        let run5 = Command::new(&aim_bin)
+        let run5 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5418,7 +5528,7 @@ async fn wake_discovery_for_agy_and_claude_and_mcp_status_trust_notice() {
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let scenario = move || {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let mock_bin = compile_mock_cli(root);
@@ -5441,6 +5551,10 @@ async fn wake_discovery_for_agy_and_claude_and_mcp_status_trust_notice() {
         )
         .unwrap();
 
+        for id in ["fail", "subagent", "malformed"] {
+            std::fs::write(conv_dir.join(format!("{id}.db")), b"db").unwrap();
+            std::fs::write(ann_dir.join(format!("{id}.pbtxt")), b"title: private").unwrap();
+        }
         let claude_sess_file = claude_dir.join("15376.json");
         let write_claude_sess = |status: &str| {
             let payload = serde_json::json!({
@@ -5490,7 +5604,7 @@ skip_busy = true
         aim_fs::write_private_atomic(&policy_path, policy_toml.as_bytes(), true).unwrap();
 
         // 1. `aim wake --status` reports discovered_session targets.
-        let status_out = Command::new(&aim_bin)
+        let status_out = wake_command(&aim_bin, root)
             .args(["wake", "--status", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5504,12 +5618,47 @@ skip_busy = true
         assert!(targets
             .iter()
             .any(|t| t["agent"] == format!("agy:{agy_id}") && t["kind"] == "discovered_session"));
-        assert!(targets.iter().any(
-            |t| t["agent"] == format!("claude:{claude_id}") && t["kind"] == "discovered_session"
-        ));
+        assert!(targets
+            .iter()
+            .any(|t| t["agent"] == format!("claude:{claude_id}")
+                && t["kind"] == "discovered_session"));
+
+        assert!(targets.iter().any(|t| t["agent"] == format!("agy:{agy_id}")
+            && t["metadata"] == "unknown"
+            && t["enabled"] == false));
+        let dry = wake_command(&aim_bin, root)
+            .args(["wake", "--dry-run", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(root.join("dry.json"))
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .output()
+            .unwrap();
+        assert!(dry.status.success());
+        assert!(!root.join("metadata.called").exists());
+        let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(dry["metadata_unknown"].as_array().unwrap().len(), 4);
+
+        let live = wake_command(&aim_bin, root)
+            .args(["wake", "--status", "--probe-metadata", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .output()
+            .unwrap();
+        assert!(live.status.success() && root.join("metadata.called").exists());
+        let inspected: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+        assert!(inspected["targets"].as_array().unwrap().iter().any(|t| {
+            t["agent"] == format!("agy:{agy_id}") && t["metadata"] == "verified_root"
+        }));
+        std::fs::remove_file(root.join("metadata.called")).unwrap();
 
         // 2. First wake run bootstraps both discovered sessions and emits stderr logs.
-        let run1 = Command::new(&aim_bin)
+        let run1 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5532,6 +5681,28 @@ skip_busy = true
         assert!(run1_stderr.contains(&format!("discovered live session claude:{claude_id}")));
         let run1_json: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
         assert_eq!(run1_json["registered"], 2);
+        assert!(root.join("metadata.called").exists());
+        assert!(!run1_stderr.contains(work_dir.to_string_lossy().as_ref()));
+        for (to, performative) in [
+            (format!("macbook:agy:{agy_id}"), Performative::Request),
+            ("host:macbook".to_owned(), Performative::Query),
+        ] {
+            wks.send(&SendRequest {
+                agent: "codex:coord".into(),
+                to: vec![to],
+                performative,
+                thread: None,
+                reply_to: None,
+                body: "should stay manual".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(300),
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+            .unwrap();
+        }
 
         // 3. Send direct REQUESTs to both discovered sessions; Claude is busy so only Agy wakes now.
         wks.send(&SendRequest {
@@ -5545,7 +5716,7 @@ skip_busy = true
             idempotency_key: None,
             expires_in_secs: Some(300),
             lease_secs: None,
-            task_category: None,
+            task_category: Some("platform-verification".into()),
             not_before_ms: None,
         })
         .unwrap();
@@ -5560,12 +5731,12 @@ skip_busy = true
             idempotency_key: None,
             expires_in_secs: Some(300),
             lease_secs: None,
-            task_category: None,
+            task_category: Some("platform-verification".into()),
             not_before_ms: None,
         })
         .unwrap();
 
-        let run2 = Command::new(&aim_bin)
+        let run2 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5583,7 +5754,7 @@ skip_busy = true
 
         // 4. Mark Claude idle -> next wake dispatches the queued Claude message.
         write_claude_sess("idle");
-        let run3 = Command::new(&aim_bin)
+        let run3 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5610,6 +5781,54 @@ skip_busy = true
         assert_eq!(entries[1]["args"][0], "--resume");
         assert_eq!(entries[1]["args"][1], claude_id);
 
+        wks.send(&SendRequest {
+            agent: "codex:coord".into(),
+            to: vec![format!("macbook:claude:{claude_id}")],
+            performative: Performative::Request,
+            thread: None,
+            reply_to: None,
+            body: "fail-after-side-effect".into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("platform-verification".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+        let failed = wake_command(&aim_bin, root)
+            .args(["wake", "--once", "--policy"])
+            .arg(&policy_path)
+            .arg("--state")
+            .arg(&state_path)
+            .env("AIM_CONFIG", &isolated_cfg)
+            .env("AIM_URL", base_url.as_str())
+            .env("AIM_CA_CERT", &ca_cert)
+            .env("AIM_KEY_FILE", &mac_key)
+            .env("AIM_WAKE_MOCK_LOG", &log_file)
+            .output()
+            .unwrap();
+        let persisted = std::fs::read_to_string(&state_path).unwrap();
+        assert!(persisted.contains("uncertain"));
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap().lines().count(),
+            3
+        );
+        for data in [
+            &failed.stderr,
+            &failed.stdout,
+            &run2.stderr,
+            &run2.stdout,
+            &run3.stderr,
+            &run3.stdout,
+        ] {
+            assert!(!String::from_utf8_lossy(data).contains("mock-private-"));
+        }
+        assert!(!persisted.contains("mock-private-"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&failed.stdout).unwrap()["failed"],
+            1
+        );
         // 5. MCP `aim_status` uses TRUSTED_PEER_NOTICE when all entries match trusted_hosts,
         //    and flips to UNTRUSTED_NOTICE when an untrusted host registers.
         let trusted_cfg = root.join("trusted.toml");
@@ -5621,7 +5840,7 @@ skip_busy = true
         .unwrap();
 
         let call_mcp_status = || {
-            let mut child = Command::new(&aim_bin)
+            let mut child = wake_command(&aim_bin, root)
                 .arg("mcp")
                 .env("AIM_CONFIG", &trusted_cfg)
                 .env("AIM_URL", base_url.as_str())
@@ -5676,14 +5895,19 @@ skip_busy = true
             .as_str()
             .unwrap();
         assert_eq!(notice_mixed, aim_proto::UNTRUSTED_NOTICE);
-    })
-    .await
-    .unwrap();
+    };
+    tokio::task::spawn_blocking(scenario).await.unwrap();
 }
 
 #[tokio::test]
-async fn wake_multi_inbox_chunking_and_sigterm() {
-    let h = start_harness().await;
+async fn wake_multi_inbox_second_chunk_only_and_partial_failure() {
+    let controls = WakeControls::default();
+    let h = start_controlled_harness(
+        vec![],
+        |cfg| cfg.writes_per_minute_per_host = 2000,
+        Some(controls.clone()),
+    )
+    .await;
     let aim_bin = aim_binary();
     let isolated_cfg = h.isolated_config();
     let wks = h.client_for(&h.wks_key);
@@ -5691,7 +5915,7 @@ async fn wake_multi_inbox_chunking_and_sigterm() {
     let ca_cert = h.ca_cert.clone();
     let mac_key = h.mac_key.clone();
 
-    tokio::task::spawn_blocking(move || {
+    let scenario = move || {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let mock_bin = compile_mock_cli(root);
@@ -5751,7 +5975,7 @@ skip_busy = false
         aim_fs::write_private_atomic(&policy_path, toml_buf.as_bytes(), true).unwrap();
 
         // Cycle 1: 67 targets (> MAX_MULTI_INBOX_AGENTS = 64) bootstrap across 2 multi-inbox chunks.
-        let run1 = Command::new(&aim_bin)
+        let run1 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5773,7 +5997,7 @@ skip_busy = false
 
         // Send messages targeting both chunk 0 and chunk 1.
         let first_agent = all_agents.first().unwrap().clone();
-        let last_agent = all_agents.last().unwrap().clone();
+        let last_agent = "macbook:claude:disc-sess-00".to_string();
         for (target_agent, body) in [
             (first_agent.clone(), "chunk-zero-wake"),
             (last_agent.clone(), "chunk-one-wake"),
@@ -5789,13 +6013,13 @@ skip_busy = false
                 idempotency_key: None,
                 expires_in_secs: Some(300),
                 lease_secs: None,
-                task_category: None,
+                task_category: Some("platform-verification".into()),
                 not_before_ms: None,
             })
             .unwrap();
         }
 
-        let run2 = Command::new(&aim_bin)
+        let run2 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
             .arg("--state")
@@ -5814,12 +6038,42 @@ skip_busy = false
         let raw_log = std::fs::read_to_string(&log_file).unwrap();
         assert_eq!(raw_log.lines().count(), 2);
 
-        // Verify SIGTERM triggers prompt daemon shutdown on Unix without hanging for full 25s wait.
-        #[cfg(unix)]
-        {
-            use std::io::{BufRead, BufReader};
-            let mut daemon = Command::new(&aim_bin)
-                .args(["wake", "--wait", "25", "--policy"])
+        let rows: Vec<serde_json::Value> = raw_log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for (target, body) in [
+            ("static-sess-00", "chunk-zero-wake"),
+            ("disc-sess-00", "chunk-one-wake"),
+        ] {
+            assert!(rows
+                .iter()
+                .any(|r| r["args"][1] == target && r["stdin"].as_str().unwrap().contains(body)));
+        }
+        assert_eq!(run2_json["succeeded"], 2);
+        for (i, fail) in [false, true].into_iter().enumerate() {
+            let body = format!("chunk-one-only-{i}");
+            let sent = wks
+                .send(&SendRequest {
+                    agent: "codex:coord".into(),
+                    to: vec![last_agent.clone()],
+                    performative: Performative::Request,
+                    thread: None,
+                    reply_to: None,
+                    body: body.clone(),
+                    payload: None,
+                    idempotency_key: None,
+                    expires_in_secs: Some(300),
+                    lease_secs: None,
+                    task_category: Some("platform-verification".into()),
+                    not_before_ms: None,
+                })
+                .unwrap();
+            controls
+                .fail_chunk_zero
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+            let result = wake_command(&aim_bin, root)
+                .args(["wake", "--once", "--policy"])
                 .arg(&policy_path)
                 .arg("--state")
                 .arg(&state_path)
@@ -5828,59 +6082,513 @@ skip_busy = false
                 .env("AIM_CA_CERT", &ca_cert)
                 .env("AIM_KEY_FILE", &mac_key)
                 .env("AIM_WAKE_MOCK_LOG", &log_file)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+                .output()
                 .unwrap();
+            assert!(result.status.success());
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["succeeded"], 1);
+            assert_eq!(report["errors"].as_array().unwrap().is_empty(), !fail);
+            let state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(state["agents"]["claude:disc-sess-00"]["cursor"], sent.seq);
+            assert_eq!(
+                state["agents"]["claude:static-sess-00"]["cursor"],
+                sent.seq - u64::from(fail)
+            );
+            let log = std::fs::read_to_string(&log_file).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(log.lines().next_back().unwrap()).unwrap();
+            assert_eq!(last["args"][1], "disc-sess-00");
+            assert!(last["stdin"].as_str().unwrap().contains(&body));
+            assert_eq!(log.lines().count(), 3 + i);
+        }
+    };
+    tokio::task::spawn_blocking(scenario).await.unwrap();
+}
 
-            let pid = daemon.id();
-            let stderr = daemon.stderr.take().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let stderr_reader = std::thread::spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                let mut full = String::new();
-                let mut signalled_ready = false;
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    full.push_str(&line);
-                    if !signalled_ready && line.contains("[aim-wake] INFO: starting") {
-                        signalled_ready = true;
-                        let _ = tx.send(());
-                    }
-                    line.clear();
+#[cfg(unix)]
+#[tokio::test]
+async fn wake_single_chunk_outstanding_long_poll_signals_and_active_dispatch() {
+    use std::process::Child;
+    struct Watchdog(Child);
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    for (signal, active) in [("-TERM", false), ("-INT", false), ("-TERM", true)] {
+        let control = WakeControls::default();
+        let h = start_controlled_harness(vec![], |_| {}, Some(control.clone())).await;
+        let sender = h.client_for(&h.wks_key);
+        let scenario = move || {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            let mock = compile_mock_cli(root);
+            let config = root.join("wake.toml");
+            let state = root.join("state.json");
+            let session = root.join("session.json");
+            let set_status = |status: &str| {
+                std::fs::write(&session,serde_json::json!({"pid":std::process::id(),"sessionId":"one","cwd":root,"kind":"interactive","status":status}).to_string()).unwrap();
+            };
+            set_status("idle");
+            let toml = format!(
+                r#"
+enabled=true
+claude_bin={mock:?}
+pass_env=["AIM_WAKE_MOCK_LOG"]
+[discovery]
+enabled=true
+trusted_sender_hosts=["workstation"]
+allowed_performatives=["REQUEST"]
+refresh_secs=60
+[discovery.claude]
+enabled=true
+sessions_dir={root:?}
+skip_busy=true
+"#
+            );
+            aim_fs::write_private_atomic(&config, toml.as_bytes(), false).unwrap();
+            let mut daemon = Watchdog(
+                wake_command(&aim_binary(), root)
+                    .args(["wake", "--wait", "25", "--policy"])
+                    .arg(&config)
+                    .arg("--state")
+                    .arg(&state)
+                    .env("AIM_URL", h.base_url.as_str())
+                    .env("AIM_CONFIG", h.isolated_config())
+                    .env("AIM_KEY_FILE", &h.mac_key)
+                    .env("AIM_CA_CERT", &h.ca_cert)
+                    .env("AIM_WAKE_MOCK_LOG", root.join("dispatches"))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while control.waiters.get().unwrap().active_for("macbook") != 1 {
+                assert!(
+                    Instant::now() < deadline && daemon.0.try_wait().unwrap().is_none(),
+                    "no outstanding server poll"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let mut running = None;
+            if active {
+                // Change live status after the server has entered the long poll.
+                set_status("busy");
+                let sent = sender
+                    .send(&SendRequest {
+                        agent: "codex:lead".into(),
+                        to: vec!["macbook:claude:one".into()],
+                        performative: Performative::Request,
+                        thread: None,
+                        reply_to: None,
+                        body: "hold-active-dispatch".into(),
+                        payload: None,
+                        idempotency_key: None,
+                        expires_in_secs: Some(300),
+                        lease_secs: None,
+                        task_category: Some("verification".into()),
+                        not_before_ms: None,
+                    })
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!root.join("running.pid").exists());
+                let st: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+                assert!(st["agents"]["claude:one"]["cursor"].as_u64().unwrap() < sent.seq);
+                set_status("idle");
+                while running.is_none() {
+                    assert!(Instant::now() < deadline, "dispatch did not start");
+                    running = std::fs::read_to_string(root.join("running.pid"))
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok());
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                full
-            });
-
-            rx.recv_timeout(Duration::from_secs(10))
-                .expect("daemon failed to emit startup log before SIGTERM");
-            std::thread::sleep(Duration::from_millis(100));
-
-            let term_started = std::time::Instant::now();
-            let ks = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
+            }
+            assert!(Command::new("kill")
+                .args([signal, &daemon.0.id().to_string()])
                 .status()
+                .unwrap()
+                .success());
+            let stop = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(exit) = daemon.0.try_wait().unwrap() {
+                    assert!(exit.success());
+                    break;
+                }
+                assert!(Instant::now() < stop, "shutdown exceeded watchdog");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some(pid) = running {
+                assert!(!Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success());
+                assert!(std::fs::read_to_string(&state)
+                    .unwrap()
+                    .contains("uncertain"));
+            }
+        };
+        tokio::task::spawn_blocking(scenario).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wake_failed_registration_blocks_saved_and_fresh_requests() {
+    let control = WakeControls::default();
+    let h = start_controlled_harness(vec![], |_| {}, Some(control.clone())).await;
+    let sender = h.client_for(&h.wks_key);
+    let scenario = move || {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mock = compile_mock_cli(root);
+        let session = root.join("one.json");
+        std::fs::write(session,serde_json::json!({"sessionId":"one","kind":"interactive","status":"idle","cwd":root,"pid":std::process::id()}).to_string()).unwrap();
+        let config = root.join("wake.toml");
+        let state = root.join("state.json");
+        let toml = format!(
+            r#"
+enabled=true
+claude_bin={mock:?}
+pass_env=["AIM_WAKE_MOCK_LOG"]
+[discovery]
+enabled=true
+trusted_sender_hosts=["workstation"]
+allowed_performatives=["REQUEST"]
+max_schedule_delay_secs=60
+[discovery.claude]
+enabled=true
+sessions_dir={root:?}
+"#
+        );
+        aim_fs::write_private_atomic(&config, toml.as_bytes(), false).unwrap();
+        let run = || {
+            let out = wake_command(&aim_binary(), root)
+                .args(["wake", "--once", "--policy"])
+                .arg(&config)
+                .arg("--state")
+                .arg(&state)
+                .env("AIM_URL", h.base_url.as_str())
+                .env("AIM_CONFIG", h.isolated_config())
+                .env("AIM_KEY_FILE", &h.mac_key)
+                .env("AIM_CA_CERT", &h.ca_cert)
+                .env("AIM_WAKE_MOCK_LOG", root.join("dispatches"))
+                .output()
                 .unwrap();
-            assert!(ks.success());
-            let status = daemon.wait().unwrap();
-            let stderr_full = stderr_reader.join().unwrap();
-            assert!(
-                status.success(),
-                "daemon SIGTERM failed ({status:?}): {stderr_full}"
-            );
-            assert!(
-                term_started.elapsed() < Duration::from_secs(5),
-                "SIGTERM took too long: {:?}",
-                term_started.elapsed()
-            );
-            assert!(
-                stderr_full.contains("shutdown signal received"),
-                "missing shutdown log in stderr: {stderr_full}"
+            assert!(out.status.success());
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(run()["registered"], 1);
+        let now = aim_server::store::now_ms();
+        let mut saved = aim::wake::state::WakeState::load_readonly(&state).unwrap();
+        let st = saved.agent_mut("claude:one");
+        st.defer_message(
+            now - 1,
+            aim_proto::wire::Message {
+                seq: 100,
+                msg_id: "scheduled".into(),
+                sender: "workstation:codex:lead".into(),
+                to: vec!["macbook:claude:one".into()],
+                thread: "schedule".into(),
+                created_ms: now - 1000,
+                expires_ms: now + 60_000,
+                performative: Performative::Request,
+                reply_to: None,
+                body: "already due".into(),
+                not_before_ms: Some(now - 1),
+                assigned_group: None,
+                assigned_role: None,
+                task_category: Some("verification".into()),
+                payload: None,
+            },
+        )
+        .unwrap();
+        saved.save(&state).unwrap();
+        sender
+            .send(&SendRequest {
+                agent: "codex:lead".into(),
+                to: vec!["macbook:claude:one".into()],
+                performative: Performative::Request,
+                thread: None,
+                reply_to: None,
+                body: "fresh".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(300),
+                lease_secs: None,
+                task_category: Some("verification".into()),
+                not_before_ms: None,
+            })
+            .unwrap();
+        control
+            .deny_presence
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let rejected = run();
+        assert_eq!(rejected["registered"], 0);
+        assert_eq!(rejected["dispatched"], 0);
+        assert!(!root.join("dispatches").exists());
+        let restored = aim::wake::state::WakeState::load_readonly(&state).unwrap();
+        assert_eq!(restored.agents["claude:one"].deferred.len(), 1);
+        assert_eq!(restored.agents["claude:one"].cursor, Some(0));
+    };
+    tokio::task::spawn_blocking(scenario).await.unwrap();
+}
+
+#[test]
+fn metadata_mock_works_in_clean_environment_and_rejects_failures() {
+    let home = TempDir::new().unwrap();
+    let mock = compile_mock_cli(home.path());
+    for (id, depth) in [("root", 0), ("subagent", 1)] {
+        let out = wake_command(&mock, home.path())
+            .args(["get-conversation-metadata", id])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            json["response"]["conversationMetadata"]["metadata"]["nestingDepth"],
+            depth
+        );
+    }
+    assert!(!wake_command(&mock, home.path())
+        .args(["get-conversation-metadata", "fail"])
+        .status()
+        .unwrap()
+        .success());
+}
+
+const WAKE_HOSTS: [&str; 3] = ["mac", "mini-pc", "lubuntu"];
+const WAKE_TARGETS: [&str; 4] = ["agy:desk", "claude:delegate", "agy:root", "claude:idle"];
+
+fn setup_wake_peer(root: &Path, mock: &Path, legacy: bool) {
+    let conversations = root.join(".gemini/antigravity/conversations");
+    let annotations = root.join(".gemini/antigravity/annotations");
+    let sessions = root.join(".claude/sessions");
+    for path in [&conversations, &annotations, &sessions] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    for id in ["root", "static-root"] {
+        std::fs::write(conversations.join(format!("{id}.db")), b"db").unwrap();
+        std::fs::write(annotations.join(format!("{id}.pbtxt")), b"title: private").unwrap();
+    }
+    std::fs::write(sessions.join("idle.json"), serde_json::json!({
+        "pid":std::process::id(),"sessionId":"idle","cwd":root,"kind":"interactive","status":"idle"
+    }).to_string()).unwrap();
+    let example = include_str!("../../../docs/wake-three-hosts.toml")
+        .replace("REPLACE_WITH_LOCAL_AGY_ID", "static-root")
+        .replace("\"/REPLACE_WITH_LOCAL_WORKSPACE\"", &format!("{root:?}"))
+        .replace(
+            "allow_legacy_registered_wake = false",
+            &format!("allow_legacy_registered_wake = {legacy}"),
+        );
+    let file = format!(
+        "agentapi_bin={mock:?}\nclaude_bin={mock:?}\npass_env=[\"AIM_WAKE_MOCK_LOG\"]\n{example}"
+    );
+    aim_fs::write_private_atomic(&root.join("wake.toml"), file.as_bytes(), true).unwrap();
+    aim_fs::write_private_atomic(
+        &root.join("config.toml"),
+        b"trusted_hosts = [\"mac\", \"mini-pc\", \"lubuntu\"]\n",
+        true,
+    )
+    .unwrap();
+}
+
+fn run_wake_peer(h: &Harness, key: &Path, root: &Path) -> serde_json::Value {
+    let out = wake_command(&aim_binary(), root)
+        .args(["wake", "--once", "--policy"])
+        .arg(root.join("wake.toml"))
+        .arg("--state")
+        .arg(root.join("wake-state.json"))
+        .env("AIM_CONFIG", root.join("config.toml"))
+        .env("AIM_KEY_FILE", key)
+        .env("AIM_CA_CERT", &h.ca_cert)
+        .env("AIM_URL", h.base_url.as_str())
+        .env("AIM_WAKE_MOCK_LOG", root.join("dispatches.jsonl"))
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn send_delegation(client: &AimClient, recipient: &str, target: &str, sender: &str, body: &str) {
+    client
+        .send(&SendRequest {
+            agent: sender.into(),
+            to: vec![format!("{recipient}:{target}")],
+            performative: if target.starts_with("agy:") {
+                Performative::Request
+            } else {
+                Performative::RequestVerify
+            },
+            thread: None,
+            reply_to: None,
+            body: body.into(),
+            payload: None,
+            idempotency_key: None,
+            expires_in_secs: Some(300),
+            lease_secs: None,
+            task_category: Some("delegation".into()),
+            not_before_ms: None,
+        })
+        .unwrap();
+}
+
+fn configure_wake_cluster(cfg: &mut ServerConfig) {
+    use aim_server::config::{ClusterConfig, VisibilityMode};
+    for (key, host) in cfg.keys.iter_mut().zip(WAKE_HOSTS) {
+        key.host = host.into();
+    }
+    let mut caps = aim::config::default_os_caps();
+    caps.extend(["wake".to_owned(), "auto_spawn".to_owned()]);
+    cfg.visibility_acl.mode = VisibilityMode::Enforced;
+    cfg.visibility_acl.clusters = vec![ClusterConfig {
+        name: "peers".into(),
+        hosts: WAKE_HOSTS.map(str::to_owned).into(),
+        allowed_repos: vec![],
+        allowed_caps: caps,
+        allowed_harnesses: vec!["agy".into(), "claude".into()],
+        share_status: true,
+        allow_broadcast: false,
+    }];
+}
+
+#[tokio::test]
+async fn wake_three_hosts_delegate_both_ways_using_the_documented_policy() {
+    let hub = start_harness_with(vec![], configure_wake_cluster).await;
+    let scenario = move || {
+        let dir = TempDir::new().unwrap();
+        let mock = compile_mock_cli(dir.path());
+        let keys = [&hub.mac_key, &hub.wks_key, &hub.win_key];
+        let roots = WAKE_HOSTS.map(|host| dir.path().join(host));
+        for (root, key) in roots.iter().zip(keys) {
+            setup_wake_peer(root, &mock, false);
+            let report = run_wake_peer(&hub, key, root);
+            assert_eq!(report["registered"], 4, "{report}");
+            assert_eq!(report["dispatched"], 0);
+        }
+        for offset in 1..=2 {
+            for (dst, host) in WAKE_HOSTS.iter().enumerate() {
+                let src = (dst + offset) % 3;
+                let sender = hub.client_for(keys[src]);
+                let from = if offset == 1 {
+                    "agy:root"
+                } else {
+                    "claude:idle"
+                };
+                for target in WAKE_TARGETS {
+                    let body = format!("delegate {} to {host} for {target}", WAKE_HOSTS[src]);
+                    send_delegation(&sender, host, target, from, &body);
+                }
+                let report = run_wake_peer(&hub, keys[dst], &roots[dst]);
+                assert_eq!(report["succeeded"], 4, "{report}");
+                assert!(report["errors"].as_array().unwrap().is_empty());
+                let log = std::fs::read_to_string(roots[dst].join("dispatches.jsonl")).unwrap();
+                assert_eq!(log.lines().count(), 4 * offset);
+                for target in WAKE_TARGETS {
+                    let body = format!("delegate {} to {host} for {target}", WAKE_HOSTS[src]);
+                    assert_eq!(
+                        log.lines()
+                            .filter(|line| line.contains(&body)
+                                && line.contains(&format!("sender={}:{from}", WAKE_HOSTS[src]))
+                                && line.contains("trust=trusted_host"))
+                            .count(),
+                        1
+                    );
+                }
+                assert!(!log.contains("dangerously-skip-permissions"));
+            }
+        }
+    };
+    tokio::task::spawn_blocking(scenario).await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_legacy_hub_preserves_static_delivery_without_clobbering_interactive_clients() {
+    use std::sync::atomic::Ordering;
+    let flags = WakeControls::default();
+    flags.legacy_code.store(404, Ordering::SeqCst);
+    let hub = start_controlled_harness(vec![], configure_wake_cluster, Some(flags.clone())).await;
+    let scenario = move || {
+        let dir = TempDir::new().unwrap();
+        let mock = compile_mock_cli(dir.path());
+        let root = dir.path().join("local");
+        setup_wake_peer(&root, &mock, false);
+        let local = hub.client_for(&hub.mac_key);
+        let remote = hub.client_for(&hub.wks_key);
+        for id in ["agy:root", "claude:idle"] {
+            local
+                .register(&RegisterRequest {
+                    agent: id.into(),
+                    note: Some("interactive note".into()),
+                    caps: if id == "agy:root" {
+                        vec!["wake".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let run = || run_wake_peer(&hub, &hub.mac_key, &root);
+        let first = run();
+        assert_eq!(first["wake_presence_supported"], false);
+        assert_eq!(first["multi_inbox_supported"], false);
+        assert_eq!(first["registered"], 2);
+        assert_eq!(first["discovery_unavailable"].as_array().unwrap().len(), 2);
+        assert_eq!(flags.presence_calls.load(Ordering::SeqCst), 1);
+        setup_wake_peer(&root, &mock, true);
+        flags.legacy_code.store(405, Ordering::SeqCst);
+        let second = run();
+        assert_eq!(second["legacy_registered"], 1, "{second}");
+        assert_eq!(second["discovery_unavailable"][0], "claude:idle");
+        for target in WAKE_TARGETS {
+            send_delegation(
+                &remote,
+                "mac",
+                target,
+                "agy:lead",
+                &format!("legacy {target}"),
             );
         }
-    })
-    .await
-    .unwrap();
+        flags.legacy_code.store(501, Ordering::SeqCst);
+        let delivered = run();
+        assert_eq!(delivered["succeeded"], 3, "{delivered}");
+        let log = std::fs::read_to_string(root.join("dispatches.jsonl")).unwrap();
+        assert!(!log.contains("legacy claude:idle"));
+        let status = local.status().unwrap();
+        for id in ["mac:agy:root", "mac:claude:idle"] {
+            assert_eq!(
+                status
+                    .agents
+                    .iter()
+                    .find(|a| a.id == id)
+                    .unwrap()
+                    .note
+                    .as_deref(),
+                Some("interactive note")
+            );
+        }
+        send_delegation(&remote, "mac", "agy:root", "agy:lead", "denied");
+        flags.deny_presence.store(true, Ordering::SeqCst);
+        let denied = run();
+        assert_eq!(denied["legacy_registered"], 0);
+        assert_eq!(denied["dispatched"], 0);
+        assert!(denied["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("403")));
+    };
+    tokio::task::spawn_blocking(scenario).await.unwrap();
 }
 
 #[cfg(unix)]

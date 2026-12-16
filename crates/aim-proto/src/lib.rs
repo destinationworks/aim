@@ -32,6 +32,7 @@ pub const BUILD_VERSION: &str = env!("AIM_BUILD_VERSION");
 pub const SUPPORTED_FEATURES: &[&str] = &[
     "recipient_groups",
     "wake_metadata",
+    "wake_presence",
     "snapshot_cursors",
     "version_info",
     "multi_inbox",
@@ -73,6 +74,8 @@ pub const MAX_RECIPIENTS: usize = 16;
 pub const MAX_WAIT_SECS: u64 = 30;
 /// Most messages one inbox call returns.
 pub const MAX_INBOX_LIMIT: u32 = 200;
+/// Maximum serialized inbox response, including envelope and JSON escapes.
+pub const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Most agent inbox queries in a single host-multiplexed poll.
 pub const MAX_MULTI_INBOX_AGENTS: usize = 64;
 /// Most paths in one claim.

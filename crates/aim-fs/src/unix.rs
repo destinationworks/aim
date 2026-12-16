@@ -5,6 +5,72 @@ use std::path::Path;
 
 use crate::refused;
 
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+
+#[derive(Debug)]
+pub struct LocalDir(pub File);
+
+impl LocalDir {
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        identity(&self.0)
+    }
+}
+
+fn open_at(parent: &File, name: &std::ffi::OsStr, flags: i32) -> io::Result<File> {
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: the descriptor stays open and name is a single NUL-terminated component.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub fn open_local_dir(path: &Path) -> io::Result<LocalDir> {
+    use std::path::Component;
+    // macOS system aliases are fixed. Open their physical paths without following links.
+    #[cfg(target_os = "macos")]
+    let physical = ["var", "tmp", "etc"].into_iter().find_map(|name| {
+        path.strip_prefix(Path::new("/").join(name))
+            .ok()
+            .map(|rest| Path::new("/private").join(name).join(rest))
+    });
+    #[cfg(target_os = "macos")]
+    let path = physical.as_deref().unwrap_or(path);
+    let mut dir = File::open(if path.is_absolute() { "/" } else { "." })?;
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => (),
+            Component::Normal(name) => dir = open_at(&dir, name, libc::O_DIRECTORY)?,
+            _ => return Err(refused("unsafe directory component")),
+        }
+    }
+    Ok(LocalDir(dir))
+}
+
+pub fn open_local_file(path: &Path) -> io::Result<File> {
+    let parent = open_local_dir(path.parent().ok_or_else(|| refused("missing parent"))?)?;
+    // Check the same directory descriptor that openat will use, even if a
+    // concurrent rename has already changed the original pathname.
+    verify_trusted_parent(&parent.0)?;
+    let file = open_at(
+        &parent.0,
+        path.file_name().ok_or_else(|| refused("missing name"))?,
+        0,
+    )?;
+    if !file.metadata()?.is_file() {
+        return Err(refused("not a regular file"));
+    }
+    Ok(file)
+}
+
 pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -146,6 +212,10 @@ pub fn verify_dir_not_writable_by_others(path: &Path) -> io::Result<()> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
+    verify_trusted_parent(&file)
+}
+
+fn verify_trusted_parent(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };

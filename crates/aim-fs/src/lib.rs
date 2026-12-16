@@ -21,6 +21,15 @@ use unix as native;
 #[cfg(windows)]
 use windows as native;
 
+pub use native::{identity, open_local_dir, open_local_file, LocalDir};
+
+/// Use the opened file for both eligibility metadata and any subsequent read.
+pub fn open_trusted_local_file(path: &Path) -> io::Result<File> {
+    let file = open_local_file(path)?;
+    verify_not_writable_by_others(&file)?;
+    Ok(file)
+}
+
 pub use native::{
     create_private_dir, create_private_file, open_private_rw, open_read_nofollow,
     set_private_permissions, verify_dir_not_writable_by_others, verify_not_writable_by_others,
@@ -342,5 +351,62 @@ mod tests {
         write_public_atomic(&in_bad_dir, b"cert", false).unwrap();
         assert!(read_trusted_config_bytes(&in_bad_dir, 1024).is_err());
         assert!(write_private_atomic(&bad_dir.join("secret.key"), b"k", false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_directory_tests {
+    use super::*;
+    #[test]
+    fn pinned_directory_rejects_parent_redirection() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let leaf = parent.join("work");
+        fs::create_dir_all(&leaf).unwrap();
+        let pinned = open_local_dir(&leaf).unwrap();
+        let saved = dir.path().join("original");
+        #[cfg(windows)]
+        {
+            assert!(fs::rename(&parent, &saved).is_err());
+            drop(pinned);
+            fs::rename(&parent, &saved).unwrap();
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&parent)
+                .arg(&saved)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        {
+            fs::rename(&parent, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, &parent).unwrap();
+            assert_eq!(
+                pinned.identity().unwrap(),
+                open_local_dir(&saved.join("work"))
+                    .unwrap()
+                    .identity()
+                    .unwrap()
+            );
+        }
+        assert!(open_local_dir(&leaf).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_network_device_paths_and_alternate_streams_before_access() {
+        for path in [
+            r"\\invalid.example\share\work",
+            r"\\?\UNC\invalid.example\share",
+            r"\\.\pipe\test",
+            r"C:\work:stream",
+        ] {
+            assert_eq!(
+                open_local_dir(Path::new(path)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(open_local_file(Path::new(path)).is_err());
+        }
     }
 }

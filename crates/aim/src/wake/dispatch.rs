@@ -1,8 +1,6 @@
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use aim_proto::names::{check_name, is_forbidden_unicode, sanitize_display};
@@ -16,13 +14,6 @@ use crate::config::PeerTrust;
 
 const MAX_BODY_CHARS: usize = 8192;
 const MAX_PAYLOAD_CHARS: usize = 4096;
-const MAX_CHILD_OUTPUT_BYTES: usize = 16 * 1024;
-const HEAD_CHILD_OUTPUT_BYTES: usize = 2048;
-const TAIL_CHILD_OUTPUT_BYTES: usize = MAX_CHILD_OUTPUT_BYTES - HEAD_CHILD_OUTPUT_BYTES;
-const PIPE_DRAIN_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
-const TRANSIENT_STARTUP_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_TRANSIENT_STARTUP_RETRIES: u32 = 2;
-
 pub(super) const SAFE_BASELINE_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
@@ -111,8 +102,15 @@ pub struct DispatchJob {
 
 #[derive(Clone, Debug)]
 pub enum DispatchOutcome {
-    Delivered { detail: Option<String> },
-    Failed { spawned: bool, detail: String },
+    /// The source became ineligible or shutdown started before launch.
+    Cancelled,
+    Delivered {
+        detail: Option<String>,
+    },
+    Failed {
+        spawned: bool,
+        detail: String,
+    },
 }
 
 pub fn build_session_command(
@@ -400,63 +398,19 @@ fn merge_pass_env(global: &[String], local: &[String]) -> Vec<String> {
 }
 
 pub fn execute_prepared(prepared: &PreparedCommand) -> DispatchOutcome {
-    execute_prepared_with_retry_delay(prepared, TRANSIENT_STARTUP_RETRY_DELAY)
+    execute_checked(prepared, None)
 }
 
-pub(crate) fn execute_prepared_with_retry_delay(
+pub(super) fn execute_checked(
     prepared: &PreparedCommand,
-    retry_delay: Duration,
+    expected_dir: Option<(u64, u64)>,
 ) -> DispatchOutcome {
-    let overall_deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
-    let mut attempt = 0u32;
-    loop {
-        let now = Instant::now();
-        if now >= overall_deadline || super::shutdown_requested() {
-            return DispatchOutcome::Failed {
-                spawned: true,
-                detail: if super::shutdown_requested() {
-                    "dispatch aborted due to shutdown signal".to_string()
-                } else {
-                    format!("dispatch timed out after {}s", prepared.timeout_secs)
-                },
-            };
-        }
-        let outcome = execute_prepared_once(prepared, overall_deadline);
-        if prepared.retry_claude_startup && attempt < MAX_TRANSIENT_STARTUP_RETRIES {
-            if let Some(reason) = outcome.transient_prestart_retry_reason() {
-                let remaining = overall_deadline.saturating_duration_since(Instant::now());
-                if remaining > retry_delay && !super::shutdown_requested() {
-                    attempt += 1;
-                    super::wake_log(
-                        "WARN",
-                        &format!("{reason}; retrying dispatch ({attempt}/{MAX_TRANSIENT_STARTUP_RETRIES})"),
-                    );
-                    if !super::sleep_interruptible(retry_delay) {
-                        return outcome;
-                    }
-                    continue;
-                }
-            }
-        }
-        return outcome;
-    }
-}
-
-impl DispatchOutcome {
-    fn transient_prestart_retry_reason(&self) -> Option<&str> {
-        let Self::Failed { detail, .. } = self else {
-            return None;
-        };
-        let lower = detail.to_ascii_lowercase();
-        if lower.contains("still loading your organization's settings") {
-            Some("claude organization settings still loading")
-        } else {
-            None
-        }
-    }
-}
-
-fn execute_prepared_once(prepared: &PreparedCommand, deadline: Instant) -> DispatchOutcome {
+    use super::process::Failure;
+    let deadline = Instant::now() + Duration::from_secs(prepared.timeout_secs);
+    let fail = |spawned, code: &str| DispatchOutcome::Failed {
+        spawned,
+        detail: code.into(),
+    };
     let mut cmd = Command::new(&prepared.program);
     cmd.env_clear();
     for var in SAFE_BASELINE_ENV_VARS {
@@ -473,185 +427,110 @@ fn execute_prepared_once(prepared: &PreparedCommand, deadline: Instant) -> Dispa
     }
     let mut csrf_secret: Option<String> = None;
     if prepared.inherit_agentapi_env {
-        if let Some((addr, token)) = resolve_agentapi_hub_env() {
+        if let Some((addr, token)) = resolve_agentapi_hub_env(deadline) {
             cmd.env("ANTIGRAVITY_LS_ADDRESS", addr);
             cmd.env("ANTIGRAVITY_CSRF_TOKEN", &token);
             csrf_secret = Some(token);
         }
     }
-    cmd.args(&prepared.args)
-        .stdin(if prepared.stdin_data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(cwd) = &prepared.cwd {
-        cmd.current_dir(cwd);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return DispatchOutcome::Failed {
-                spawned: false,
-                detail: sanitize_display(
-                    &format!("failed to start {}: {err}", prepared.program.display()),
-                    240,
-                ),
-            };
+    cmd.args(&prepared.args);
+    let _dir = if let Some(cwd) = &prepared.cwd {
+        let Ok(dir) = aim_fs::open_local_dir(cwd) else {
+            return fail(false, "invalid_working_directory");
+        };
+        if expected_dir.is_some_and(|id| dir.identity().ok() != Some(id)) {
+            return fail(false, "working_directory_changed");
         }
-    };
-
-    let stdout_rx = spawn_output_drainer(child.stdout.take());
-    let stderr_rx = spawn_output_drainer(child.stderr.take());
-    let stdin_rx = match (prepared.stdin_data.as_ref(), child.stdin.take()) {
-        (Some(payload), Some(child_stdin)) => {
-            Some(spawn_stdin_writer(child_stdin, payload.clone()))
-        }
-        (Some(_), None) => {
-            terminate_process_tree(&mut child);
-            return DispatchOutcome::Failed {
-                spawned: true,
-                detail: "failed to attach child stdin pipe".to_string(),
-            };
-        }
-        (None, _) => None,
-    };
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout_buf = recv_bounded_output(stdout_rx);
-                let stderr_buf = recv_bounded_output(stderr_rx);
-                let stdin_result = recv_stdin_result(stdin_rx);
-                if status.success() {
-                    if let Err(stdin_err) = stdin_result {
-                        return DispatchOutcome::Failed {
-                            spawned: true,
-                            detail: sanitize_display(&stdin_err, 220),
-                        };
-                    }
-                    let summary = sanitize_display(
-                        &redact_secret(stdout_buf.trim(), csrf_secret.as_deref()),
-                        200,
-                    );
-                    return DispatchOutcome::Delivered {
-                        detail: (!summary.is_empty()).then_some(summary),
-                    };
-                }
-                let code = status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string());
-                let snippet = redact_secret(
-                    &extract_error_snippet(&stderr_buf, &stdout_buf, 300),
-                    csrf_secret.as_deref(),
-                );
-                let detail = if snippet.is_empty() {
-                    format!("process exited with {code}")
-                } else {
-                    format!("process exited with {code}: {snippet}")
-                };
-                return DispatchOutcome::Failed {
-                    spawned: true,
-                    detail,
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_process_tree(&mut child);
-                    let _ = recv_bounded_output(stdout_rx);
-                    let _ = recv_bounded_output(stderr_rx);
-                    let _ = recv_stdin_result(stdin_rx);
-                    return DispatchOutcome::Failed {
-                        spawned: true,
-                        detail: format!("dispatch timed out after {}s", prepared.timeout_secs),
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                terminate_process_tree(&mut child);
-                let _ = recv_bounded_output(stdout_rx);
-                let _ = recv_bounded_output(stderr_rx);
-                let _ = recv_stdin_result(stdin_rx);
-                return DispatchOutcome::Failed {
-                    spawned: true,
-                    detail: sanitize_display(&format!("wait failed: {err}"), 240),
-                };
-            }
-        }
-    }
-}
-
-fn spawn_stdin_writer(
-    mut stdin: std::process::ChildStdin,
-    payload: String,
-) -> mpsc::Receiver<Result<(), String>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = stdin
-            .write_all(payload.as_bytes())
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("failed to write wake prompt to child stdin: {e}"));
-        drop(stdin);
-        let _ = tx.send(res);
-    });
-    rx
-}
-
-fn recv_stdin_result(rx: Option<mpsc::Receiver<Result<(), String>>>) -> Result<(), String> {
-    match rx {
-        Some(r) => match r.recv_timeout(PIPE_DRAIN_JOIN_TIMEOUT) {
-            Ok(res) => res,
-            Err(_) => Err("timed out flushing wake prompt to child stdin".to_string()),
-        },
-        None => Ok(()),
-    }
-}
-
-pub(super) fn terminate_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
-        if pid > 0 {
-            // SAFETY: child was spawned into its own process group via process_group(0).
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let fd = dir.0.as_raw_fd();
+            // SAFETY: dir remains live through spawn and fchdir is async-signal-safe.
             unsafe {
-                libc::killpg(pid, libc::SIGKILL);
+                cmd.pre_exec(move || {
+                    if libc::fchdir(fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
         }
-    }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        if pid > 0 {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        #[cfg(windows)]
+        cmd.current_dir(cwd);
+        Some(dir)
+    } else {
+        None
+    };
+    // Only an OS launch error proving the child never ran permits replay.
+    let mut retries = 0;
+    let result = loop {
+        match super::process::run(
+            &mut cmd,
+            deadline,
+            256 * 1024,
+            prepared.stdin_data.as_deref(),
+            true,
+        ) {
+            Err(Failure::Unstarted(std::io::ErrorKind::WouldBlock))
+                if prepared.retry_claude_startup
+                    && retries < 2
+                    && Instant::now() + Duration::from_millis(100) < deadline =>
+            {
+                retries += 1;
+                super::sleep_interruptible(Duration::from_millis(100));
+            }
+            other => break other,
         }
+    };
+    match result {
+        Ok(out) if out.status.success() => DispatchOutcome::Delivered { detail: None },
+        Ok(out) => {
+            let code = out
+                .status
+                .code()
+                .map_or_else(|| "signal".into(), |n| n.to_string());
+            let reason = diagnostic_code(
+                out.bytes.as_deref(),
+                csrf_secret.as_deref(),
+                &prepared.pass_env,
+            );
+            fail(true, &format!("exit_{code}:{reason}"))
+        }
+        Err(Failure::Unstarted(_)) if super::shutdown_requested() => DispatchOutcome::Cancelled,
+        Err(Failure::Unstarted(_)) => fail(false, "launch_failed"),
+        Err(Failure::Interrupted) => fail(true, "interrupted"),
+        Err(Failure::Timeout) => fail(true, "timeout"),
+        Err(Failure::Io) => fail(true, "child_io_error"),
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
-pub(super) fn recv_bounded_output(rx: Option<mpsc::Receiver<String>>) -> String {
-    rx.and_then(|r| r.recv_timeout(PIPE_DRAIN_JOIN_TIMEOUT).ok())
-        .unwrap_or_default()
-}
-
-fn redact_secret(text: &str, secret: Option<&str>) -> String {
-    match secret {
-        Some(tok) if !tok.is_empty() && text.contains(tok) => text.replace(tok, "[REDACTED]"),
-        _ => text.to_string(),
+fn diagnostic_code(bytes: Option<&[u8]>, csrf: Option<&str>, pass_env: &[String]) -> &'static str {
+    let Some(text) = bytes.and_then(|b| std::str::from_utf8(b).ok()) else {
+        return "no_diagnostic";
+    };
+    // Drop entire diagnostics on credential matches, before selecting any tail.
+    let contains = |v: &str| !v.is_empty() && text.contains(v);
+    if csrf.is_some_and(contains)
+        || pass_env
+            .iter()
+            .map(String::as_str)
+            .chain(["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"])
+            .filter_map(|name| std::env::var(name).ok())
+            .any(|s| contains(&s))
+        || aim_proto::guard::find_secret(text).is_some()
+    {
+        return "redacted";
+    }
+    let tail = extract_error_snippet(text, "", 512).to_ascii_lowercase();
+    if tail.contains("out of credits") {
+        "credits_exhausted"
+    } else if tail.contains("permission denied") {
+        "permission_denied"
+    } else if tail.contains("rate limit") {
+        "rate_limited"
+    } else {
+        "child_error"
     }
 }
 
@@ -698,6 +577,23 @@ fn is_windows_batch(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
+    #[cfg(windows)]
+    let Some(_pin) = path
+        .parent()
+        .and_then(|dir| aim_fs::open_local_dir(dir).ok())
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if !std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }) {
+            return false;
+        }
+    }
     if !path.is_file() {
         return false;
     }
@@ -777,79 +673,6 @@ fn claude_permission_mode(mode: &str) -> Result<&'static str, String> {
     }
 }
 
-pub(super) fn spawn_output_drainer<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<mpsc::Receiver<String>> {
-    let mut reader = pipe?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut head = Vec::new();
-        let mut tail = VecDeque::new();
-        let mut truncated = false;
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    if !truncated {
-                        if head.len() + chunk.len() <= MAX_CHILD_OUTPUT_BYTES {
-                            head.extend_from_slice(chunk);
-                        } else {
-                            let overflow = head.split_off(HEAD_CHILD_OUTPUT_BYTES);
-                            push_rolling_tail(&mut tail, &overflow, TAIL_CHILD_OUTPUT_BYTES);
-                            push_rolling_tail(&mut tail, chunk, TAIL_CHILD_OUTPUT_BYTES);
-                            truncated = true;
-                        }
-                    } else {
-                        push_rolling_tail(&mut tail, chunk, TAIL_CHILD_OUTPUT_BYTES);
-                    }
-                }
-            }
-        }
-        let text = if !truncated {
-            let valid_end = trim_trailing_incomplete_utf8(&head);
-            String::from_utf8_lossy(&head[..valid_end]).into_owned()
-        } else {
-            let head_end = trim_trailing_incomplete_utf8(&head);
-            let tail_vec: Vec<u8> = tail.into_iter().collect();
-            let tail_start = skip_leading_utf8_continuations(&tail_vec);
-            let tail_end = tail_start + trim_trailing_incomplete_utf8(&tail_vec[tail_start..]);
-            let head_str = String::from_utf8_lossy(&head[..head_end]);
-            let tail_str = String::from_utf8_lossy(&tail_vec[tail_start..tail_end]);
-            format!("{head_str}\n...[truncated]...\n{tail_str}")
-        };
-        let _ = tx.send(text);
-    });
-    Some(rx)
-}
-
-fn push_rolling_tail(tail: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
-    if cap == 0 {
-        return;
-    }
-    if chunk.len() >= cap {
-        tail.clear();
-        tail.extend(&chunk[chunk.len() - cap..]);
-        return;
-    }
-    let excess = (tail.len() + chunk.len()).saturating_sub(cap);
-    for _ in 0..excess {
-        tail.pop_front();
-    }
-    tail.extend(chunk);
-}
-
-fn skip_leading_utf8_continuations(bytes: &[u8]) -> usize {
-    let mut i = 0usize;
-    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
-        i += 1;
-    }
-    i
-}
-
 pub(crate) fn extract_error_snippet(stderr: &str, stdout: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -880,7 +703,7 @@ fn flatten_clean_lines(raw: &str, limit_chars: usize) -> String {
     let mut parts = Vec::new();
     let mut total = 0usize;
     for line in raw.lines().rev() {
-        let clean = sanitize_display(line.trim(), limit_chars);
+        let clean = sanitize_display(&truncate_tail_chars(line.trim(), limit_chars), limit_chars);
         if clean.is_empty() {
             continue;
         }
@@ -908,83 +731,106 @@ fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
     format!("...{tail}")
 }
 
-pub(crate) fn resolve_agentapi_hub_env() -> Option<(String, String)> {
-    if let (Ok(addr), Ok(token)) = (
-        std::env::var("ANTIGRAVITY_LS_ADDRESS"),
-        std::env::var("ANTIGRAVITY_CSRF_TOKEN"),
-    ) {
-        let addr_trimmed = addr.trim();
-        let token_trimmed = token.trim();
-        if !token_trimmed.is_empty() && !token_trimmed.chars().any(|c| c.is_control()) {
-            if let Ok(sock) = addr_trimmed.parse::<std::net::SocketAddr>() {
-                if sock.ip().is_loopback() && sock.port() > 0 {
-                    return Some((sock.to_string(), token_trimmed.to_string()));
-                }
-            }
-        }
-    }
+pub(crate) fn resolve_agentapi_hub_env(deadline: Instant) -> Option<(String, String)> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let daemon_dir = PathBuf::from(home)
         .join(".gemini")
         .join("antigravity")
         .join("daemon");
-    resolve_agentapi_hub_env_in_dir(&daemon_dir)
+    resolve_agentapi_hub_env_in_dir(&daemon_dir, deadline)
 }
 
-pub(super) fn resolve_agentapi_hub_env_in_dir(daemon_dir: &Path) -> Option<(String, String)> {
-    aim_fs::verify_dir_not_writable_by_others(daemon_dir).ok()?;
-    let entries = std::fs::read_dir(daemon_dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !(name.starts_with("hub_") && name.ends_with(".json")) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 32 * 1024 {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        candidates.push((mtime, path));
+pub(super) fn resolve_agentapi_hub_env_in_dir(
+    daemon_dir: &Path,
+    deadline: Instant,
+) -> Option<(String, String)> {
+    use std::sync::Mutex;
+    // Cache only the winning descriptor path. Recheck privacy, PID and listener on every use.
+    static LAST: Mutex<Option<(Instant, PathBuf)>> = Mutex::new(None);
+    let dir = daemon_dir;
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(800));
+    if Instant::now() >= deadline || super::shutdown_requested() {
+        return None;
     }
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in candidates {
-        let Ok(raw) = aim_fs::read_trusted_config_bytes(&path, 32 * 1024) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let Some(pid) = val.get("pid").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        if !is_pid_alive(pid) {
+    let _pin = aim_fs::open_local_dir(dir).ok()?;
+    aim_fs::verify_dir_not_writable_by_others(dir).ok()?;
+    let cached = LAST.lock().ok()?.clone();
+    if let Some((when, path)) = cached {
+        if path.parent() == Some(dir) && when.elapsed() < Duration::from_secs(3) {
+            if let Some(pair) = read_hub(&path, deadline) {
+                return Some(pair);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.take(128).flatten() {
+        if Instant::now() >= deadline || super::shutdown_requested() {
+            return None;
+        }
+        let path = entry.path();
+        if !path
+            .file_name()?
+            .to_str()
+            .is_some_and(|n| n.starts_with("hub_") && n.ends_with(".json"))
+        {
             continue;
         }
-        let Some(token) = val
-            .get("csrfToken")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
-        else {
-            continue;
-        };
-        let Some(port) = ["httpPort", "httpsPort"]
-            .into_iter()
-            .filter_map(|k| val.get(k)?.as_u64())
-            .filter_map(|p| u16::try_from(p).ok())
-            .find(|&p| p > 0)
-        else {
-            continue;
-        };
-        let sock = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(150)).is_ok() {
-            return Some((format!("127.0.0.1:{port}"), token.to_string()));
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.is_file() && meta.len() <= 32768 {
+                candidates.push((
+                    std::cmp::Reverse(meta.modified().unwrap_or(UNIX_EPOCH)),
+                    path,
+                ));
+                candidates.sort_unstable();
+                candidates.truncate(16);
+            }
+        }
+    }
+    for (_, path) in candidates {
+        if Instant::now() >= deadline || super::shutdown_requested() {
+            break;
+        }
+        if let Some(pair) = read_hub(&path, deadline) {
+            *LAST.lock().ok()? = Some((Instant::now(), path));
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn read_hub(path: &Path, deadline: Instant) -> Option<(String, String)> {
+    read_hub_with(path, deadline, super::listener::owned)
+}
+
+fn read_hub_with(
+    path: &Path,
+    deadline: Instant,
+    mut owned: impl FnMut(u32, u16, std::time::SystemTime, Instant) -> Option<bool>,
+) -> Option<(String, String)> {
+    let file = aim_fs::open_local_file(path).ok()?;
+    aim_fs::verify_private_file(&file).ok()?;
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(32769).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 32768 || modified > std::time::SystemTime::now() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let pid = u32::try_from(val.get("pid")?.as_u64()?).ok()?;
+    let token = val.get("csrfToken")?.as_str()?.trim();
+    if token.is_empty() || token.chars().any(char::is_control) || !is_pid_alive(pid.into()) {
+        return None;
+    }
+    for port in ["httpPort", "httpsPort"]
+        .into_iter()
+        .filter_map(|key| u16::try_from(val.get(key)?.as_u64()?).ok())
+        .filter(|p| *p != 0)
+    {
+        if Instant::now() >= deadline || super::shutdown_requested() {
+            break;
+        }
+        if owned(pid, port, modified, deadline) == Some(true) {
+            return Some((format!("127.0.0.1:{port}"), token.to_owned()));
         }
     }
     None
@@ -1029,33 +875,6 @@ pub(super) fn is_pid_alive(pid: u64) -> bool {
     {
         pid > 0
     }
-}
-
-fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    if len == 0 {
-        return 0;
-    }
-    let start = len.saturating_sub(3);
-    for i in (start..len).rev() {
-        let b = bytes[i];
-        if b & 0x80 == 0 {
-            return len;
-        }
-        if b & 0xC0 == 0xC0 {
-            let expected = if b & 0xE0 == 0xC0 {
-                2
-            } else if b & 0xF0 == 0xE0 {
-                3
-            } else if b & 0xF8 == 0xF0 {
-                4
-            } else {
-                return len;
-            };
-            return if len - i < expected { i } else { len };
-        }
-    }
-    len
 }
 
 fn search_path(program_name: &str) -> Option<PathBuf> {
@@ -1282,6 +1101,48 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn descriptor_requires_private_permissions_and_listener_ownership() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("hub_test.json");
+        let data = serde_json::json!({"pid":std::process::id(),"csrfToken":"synthetic","httpPort":1234,"httpsPort":4321});
+        aim_fs::write_private_atomic(&file, data.to_string().as_bytes(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ports = vec![];
+        let value = read_hub_with(&file, deadline, |pid, port, _, _| {
+            ports.push(port);
+            Some(pid == std::process::id() && port == 4321)
+        });
+        assert_eq!(ports, [1234, 4321]);
+        assert_eq!(value.unwrap().0, "127.0.0.1:4321");
+        assert!(read_hub_with(&file, deadline, |_, _, _, _| Some(false)).is_none());
+        assert!(read_hub_with(&file, deadline, |_, _, _, _| None).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o640, 0o644, 0o622] {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert!(read_hub_with(&file, deadline, |_, _, _, _| panic!(
+                    "probed unsafe descriptor"
+                ))
+                .is_none());
+            }
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("icacls.exe")
+                .arg(&file)
+                .args(["/grant", "*S-1-1-0:R"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(read_hub_with(&file, deadline, |_, _, _, _| panic!(
+                "probed public descriptor"
+            ))
+            .is_none());
+        }
+    }
+
+    #[test]
     fn resolve_agentapi_hub_env_validates_port_fallback_pid_and_permissions() {
         let dir = TempDir::new().unwrap();
         let daemon_dir = dir.path().join("daemon");
@@ -1290,17 +1151,24 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let my_pid = std::process::id();
 
-        // httpPort: 0 falls back to httpsPort when PID is alive and TCP port accepts connections.
+        // A valid nonzero but unused port must not hide the actual listener.
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let hub_path = daemon_dir.join("hub_live.json");
         let hub_json = serde_json::json!({
             "pid": my_pid,
             "csrfToken": "tok_abc123",
-            "httpPort": 0,
+            "httpPort": closed,
             "httpsPort": port,
         });
         aim_fs::write_private_atomic(&hub_path, hub_json.to_string().as_bytes(), true).unwrap();
 
-        let resolved = resolve_agentapi_hub_env_in_dir(&daemon_dir).unwrap();
+        let resolved =
+            resolve_agentapi_hub_env_in_dir(&daemon_dir, Instant::now() + Duration::from_secs(1))
+                .unwrap();
         assert_eq!(resolved, (format!("127.0.0.1:{port}"), "tok_abc123".into()));
 
         // Null httpPort also falls back to httpsPort.
@@ -1312,7 +1180,8 @@ mod tests {
         });
         aim_fs::write_private_atomic(&hub_path, hub_null.to_string().as_bytes(), true).unwrap();
         assert_eq!(
-            resolve_agentapi_hub_env_in_dir(&daemon_dir).unwrap(),
+            resolve_agentapi_hub_env_in_dir(&daemon_dir, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
             (format!("127.0.0.1:{port}"), "tok_null".into())
         );
 
@@ -1323,7 +1192,10 @@ mod tests {
             "httpPort": port,
         });
         aim_fs::write_private_atomic(&hub_path, hub_dead.to_string().as_bytes(), true).unwrap();
-        assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+        assert_eq!(
+            resolve_agentapi_hub_env_in_dir(&daemon_dir, Instant::now() + Duration::from_secs(1)),
+            None
+        );
 
         // Group/world-writable or symlinked hub file is rejected on Unix.
         #[cfg(unix)]
@@ -1336,21 +1208,39 @@ mod tests {
             });
             aim_fs::write_private_atomic(&hub_path, live_hub.to_string().as_bytes(), true).unwrap();
             std::fs::set_permissions(&hub_path, std::fs::Permissions::from_mode(0o622)).unwrap();
-            assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+            assert_eq!(
+                resolve_agentapi_hub_env_in_dir(
+                    &daemon_dir,
+                    Instant::now() + Duration::from_secs(1)
+                ),
+                None
+            );
             std::fs::remove_file(&hub_path).unwrap();
 
             let target = daemon_dir.join("real.json");
             aim_fs::write_private_atomic(&target, live_hub.to_string().as_bytes(), true).unwrap();
             std::os::unix::fs::symlink(&target, &hub_path).unwrap();
-            assert_eq!(resolve_agentapi_hub_env_in_dir(&daemon_dir), None);
+            assert_eq!(
+                resolve_agentapi_hub_env_in_dir(
+                    &daemon_dir,
+                    Instant::now() + Duration::from_secs(1)
+                ),
+                None
+            );
         }
     }
 
     #[test]
     fn non_claude_commands_do_not_retry_and_secret_is_redacted() {
+        let secret = "synthetic-value-crossing-boundary";
+        let diagnostic = format!("{}{}{}", "x".repeat(4090), secret, "z".repeat(490));
         assert_eq!(
-            redact_secret("err token=sec_12345 failed", Some("sec_12345")),
-            "err token=[REDACTED] failed"
+            diagnostic_code(Some(diagnostic.as_bytes()), Some(secret), &[]),
+            "redacted"
+        );
+        assert_eq!(
+            diagnostic_code(Some(b"https://user:password@example.invalid"), None, &[]),
+            "redacted"
         );
         #[cfg(unix)]
         {
@@ -1372,12 +1262,12 @@ mod tests {
                 inherit_agentapi_env: false,
                 retry_claude_startup: false,
             };
-            match execute_prepared_with_retry_delay(&prepared, Duration::from_millis(10)) {
+            match execute_prepared(&prepared) {
                 DispatchOutcome::Failed {
                     spawned: true,
                     detail,
                 } => {
-                    assert!(detail.contains("still loading your organization's settings"));
+                    assert_eq!(detail, "exit_1:child_error");
                 }
                 other => panic!("non-claude command must not retry, got: {other:?}"),
             }

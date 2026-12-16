@@ -1137,17 +1137,17 @@ pub fn registration_git_context(cwd: &Path, explicit_repo: Option<&str>) -> GitC
 }
 
 fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let _pin = aim_fs::open_local_dir(cwd).ok()?;
+    let out = crate::wake::process::capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args),
+        std::time::Instant::now() + std::time::Duration::from_millis(500),
+        16384,
+    )?;
+    let text = String::from_utf8(out).ok()?.trim().to_string();
     if text.is_empty() {
         None
     } else {

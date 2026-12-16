@@ -7,7 +7,9 @@ use aim_proto::wire::{
     AckRequest, AckResponse, InboxResponse, Message, MultiInboxEntry, MultiInboxRequest,
     MultiInboxResponse, SendRequest, SendResponse, ThreadResponse, MAX_EXPIRY_SECS,
 };
-use aim_proto::{Performative, MAX_INBOX_LIMIT, UNTRUSTED_NOTICE};
+use aim_proto::{
+    Performative, MAX_INBOX_LIMIT, MAX_JSON_RESPONSE_BYTES as RESPONSE_BYTES, UNTRUSTED_NOTICE,
+};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -18,12 +20,10 @@ use super::{
     HostAuthzPolicy, HostVisibility, SendNotify, Store, StoreError, VISIBLE_MESSAGE_LIMIT,
 };
 
-fn estimate_message_bytes(msg: &Message) -> usize {
-    let payload_bytes = msg
-        .payload
-        .as_ref()
-        .map_or(0, |p| serde_json::to_string(p).map_or(0, |s| s.len()));
-    msg.msg_id.len() + msg.sender.len() + msg.thread.len() + msg.body.len() + payload_bytes + 256
+fn encoded_len(value: &impl serde::Serialize) -> Result<usize, StoreError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|e| StoreError::Internal(e.to_string()))
 }
 
 struct ExistingSendRequest {
@@ -116,6 +116,7 @@ fn touch_sender(
     sender: &str,
     now: i64,
 ) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM wake_owners WHERE agent=?1", [sender])?;
     tx.execute(
         "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
          VALUES(?1, ?2, ?3, ?4, '[]', ?5, 0)
@@ -894,6 +895,16 @@ impl Store {
         let seq_head = seq_head.max(0) as u64;
 
         let authz = self.authz();
+        authz
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
+        let envelope = InboxResponse {
+            notice: UNTRUSTED_NOTICE.into(),
+            messages: Vec::new(),
+            seq_head,
+            next_after: u64::MAX,
+            read_position,
+        };
         let (messages, next_after, _) = Self::inbox_in_tx(
             &tx,
             &agent_id,
@@ -904,7 +915,7 @@ impl Store {
             include_self,
             now,
             seq_head,
-            None,
+            Some(RESPONSE_BYTES.saturating_sub(encoded_len(&envelope)?)),
             &authz,
         )?;
 
@@ -928,7 +939,6 @@ impl Store {
         req: &MultiInboxRequest,
     ) -> Result<MultiInboxResponse, StoreError> {
         const MAX_MULTI_INBOX_TOTAL_MESSAGES: usize = 500;
-        const MAX_MULTI_INBOX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
         req.validate().map_err(StoreError::BadRequest)?;
         let max_rows = req.limit.unwrap_or(100).clamp(1, MAX_INBOX_LIMIT) as usize;
@@ -984,9 +994,28 @@ impl Store {
         let mut stale_candidates = Vec::new();
         let mut inboxes = Vec::with_capacity(resolved.len());
         let mut remaining_messages = MAX_MULTI_INBOX_TOTAL_MESSAGES;
-        let mut remaining_bytes = MAX_MULTI_INBOX_TOTAL_BYTES;
+        // Reserve the actual escaped envelope, including every entry and worst-case cursors.
+        let envelope = MultiInboxResponse {
+            notice: UNTRUSTED_NOTICE.into(),
+            seq_head,
+            inboxes: resolved
+                .iter()
+                .map(|q| MultiInboxEntry {
+                    agent: q.raw_agent.into(),
+                    thread: q.thread.map(str::to_owned),
+                    messages: Vec::new(),
+                    seq_head,
+                    next_after: u64::MAX,
+                    read_position: u64::MAX,
+                })
+                .collect(),
+        };
+        let mut remaining_bytes = RESPONSE_BYTES.saturating_sub(encoded_len(&envelope)?);
 
         for q in &resolved {
+            authz
+                .check_agent_identity(&q.id)
+                .map_err(StoreError::Forbidden)?;
             if !meta_cache.contains_key(&q.id_str) {
                 let meta = Self::lookup_agent_meta(&tx, &q.id_str)?;
                 stale_candidates.push((q.id_str.clone(), meta.seen_ms));
@@ -1140,7 +1169,7 @@ impl Store {
                     break;
                 }
                 let msg = decode_message_row(row)?;
-                let msg_bytes = estimate_message_bytes(&msg);
+                let msg_bytes = encoded_len(&msg)? + usize::from(!messages.is_empty());
                 if let Some(budget) = remaining_bytes {
                     if used_bytes.saturating_add(msg_bytes) > budget {
                         hit_limit = true;
@@ -1169,6 +1198,9 @@ impl Store {
     pub fn ack(&self, host: &str, req: AckRequest) -> Result<AckResponse, StoreError> {
         req.validate().map_err(StoreError::BadRequest)?;
         let agent_id = AgentId::from_local(host, &req.agent).map_err(StoreError::BadRequest)?;
+        self.authz()
+            .check_agent_identity(&agent_id)
+            .map_err(StoreError::Forbidden)?;
         let agent_str = agent_id.to_string();
         let now = now_ms();
         let read_to_i64 = i64::try_from(req.read_to)

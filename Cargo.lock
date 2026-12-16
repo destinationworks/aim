@@ -20,6 +20,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "brotli",
+ "cc",
  "clap",
  "fips205",
  "libc",

@@ -420,7 +420,7 @@ async fn enforced_acl_isolates_status_registration_selectors_threads_and_artifac
                             include_self: false,
                         },
                         MultiInboxAgentQuery {
-                            agent: "claude:listener".into(),
+                            agent: "codex:listener".into(),
                             after: Some(0),
                             thread: None,
                             include_self: false,
@@ -900,6 +900,23 @@ async fn claim_conflicts_and_repo_scope_respect_enforced_acl() {
     .await
     .unwrap();
 
+    // Repository access does not grant authority to produce an identity.
+    let forbidden = blocking({
+        let c = sandbox.clone();
+        let req = claim_req("claude:listener", "rejected note");
+        move || c.claim(&req)
+    })
+    .await
+    .unwrap_err();
+    assert!(forbidden.contains("403"));
+    let forbidden = blocking({
+        let c = sandbox.clone();
+        move || c.inbox("claude:listener", None, Some(0), None, None, false)
+    })
+    .await
+    .unwrap_err();
+    assert!(forbidden.contains("403"));
+
     // A host in a different cluster must not learn about the dev cluster's claims.
     let sandbox_claim = blocking({
         let c = sandbox.clone();
@@ -925,6 +942,222 @@ async fn claim_conflicts_and_repo_scope_respect_enforced_acl() {
         rogue_claim.is_err(),
         "unscoped host planted a claim on a repo it may not access"
     );
+}
+
+#[test]
+fn session_acl_applies_before_claim_inbox_ack_and_unsigned_trust() {
+    use aim_proto::wire::AckRequest;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::defaults_for(dir.path().join("data"), "cert".into(), "key".into());
+    let mut key = KeyEntry::with_sha384("shared", hash_token_sha384_hex(&generate_token()), true);
+    key.allowed_sessions = Some(vec!["permitted".into()]);
+    key.allowed_repos = Some(vec!["aim".into()]);
+    cfg.keys = vec![key];
+    cfg.visibility_acl.mode = VisibilityMode::Enforced;
+    let store = Store::open(
+        dir.path(),
+        StoreConfig {
+            authz: SharedHostAuthz::new(HostAuthzPolicy::from_server_config(&cfg)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let claim = |id: &str| ClaimRequest {
+        agent: id.into(),
+        repo: "aim".into(),
+        paths: vec!["src/lib.rs".into()],
+        ttl_secs: Some(60),
+        note: Some("unverified note".into()),
+    };
+    let denied = "codex:denied";
+    assert!(matches!(
+        store.claim("shared", claim(denied)),
+        Err(StoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.inbox("shared", denied, None, None, None, false),
+        Err(StoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.inbox_multi(
+            "shared",
+            &MultiInboxRequest {
+                agents: vec![MultiInboxAgentQuery {
+                    agent: denied.into(),
+                    thread: None,
+                    after: None,
+                    include_self: false
+                }],
+                limit: None,
+                wait_secs: None,
+            }
+        ),
+        Err(StoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.ack(
+            "shared",
+            AckRequest {
+                agent: denied.into(),
+                read_to: 1
+            }
+        ),
+        Err(StoreError::Forbidden(_))
+    ));
+    let before = store.status("shared").unwrap();
+    assert!(before.agents.is_empty() && before.claims.is_empty());
+    store.claim("shared", claim("codex:permitted")).unwrap();
+    let view = serde_json::to_value(store.status("shared").unwrap()).unwrap();
+    let client = ResolvedConfig {
+        url: Url::parse("https://127.0.0.1/aim").unwrap(),
+        ca_cert: "ca".into(),
+        key_file: "key".into(),
+        client_cert: None,
+        client_key: None,
+        crypto_policy: CryptoPolicy::default(),
+        default_agent: None,
+        caps: vec![],
+        timeout_secs: 1,
+        trusted_hosts: vec![],
+        trusted_agents: vec![
+            "shared:codex:permitted".into(),
+            "shared:codex:denied".into(),
+        ],
+    };
+    let (notice, status) =
+        aim::mcp::annotate_status_trust_with_auth(&client, &Default::default(), view);
+    assert_eq!(notice, Some(aim_proto::UNTRUSTED_NOTICE));
+    assert_eq!(status["claims"][0]["trust"], "untrusted");
+    assert!(!status.to_string().contains("codex:denied"));
+}
+
+#[test]
+fn wake_presence_respects_interactive_takeover_and_exclusive_ownership() {
+    use aim_proto::wire::WakePresence;
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreConfig {
+            max_agents_per_host: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let presence = |id: &str, token: &str, retire| WakePresence {
+        registration: RegisterRequest {
+            agent: id.into(),
+            caps: vec!["wake".into()],
+            note: Some("wake".into()),
+            ..Default::default()
+        },
+        owner: token.repeat(32),
+        retire,
+    };
+    let host = "local";
+    for n in 0..6 {
+        let id = format!("claude:temp{n}");
+        store
+            .wake_presence(host, presence(&id, "a", false))
+            .unwrap();
+        store.wake_presence(host, presence(&id, "b", true)).unwrap();
+        assert_eq!(store.status(host).unwrap().agents.len(), 1);
+        store.wake_presence(host, presence(&id, "a", true)).unwrap();
+        assert!(store.status(host).unwrap().agents.is_empty());
+    }
+    let id = "claude:interactive";
+    store.wake_presence(host, presence(id, "a", false)).unwrap();
+    store
+        .register(
+            host,
+            RegisterRequest {
+                agent: id.into(),
+                caps: vec!["custom".into()],
+                note: Some("owner".into()),
+                branch: Some("main".into()),
+                repo: Some("example".into()),
+                head: Some("abcdef".into()),
+                worktree: Some("tree".into()),
+            },
+        )
+        .unwrap();
+    store.wake_presence(host, presence(id, "a", false)).unwrap();
+    store.wake_presence(host, presence(id, "a", true)).unwrap();
+    let agent = store.status(host).unwrap().agents.remove(0);
+    assert_eq!(agent.caps, ["custom"]);
+    assert_eq!(agent.note.as_deref(), Some("owner"));
+    assert_eq!(agent.repo.as_deref(), Some("example"));
+    assert_eq!(agent.branch.as_deref(), Some("main"));
+    assert_eq!(agent.head.as_deref(), Some("abcdef"));
+    assert_eq!(agent.worktree.as_deref(), Some("tree"));
+    let id = "agy:claimed";
+    store.wake_presence(host, presence(id, "a", false)).unwrap();
+    store
+        .claim(
+            host,
+            ClaimRequest {
+                agent: id.into(),
+                repo: "aim".into(),
+                paths: vec!["src".into()],
+                ttl_secs: Some(60),
+                note: None,
+            },
+        )
+        .unwrap();
+    store.wake_presence(host, presence(id, "a", true)).unwrap();
+    let status = store.status(host).unwrap();
+    assert_eq!(status.claims.len(), 1);
+    assert_eq!(status.agents.len(), 2);
+}
+
+#[test]
+fn escaped_inbox_responses_fit_wire_budget_and_resume_without_gaps() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+    let body = char::from(92).to_string().repeat(aim_proto::MAX_BODY);
+    for _ in 0..140 {
+        store
+            .send(
+                "sender",
+                send_req(
+                    "codex:lead",
+                    vec!["host:worker"],
+                    Performative::Query,
+                    &body,
+                ),
+            )
+            .unwrap();
+    }
+    let single = store
+        .inbox("worker", "claude:a", Some(0), Some(200), None, false)
+        .unwrap();
+    assert!(serde_json::to_vec(&single).unwrap().len() <= 4 * 1024 * 1024);
+    assert!(single.messages.len() < 140);
+    let mut req = MultiInboxRequest {
+        agents: ["claude:a", "claude:b"]
+            .into_iter()
+            .map(|agent| MultiInboxAgentQuery {
+                agent: agent.into(),
+                after: Some(0),
+                thread: None,
+                include_self: false,
+            })
+            .collect(),
+        limit: Some(200),
+        wait_secs: None,
+    };
+    let mut seen = [0, 0];
+    for _ in 0..4 {
+        let response = store.inbox_multi("worker", &req).unwrap();
+        assert!(serde_json::to_vec(&response).unwrap().len() <= 4 * 1024 * 1024);
+        for (i, inbox) in response.inboxes.into_iter().enumerate() {
+            for m in inbox.messages {
+                seen[i] += 1;
+                assert_eq!(m.seq, seen[i]);
+            }
+            req.agents[i].after = Some(inbox.next_after);
+        }
+    }
+    assert_eq!(seen, [140, 140]);
 }
 
 #[tokio::test]

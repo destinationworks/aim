@@ -411,14 +411,20 @@ fn classify_peer_without_sig(
     auth_policy: &AgentAuthPolicy,
     peer: &str,
 ) -> PeerTrust {
-    let base = cfg.classify_sender(peer);
-    if base == PeerTrust::TrustedAgent
+    // Status rows are host-authenticated, never individually signed by the agent.
+    let Ok(id) = aim_proto::AgentId::parse_full(peer) else {
+        return PeerTrust::Untrusted;
+    };
+    if cfg.trusted_agents.iter().any(|a| a == peer)
         && (auth_policy.require_trusted_agent_auth
             || auth_policy.trusted_agent_keys.contains_key(peer))
     {
-        PeerTrust::Untrusted
+        return PeerTrust::Untrusted;
+    }
+    if cfg.trusted_hosts.contains(&id.host) {
+        PeerTrust::TrustedHost
     } else {
-        base
+        PeerTrust::Untrusted
     }
 }
 
@@ -1408,9 +1414,9 @@ mod tests {
             ]
         });
         let (notice, out) = annotate_status_trust_with_auth(&cfg, &default_auth, all_trusted);
-        assert_eq!(notice, Some(TRUSTED_PEER_NOTICE));
+        assert_eq!(notice, Some(UNTRUSTED_NOTICE));
         assert_eq!(out["agents"][0]["trust"], "trusted_host");
-        assert_eq!(out["agents"][1]["trust"], "trusted_agent");
+        assert_eq!(out["agents"][1]["trust"], "untrusted");
         assert_eq!(out["claims"][0]["trust"], "trusted_host");
         assert_eq!(out["open_requests"][0]["trust"], "trusted_host");
 

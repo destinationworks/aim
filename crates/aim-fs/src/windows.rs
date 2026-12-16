@@ -83,11 +83,85 @@ fn wide_abs(abs: &Path, reject_unc: bool) -> io::Result<Vec<u16>> {
     Ok(extended)
 }
 
+fn check_local_drive(abs: &Path) -> io::Result<()> {
+    wide_abs(abs, true)?;
+    let Some(std::path::Component::Prefix(prefix)) = abs.components().next() else {
+        return Err(refused("missing local drive"));
+    };
+    let (std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter)) = prefix.kind()
+    else {
+        return Err(refused("expected local drive"));
+    };
+    let root = [letter as u16, 58, 92, 0];
+    // Unknown, invalid and mapped network drives are never valid discovery sources.
+    if !matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6) {
+        return Err(refused("not a local drive"));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct LocalDir(Vec<File>);
+impl LocalDir {
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        identity(self.0.last().ok_or_else(|| refused("missing directory"))?)
+    }
+}
+
+pub fn open_local_dir(path: &Path) -> io::Result<LocalDir> {
+    if path
+        .components()
+        .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err(refused("unsafe directory component"));
+    }
+    let abs = std::path::absolute(path)?;
+    check_local_drive(&abs)?;
+    let mut dirs = Vec::new();
+    // Pin each ancestor without delete sharing before opening its child.
+    for ancestor in abs.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let name = wide_abs(ancestor, true)?;
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_handle(h) };
+        let meta = file.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(refused("unsafe directory"));
+        }
+        dirs.push(file);
+    }
+    Ok(LocalDir(dirs))
+}
+
+pub fn open_local_file(path: &Path) -> io::Result<File> {
+    let abs = std::path::absolute(path)?;
+    wide_abs(&abs, true)?;
+    let parent = abs.parent().ok_or_else(|| refused("missing parent"))?;
+    let _pin = open_local_dir(parent)?;
+    verify_dir_not_writable_by_others(parent)?;
+    open_trusted_read_nofollow(&abs)
+}
+
 fn reject_reparse_ancestors(abs: &Path) -> io::Result<()> {
     for ancestor in abs
         .ancestors()
         .skip(1)
         .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
     {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
@@ -209,8 +283,11 @@ fn open(
     reject_unc: bool,
 ) -> io::Result<File> {
     let abs = std::path::absolute(path)?;
-    reject_reparse_ancestors(&abs)?;
     let name = wide_abs(&abs, reject_unc)?;
+    if reject_unc {
+        check_local_drive(&abs)?;
+    }
+    reject_reparse_ancestors(&abs)?;
     let descriptor = private.then(|| private_descriptor(directory)).transpose()?;
     let attributes = descriptor.as_ref().map(|d| SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -289,8 +366,9 @@ pub fn open_private_rw(path: &Path) -> io::Result<File> {
 
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
-    reject_reparse_ancestors(&abs)?;
     let name = wide_abs(&abs, true)?;
+    check_local_drive(&abs)?;
+    reject_reparse_ancestors(&abs)?;
     let descriptor = private_descriptor(true)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

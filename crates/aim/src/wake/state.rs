@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDED_DISPATCHES_PER_AGENT: usize = 512;
 const MAX_DEFERRED_PER_AGENT: usize = 256;
+const MAX_TARGET_DEFERRED_BYTES: usize = 256 * 1024;
+const MAX_DEFERRED_BYTES: usize = 2 * 1024 * 1024;
+const RETENTION_MS: i64 = 86_400_000;
+const MAX_RETIRED: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +39,14 @@ pub struct DeferredWake {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentWakeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ack: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,43 +122,73 @@ impl WakeState {
         if self.serialized_size_ok() {
             return false;
         }
-        let mut pruned_any = false;
-        while !self.serialized_size_ok() {
-            let candidate = self
-                .agents
-                .iter()
-                .filter_map(|(agent_id, st)| {
-                    let cursor = st.cursor?;
-                    st.records
-                        .iter()
-                        .filter(|(seq, rec)| {
-                            **seq <= cursor && rec.status != DispatchStatus::InFlight
-                        })
-                        .min_by_key(|(seq, rec)| {
-                            let priority = u8::from(rec.status == DispatchStatus::Uncertain);
-                            (priority, rec.updated_ms, **seq)
-                        })
-                        .map(|(seq, rec)| {
-                            (
-                                u8::from(rec.status == DispatchStatus::Uncertain),
-                                rec.updated_ms,
-                                *seq,
-                                agent_id.clone(),
-                            )
-                        })
-                })
-                .min();
-            let Some((_, _, seq, agent_id)) = candidate else {
-                break;
+        // Only delivered history covered by the cursor is disposable. Never lose
+        // the record that prevents an ack or an automatic replay.
+        let mut changed = false;
+        for st in self.agents.values_mut() {
+            st.records.retain(|seq, r| {
+                let prune =
+                    r.status == DispatchStatus::Delivered && st.cursor.is_some_and(|c| *seq <= c);
+                changed |= prune;
+                !prune
+            });
+        }
+        changed
+    }
+
+    pub fn collect_retired(
+        &mut self,
+        active: &std::collections::BTreeSet<String>,
+        now: i64,
+    ) -> bool {
+        let mut changed = false;
+        let mut retained = Vec::new();
+        for (id, st) in &mut self.agents {
+            let old = st.deferred.len();
+            st.deferred.retain(|d| d.message.expires_ms > now);
+            changed |= old != st.deferred.len();
+            let Some(seen) = st.discovered_ms else {
+                continue;
             };
-            if let Some(st) = self.agents.get_mut(&agent_id) {
-                st.records.remove(&seq);
-                pruned_any = true;
-            } else {
-                break;
+            if active.contains(id)
+                || st.presence_owner.is_some()
+                || st.pending_ack.is_some()
+                || !st.deferred.is_empty()
+                || st
+                    .records
+                    .values()
+                    .any(|r| r.status != DispatchStatus::Delivered)
+            {
+                continue;
+            }
+            let old = st.records.len();
+            st.records
+                .retain(|seq, _| st.cursor.is_none_or(|c| *seq > c));
+            changed |= old != st.records.len();
+            if st.records.is_empty() {
+                retained.push((std::cmp::Reverse(seen), id.clone()));
             }
         }
-        pruned_any
+        retained.sort_unstable();
+        for (index, (std::cmp::Reverse(seen), id)) in retained.into_iter().enumerate() {
+            if index >= MAX_RETIRED || now.saturating_sub(seen) >= RETENTION_MS {
+                self.agents.remove(&id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn defer(&mut self, id: &str, at: i64, msg: Message) -> Result<(), Box<Message>> {
+        let used = self
+            .agents
+            .values()
+            .map(AgentWakeState::deferred_bytes)
+            .sum::<usize>();
+        if used.saturating_add(deferred_size(at, &msg)) > MAX_DEFERRED_BYTES {
+            return Err(Box::new(msg));
+        }
+        self.agent_mut(id).defer_message(at, msg)
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
@@ -179,7 +221,29 @@ impl WakeState {
     }
 }
 
+fn deferred_size(deliver_at_ms: i64, message: &Message) -> usize {
+    serde_json::to_vec_pretty(&DeferredWake {
+        deliver_at_ms,
+        message: message.clone(),
+    })
+    .map_or(MAX_STATE_BYTES, |v| v.len())
+}
+
 impl AgentWakeState {
+    fn deferred_bytes(&self) -> usize {
+        self.deferred
+            .iter()
+            .map(|d| deferred_size(d.deliver_at_ms, &d.message))
+            .sum()
+    }
+    pub fn can_record(&self) -> bool {
+        self.records
+            .values()
+            .filter(|r| r.status != DispatchStatus::Delivered)
+            .count()
+            < MAX_RECORDED_DISPATCHES_PER_AGENT
+    }
+
     pub fn has_seq(&self, seq: u64) -> bool {
         self.records.contains_key(&seq) || self.deferred.iter().any(|d| d.message.seq == seq)
     }
@@ -223,7 +287,12 @@ impl AgentWakeState {
         if self.has_seq(msg.seq) {
             return Ok(());
         }
-        if self.deferred.len() >= MAX_DEFERRED_PER_AGENT {
+        if self.deferred.len() >= MAX_DEFERRED_PER_AGENT
+            || self
+                .deferred_bytes()
+                .saturating_add(deferred_size(deliver_at_ms, &msg))
+                > MAX_TARGET_DEFERRED_BYTES
+        {
             return Err(Box::new(msg));
         }
         self.deferred.push(DeferredWake {
@@ -273,31 +342,13 @@ impl AgentWakeState {
             .records
             .iter()
             .filter(|(seq, rec)| {
-                self.cursor.is_some_and(|c| **seq <= c)
-                    && rec.status != DispatchStatus::InFlight
-                    && rec.status != DispatchStatus::Uncertain
+                self.cursor.is_some_and(|c| **seq <= c) && rec.status == DispatchStatus::Delivered
             })
             .take(excess)
             .map(|(seq, _)| *seq)
             .collect();
         for seq in to_remove.drain(..) {
             self.records.remove(&seq);
-        }
-        if self.records.len() > MAX_RECORDED_DISPATCHES_PER_AGENT {
-            let remaining_excess = self.records.len() - MAX_RECORDED_DISPATCHES_PER_AGENT;
-            to_remove = self
-                .records
-                .iter()
-                .filter(|(seq, rec)| {
-                    self.cursor.is_some_and(|c| **seq <= c)
-                        && rec.status != DispatchStatus::InFlight
-                })
-                .take(remaining_excess)
-                .map(|(seq, _)| *seq)
-                .collect();
-            for seq in to_remove {
-                self.records.remove(&seq);
-            }
         }
     }
 }
