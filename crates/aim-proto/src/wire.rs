@@ -708,11 +708,11 @@ mod tests {
         let request: WakePresence = serde_json::from_value(presence).unwrap();
         assert!(!request.retire);
         assert!(request.validate().is_ok());
-        let reply: WakePresenceResponse = serde_json::from_str(r#"{"host":"mac"}"#).unwrap();
+        let reply: WakePresenceResponse = serde_json::from_str(r#"{"host":"host-a"}"#).unwrap();
         assert!(!reply.owned);
         assert!(serde_json::from_str::<WakePresenceResponse>(r#"{"owned":true}"#).is_err());
         let message: Message = serde_json::from_value(serde_json::json!({
-            "seq":1, "msg_id":"request", "sender":"mac:agy:desk", "to":["mini-pc:claude:delegate"],
+            "seq":1, "msg_id":"request", "sender":"host-a:agy:desk", "to":["host-b:claude:delegate"],
             "created_ms":1000, "expires_ms":5000, "performative":"REQUEST", "thread":"task", "body":"review"
         })).unwrap();
         assert!(message.task_category.is_none() && message.not_before_ms.is_none());
@@ -924,7 +924,7 @@ mod tests {
 
         let bad_after = MultiInboxRequest {
             agents: vec![MultiInboxAgentQuery {
-                agent: "lubuntu:codex:s1".into(),
+                agent: "host-c:codex:s1".into(),
                 after: Some(u64::MAX),
                 thread: None,
                 include_self: false,
@@ -949,7 +949,7 @@ mod tests {
         let valid = MultiInboxRequest {
             agents: vec![
                 MultiInboxAgentQuery {
-                    agent: "lubuntu:codex:s1".into(),
+                    agent: "host-c:codex:s1".into(),
                     after: Some(5),
                     thread: Some("thr-1".into()),
                     include_self: true,

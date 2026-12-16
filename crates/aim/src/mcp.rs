@@ -1374,15 +1374,15 @@ mod tests {
             default_agent: None,
             caps: Vec::new(),
             timeout_secs: 15,
-            trusted_hosts: vec!["mac".into(), "lubuntu".into()],
-            trusted_agents: vec!["mini-pc:claude:lead".into()],
+            trusted_hosts: vec!["host-a".into(), "host-c".into()],
+            trusted_agents: vec!["host-b:claude:lead".into()],
         };
         let default_auth = AgentAuthPolicy::default();
 
         // Empty status returns None notice.
         let empty = json!({
             "notice": UNTRUSTED_NOTICE,
-            "host": "mac",
+            "host": "host-a",
             "seq_head": 10,
             "agents": [],
             "claims": [],
@@ -1392,24 +1392,24 @@ mod tests {
         assert_eq!(notice, None);
         assert!(out.get("notice").is_none());
 
-        // All trusted entries yield TRUSTED_PEER_NOTICE and per-entry trust fields.
+        // Signed/host-trusted entries vs unsigned trusted_agent in status output.
         let all_trusted = json!({
             "notice": UNTRUSTED_NOTICE,
-            "host": "mac",
+            "host": "host-a",
             "seq_head": 10,
             "agents": [
-                { "id": "mac:agy:s1", "host": "mac" },
-                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+                { "id": "host-a:agy:s1", "host": "host-a" },
+                { "id": "host-b:claude:lead", "host": "host-b" }
             ],
             "claims": [
-                { "id": 1, "agent": "lubuntu:codex:c1", "repo": "aim", "path": "src/" }
+                { "id": 1, "agent": "host-c:codex:c1", "repo": "aim", "path": "src/" }
             ],
             "open_requests": [
                 {
                     "seq": 5,
                     "thread": "thr-1",
-                    "sender": "lubuntu:agy:a1",
-                    "accepted_by": "mac:agy:s1"
+                    "sender": "host-c:agy:a1",
+                    "accepted_by": "host-a:agy:s1"
                 }
             ]
         });
@@ -1423,15 +1423,15 @@ mod tests {
         // An untrusted acceptor in open_requests forces UNTRUSTED_NOTICE.
         let untrusted_acceptor = json!({
             "notice": UNTRUSTED_NOTICE,
-            "host": "mac",
+            "host": "host-a",
             "seq_head": 10,
-            "agents": [{ "id": "mac:agy:s1", "host": "mac" }],
+            "agents": [{ "id": "host-a:agy:s1", "host": "host-a" }],
             "claims": [],
             "open_requests": [
                 {
                     "seq": 5,
                     "thread": "thr-1",
-                    "sender": "lubuntu:agy:a1",
+                    "sender": "host-c:agy:a1",
                     "accepted_by": "stranger:codex:x"
                 }
             ]
@@ -1452,11 +1452,11 @@ mod tests {
         };
         let status_with_agent = json!({
             "notice": UNTRUSTED_NOTICE,
-            "host": "mac",
+            "host": "host-a",
             "seq_head": 10,
             "agents": [
-                { "id": "mac:agy:s1", "host": "mac" },
-                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+                { "id": "host-a:agy:s1", "host": "host-a" },
+                { "id": "host-b:claude:lead", "host": "host-b" }
             ],
             "claims": [],
             "open_requests": []
@@ -1474,7 +1474,7 @@ mod tests {
             &default_auth,
             json!({
                 "notice": UNTRUSTED_NOTICE,
-                "agents": [{ "id": "mac:agy:s1", "host": "mac" }],
+                "agents": [{ "id": "host-a:agy:s1", "host": "host-a" }],
                 "claims": [],
                 "open_requests": []
             }),
@@ -1494,25 +1494,25 @@ mod tests {
             default_agent: None,
             caps: Vec::new(),
             timeout_secs: 5,
-            trusted_hosts: vec!["mac".into()],
-            trusted_agents: vec!["mini-pc:claude:lead".into()],
+            trusted_hosts: vec!["host-a".into()],
+            trusted_agents: vec!["host-b:claude:lead".into()],
         };
         let mut keyed_auth = AgentAuthPolicy::default();
         keyed_auth.trusted_agent_keys.insert(
-            "mini-pc:claude:lead".into(),
+            "host-b:claude:lead".into(),
             zeroize::Zeroizing::new(vec![7u8; 32]),
         );
         let malformed = json!({
             "agents": [
-                { "id": "mac:agy:s1", "host": "evil" },
-                { "id": "mac:agy:s2" },
-                { "id": "mini-pc:claude:lead", "host": "mini-pc" }
+                { "id": "host-a:agy:s1", "host": "evil" },
+                { "id": "host-a:agy:s2" },
+                { "id": "host-b:claude:lead", "host": "host-b" }
             ],
             "claims": [
                 { "repo": "aim" }
             ],
             "open_requests": [
-                { "seq": 1, "sender": "mac:agy:s1", "accepted_by": 123 },
+                { "seq": 1, "sender": "host-a:agy:s1", "accepted_by": 123 },
                 { "seq": 2 }
             ]
         });

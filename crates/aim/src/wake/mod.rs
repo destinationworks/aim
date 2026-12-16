@@ -2096,7 +2096,7 @@ mod tests {
             created_ms: 1_000_000,
             expires_ms: 9_999_999_999_999,
             sender: sender.into(),
-            to: vec!["lubuntu:agy:spawner-review".into()],
+            to: vec!["host-b:agy:spawner-review".into()],
             assigned_group: Some("reviewers".into()),
             task_category: Some("code-review".into()),
             assigned_role: Some("reviewer".into()),

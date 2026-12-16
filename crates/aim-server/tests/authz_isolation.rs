@@ -1378,8 +1378,8 @@ async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
 
     let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert.clone(), srv_key.clone());
     cfg.keys = vec![
-        KeyEntry::with_sha384("mac", hash_token_sha384_hex(&mac_tok), true),
-        KeyEntry::with_sha384("mini-pc", hash_token_sha384_hex(&wks_tok), true),
+        KeyEntry::with_sha384("host-a", hash_token_sha384_hex(&mac_tok), true),
+        KeyEntry::with_sha384("host-b", hash_token_sha384_hex(&wks_tok), true),
         KeyEntry::with_sha384("outsider", hash_token_sha384_hex(&out_tok), true),
     ];
     cfg.visibility_acl = VisibilityAclConfig {
@@ -1387,8 +1387,8 @@ async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
         allow_broadcast_by_default: false,
         share_worktree_in_status: false,
         clusters: vec![ClusterConfig {
-            name: "personal-fleet".into(),
-            hosts: vec!["mac".into(), "mini-pc".into()],
+            name: "test-fleet".into(),
+            hosts: vec!["host-a".into(), "host-b".into()],
             allowed_repos: vec!["*".into()],
             allowed_caps: vec!["*".into()],
             allowed_harnesses: vec![
@@ -1487,12 +1487,12 @@ async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
     })
     .await
     .unwrap();
-    let mini_agent = mac_status
+    let peer_agent = mac_status
         .agents
         .iter()
-        .find(|a| a.id == "mini-pc:codex:worker")
+        .find(|a| a.id == "host-b:codex:worker")
         .expect("cluster peer should be visible");
-    assert_eq!(mini_agent.worktree, None, "worktree must remain redacted");
+    assert_eq!(peer_agent.worktree, None, "worktree must remain redacted");
 
     let mini_inbox = blocking({
         let c = mini.clone();

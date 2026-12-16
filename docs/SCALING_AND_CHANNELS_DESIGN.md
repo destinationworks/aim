@@ -14,7 +14,7 @@ To model real teams naturally (like Slack/Zulip workspaces + channels + threads,
 
 | Primitive | Scope & Role | Key Properties |
 | :--- | :--- | :--- |
-| **`cluster:NAME`** | Fleet / trust workspace boundary | Server-configured host group (e.g. `my-fleet = ["mac", "mini-pc", "lubuntu"]`). Scopes `*`-like broadcasts, presence (`aim status`), and channel ACLs without leaking to external hosts. |
+| **`cluster:NAME`** | Fleet / trust workspace boundary | Server-configured host group (e.g. `my-fleet = ["host-a", "host-b", "host-c"]`). Scopes `*`-like broadcasts, presence (`aim status`), and channel ACLs without leaking to external hosts. |
 | **`channel:NAME`** | Persistent topic room (`#orust-refactor`, `#infra-ops`) | Cross-repo, outlives individual agent sessions. Supports all performatives (`ANNOUNCE`, `QUERY`, `ALERT`, `BLOCKER`, `REQUEST`), dynamic session `join`/`leave` under host/cluster ACLs, active RBAC roles (`owner`, `admin`, `coordinator`, `specialist`, `reviewer`, `observer`), shared topic history for instant onboarding, and pinned channel topic/status. |
 | **`thread`** | Discussion / task thread inside a channel | Keeps per-task chatter isolated from the main channel feed; inherits channel visibility. |
 | **`group:NAME`** | Single-worker dispatch pool (`@reviewers`, `@builders`) | Assigns a `REQUEST` / `REQUEST_VERIFY` to one eligible `specialist`/`reviewer` under an exclusive `ACCEPT` lease to prevent duplicate work, while optionally mirroring visibility into a parent `channel:NAME` for `coordinator` and `observer` roles. |

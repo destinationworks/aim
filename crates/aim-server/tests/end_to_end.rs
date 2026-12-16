@@ -6361,7 +6361,7 @@ fn metadata_mock_works_in_clean_environment_and_rejects_failures() {
         .success());
 }
 
-const WAKE_HOSTS: [&str; 3] = ["mac", "mini-pc", "lubuntu"];
+const WAKE_HOSTS: [&str; 3] = ["host-a", "host-b", "host-c"];
 const WAKE_TARGETS: [&str; 4] = ["agy:desk", "claude:delegate", "agy:root", "claude:idle"];
 
 fn setup_wake_peer(root: &Path, mock: &Path, legacy: bool) {
@@ -6378,20 +6378,61 @@ fn setup_wake_peer(root: &Path, mock: &Path, legacy: bool) {
     std::fs::write(sessions.join("idle.json"), serde_json::json!({
         "pid":std::process::id(),"sessionId":"idle","cwd":root,"kind":"interactive","status":"idle"
     }).to_string()).unwrap();
-    let example = include_str!("../../../docs/wake-three-hosts.toml")
-        .replace("REPLACE_WITH_LOCAL_AGY_ID", "static-root")
-        .replace("\"/REPLACE_WITH_LOCAL_WORKSPACE\"", &format!("{root:?}"))
-        .replace(
-            "allow_legacy_registered_wake = false",
-            &format!("allow_legacy_registered_wake = {legacy}"),
-        );
-    let file = format!(
-        "agentapi_bin={mock:?}\nclaude_bin={mock:?}\npass_env=[\"AIM_WAKE_MOCK_LOG\"]\n{example}"
+    let policy_toml = format!(
+        r#"
+enabled = true
+agentapi_bin = {mock:?}
+claude_bin = {mock:?}
+pass_env = ["AIM_WAKE_MOCK_LOG"]
+
+[sessions.desk]
+enabled = true
+harness = "agy"
+backend = "agentapi"
+target_id = "static-root"
+trusted_sender_hosts = ["host-a", "host-b", "host-c"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+allow_broadcast = false
+ack_on_dispatch = false
+
+[spawners.delegate]
+enabled = true
+harness = "claude"
+backend = "claude_cli"
+cwd = {root:?}
+trusted_sender_hosts = ["host-a", "host-b", "host-c"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+require_group = false
+allow_broadcast = false
+max_concurrent = 1
+ack_on_dispatch = false
+
+[discovery]
+enabled = true
+trusted_sender_hosts = ["host-a", "host-b", "host-c"]
+allowed_performatives = ["REQUEST", "REQUEST_VERIFY"]
+allowed_task_categories = ["delegation"]
+allow_broadcast = false
+allow_legacy_registered_wake = {legacy}
+share_titles = false
+log_working_dirs = false
+ack_on_dispatch = false
+
+[discovery.agy]
+enabled = true
+backend = "agentapi"
+
+[discovery.claude]
+enabled = true
+skip_busy = true
+"#
     );
-    aim_fs::write_private_atomic(&root.join("wake.toml"), file.as_bytes(), true).unwrap();
+    aim_fs::write_private_atomic(&root.join("wake.toml"), policy_toml.as_bytes(), true).unwrap();
     aim_fs::write_private_atomic(
         &root.join("config.toml"),
-        b"trusted_hosts = [\"mac\", \"mini-pc\", \"lubuntu\"]\n",
+        b"trusted_hosts = [\"host-a\", \"host-b\", \"host-c\"]\n",
         true,
     )
     .unwrap();
@@ -6553,7 +6594,7 @@ async fn wake_legacy_hub_preserves_static_delivery_without_clobbering_interactiv
         for target in WAKE_TARGETS {
             send_delegation(
                 &remote,
-                "mac",
+                WAKE_HOSTS[0],
                 target,
                 "agy:lead",
                 &format!("legacy {target}"),
@@ -6565,7 +6606,10 @@ async fn wake_legacy_hub_preserves_static_delivery_without_clobbering_interactiv
         let log = std::fs::read_to_string(root.join("dispatches.jsonl")).unwrap();
         assert!(!log.contains("legacy claude:idle"));
         let status = local.status().unwrap();
-        for id in ["mac:agy:root", "mac:claude:idle"] {
+        for id in [
+            format!("{}:agy:root", WAKE_HOSTS[0]),
+            format!("{}:claude:idle", WAKE_HOSTS[0]),
+        ] {
             assert_eq!(
                 status
                     .agents
@@ -6577,7 +6621,7 @@ async fn wake_legacy_hub_preserves_static_delivery_without_clobbering_interactiv
                 Some("interactive note")
             );
         }
-        send_delegation(&remote, "mac", "agy:root", "agy:lead", "denied");
+        send_delegation(&remote, WAKE_HOSTS[0], "agy:root", "agy:lead", "denied");
         flags.deny_presence.store(true, Ordering::SeqCst);
         let denied = run();
         assert_eq!(denied["legacy_registered"], 0);
