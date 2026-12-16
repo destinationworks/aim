@@ -592,6 +592,65 @@ impl Store {
                             .into(),
                     ));
                 }
+                if parent_assigned_group.is_none()
+                    && !sender_requester_progress
+                    && matches!(
+                        req.performative,
+                        Performative::Accept
+                            | Performative::Reject
+                            | Performative::Progress
+                            | Performative::Result
+                    )
+                {
+                    let parent_sender_id = AgentId::parse_full(&parent_sender).map_err(|_| {
+                        StoreError::Internal("corrupt parent sender in request".into())
+                    })?;
+                    let visible_selectors: Vec<Selector> =
+                        serde_json::from_str::<Vec<String>>(&parent_to_json)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|raw| Selector::parse(raw).ok())
+                            .filter(|sel| {
+                                authz.selector_visible_to_host(sel, &parent_sender_id.host, host)
+                            })
+                            .collect();
+                    let sender_meta: Option<(Option<String>, String)> = tx
+                        .query_row(
+                            "SELECT repo, caps_json FROM agents WHERE id=?1",
+                            [&sender_str],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let (raw_repo, raw_caps): (Option<String>, Vec<String>) = match sender_meta {
+                        Some((repo, caps_json)) => (
+                            repo,
+                            serde_json::from_str::<Vec<String>>(&caps_json).unwrap_or_default(),
+                        ),
+                        None => (None, Vec::new()),
+                    };
+                    let effective_repo = raw_repo
+                        .as_deref()
+                        .filter(|repo| authz.host_allows_repo(&sender_id.host, repo));
+                    let effective_caps: Vec<String> = raw_caps
+                        .into_iter()
+                        .filter(|cap| authz.host_allows_cap(&sender_id.host, cap))
+                        .collect();
+                    let recipient = Recipient {
+                        id: &sender_id,
+                        repo: effective_repo,
+                        caps: &effective_caps,
+                    };
+                    if !deliverable(
+                        &visible_selectors,
+                        &parent_sender_id,
+                        &recipient,
+                        sender_is_direct_recipient,
+                    ) {
+                        return Err(StoreError::Conflict(
+                            "only an addressed recipient may ACCEPT, REJECT, PROGRESS, or send RESULT on this request".into(),
+                        ));
+                    }
+                }
                 if sender_requester_progress && req.lease_secs.is_some() {
                     return Err(StoreError::BadRequest(
                         "original requester cannot set lease_secs on own request".into(),

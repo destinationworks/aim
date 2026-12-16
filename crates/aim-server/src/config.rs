@@ -198,6 +198,8 @@ pub struct ServerConfig {
     pub max_artifacts_bytes_per_host: u64,
     #[serde(default = "default_max_concurrent_connections")]
     pub max_concurrent_connections: usize,
+    #[serde(default = "default_max_concurrent_connections_per_ip")]
+    pub max_concurrent_connections_per_ip: usize,
     #[serde(default = "default_max_concurrent_waiters")]
     pub max_concurrent_waiters: usize,
     #[serde(default = "default_max_waiters_per_host")]
@@ -264,6 +266,9 @@ fn default_max_artifacts_bytes_per_host() -> u64 {
 fn default_max_concurrent_connections() -> usize {
     512
 }
+fn default_max_concurrent_connections_per_ip() -> usize {
+    64
+}
 fn default_max_concurrent_waiters() -> usize {
     64
 }
@@ -328,6 +333,7 @@ impl ServerConfig {
             max_artifacts_total_bytes: default_max_artifacts_total_bytes(),
             max_artifacts_bytes_per_host: default_max_artifacts_bytes_per_host(),
             max_concurrent_connections: default_max_concurrent_connections(),
+            max_concurrent_connections_per_ip: default_max_concurrent_connections_per_ip(),
             max_concurrent_waiters: default_max_concurrent_waiters(),
             max_waiters_per_host: default_max_waiters_per_host(),
             auth_failures_per_minute: default_auth_failures_per_minute(),
@@ -435,6 +441,10 @@ impl ServerConfig {
                 "max_concurrent_connections",
                 self.max_concurrent_connections as u64,
             ),
+            (
+                "max_concurrent_connections_per_ip",
+                self.max_concurrent_connections_per_ip as u64,
+            ),
             ("max_concurrent_waiters", self.max_concurrent_waiters as u64),
             ("max_waiters_per_host", self.max_waiters_per_host as u64),
             (
@@ -539,11 +549,11 @@ impl ServerConfig {
                     ));
                 }
             }
-            validate_acl_names(
+            validate_acl_names_or_wildcard(
                 &format!("cluster '{}' allowed_repos", cluster.name),
                 &cluster.allowed_repos,
             )?;
-            validate_acl_names(
+            validate_acl_names_or_wildcard(
                 &format!("cluster '{}' allowed_caps", cluster.name),
                 &cluster.allowed_caps,
             )?;
@@ -770,6 +780,22 @@ fn validate_acl_names(label: &str, values: &[String]) -> Result<(), String> {
     let mut seen = HashSet::new();
     for val in values {
         check_name(label, val)?;
+        if !seen.insert(val.as_str()) {
+            return Err(format!("{label} contains duplicate entry '{val}'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_acl_names_or_wildcard(label: &str, values: &[String]) -> Result<(), String> {
+    if values.len() > 256 {
+        return Err(format!("{label} may contain at most 256 entries"));
+    }
+    let mut seen = HashSet::new();
+    for val in values {
+        if val != "*" {
+            check_name(label, val)?;
+        }
         if !seen.insert(val.as_str()) {
             return Err(format!("{label} contains duplicate entry '{val}'"));
         }

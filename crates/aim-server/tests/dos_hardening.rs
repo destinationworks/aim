@@ -860,3 +860,90 @@ fn prune_expired_cleans_orphans_and_expired_artifacts_outside_write_lock() {
         "live .br file must remain"
     );
 }
+
+#[tokio::test]
+async fn per_ip_connection_cap_and_close_header_on_401_and_429() {
+    let hub = start_hub(
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        |cfg| {
+            cfg.max_concurrent_connections = 8;
+            cfg.max_concurrent_connections_per_ip = 2;
+            cfg.health_requests_per_minute = 1;
+        },
+    )
+    .await;
+
+    // Hold 2 concurrent connections from 127.0.0.1; 3rd must be dropped even though global cap is 8.
+    let h1 = tokio::task::spawn_blocking({
+        let addr = hub.addr;
+        let ca = hub.ca_cert.clone();
+        move || connect_tls(addr, &ca)
+    })
+    .await
+    .unwrap();
+    let h2 = tokio::task::spawn_blocking({
+        let addr = hub.addr;
+        let ca = hub.ca_cert.clone();
+        move || connect_tls(addr, &ca)
+    })
+    .await
+    .unwrap();
+
+    let addr = hub.addr;
+    let rejected = tokio::task::spawn_blocking(move || {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = s.write_all(b"GET /aim/v1/health HTTP/1.1\r\n\r\n");
+        let mut buf = [0u8; 64];
+        s.read(&mut buf)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(rejected, Ok(0) | Err(_)),
+        "expected 3rd connection from same IP to drop under per-IP cap=2: {rejected:?}"
+    );
+    drop(h1);
+    drop(h2);
+
+    // Verify 401 includes Connection: close.
+    let r401 = tokio::task::spawn_blocking({
+        let addr = hub.addr;
+        let ca = hub.ca_cert.clone();
+        move || {
+            let mut s = connect_tls(addr, &ca);
+            s.write_all(
+                b"GET /aim/v1/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+            )
+            .unwrap();
+            read_http_head(&mut s)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(r401.starts_with("HTTP/1.1 401 "), "got: {r401}");
+    assert!(
+        r401.to_ascii_lowercase().contains("connection: close"),
+        "401 must send Connection: close, got: {r401}"
+    );
+
+    // Verify 429 on /v1/health includes Connection: close.
+    let send_health = |addr: SocketAddr, ca: PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            let mut s = connect_tls(addr, &ca);
+            s.write_all(b"GET /aim/v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            read_http_head(&mut s)
+        })
+    };
+    let h_ok = send_health(hub.addr, hub.ca_cert.clone()).await.unwrap();
+    assert!(h_ok.starts_with("HTTP/1.1 200 "), "got: {h_ok}");
+    let r429 = send_health(hub.addr, hub.ca_cert.clone()).await.unwrap();
+    assert!(r429.starts_with("HTTP/1.1 429 "), "got: {r429}");
+    assert!(
+        r429.to_ascii_lowercase().contains("connection: close"),
+        "429 must send Connection: close, got: {r429}"
+    );
+}
