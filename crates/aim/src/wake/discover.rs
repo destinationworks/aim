@@ -20,6 +20,8 @@ const MAX_AGY_ENTRIES: usize = 16_384;
 const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const SCAN_TIME: Duration = Duration::from_secs(25);
 const CACHE_TTL: Duration = Duration::from_secs(300);
+const UNKNOWN_CACHE_TTL: Duration = Duration::from_secs(20);
+const FUTURE_MTIME_SKEW: Duration = Duration::from_secs(5);
 const AGY_META_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -368,7 +370,7 @@ fn agy(
         let Ok(raw_db_mod) = db_meta.modified() else {
             continue;
         };
-        if raw_db_mod > now {
+        if is_future_mtime(raw_db_mod, now) {
             continue;
         }
         let wal_path = conv_dir.join(format!("{id}.db-wal"));
@@ -380,7 +382,7 @@ fn agy(
                 let Ok(wmod) = wm.modified() else {
                     continue;
                 };
-                if wmod > now {
+                if is_future_mtime(wmod, now) {
                     continue;
                 }
                 raw_db_mod.max(wmod)
@@ -388,24 +390,20 @@ fn agy(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw_db_mod,
             Err(_) => continue,
         };
-        let Ok(approx_age) = now.duration_since(approx_mod) else {
-            continue;
-        };
+        let approx_age = now.duration_since(approx_mod).unwrap_or(Duration::ZERO);
         if approx_age > max_age {
             continue;
         }
         let Some(db) = trusted_file(&path).and_then(|f| Stamp::read(&f)) else {
             continue;
         };
-        if db.modified > now {
+        if is_future_mtime(db.modified, now) {
             continue;
         }
         let Some(activity) = effective_db_activity(&wal_path, db.modified, now) else {
             continue;
         };
-        let Ok(age) = now.duration_since(activity) else {
-            continue;
-        };
+        let age = now.duration_since(activity).unwrap_or(Duration::ZERO);
         if age > max_age {
             continue;
         }
@@ -413,7 +411,7 @@ fn agy(
         let Some(ann) = trusted_file(&annotation).and_then(|f| Stamp::read(&f)) else {
             continue;
         };
-        if ann.len > MAX_PBTXT_BYTES as u64 || ann.modified > now {
+        if ann.len > MAX_PBTXT_BYTES as u64 || is_future_mtime(ann.modified, now) {
             continue;
         }
         candidates.push((
@@ -465,7 +463,7 @@ fn agy(
             Mode::Live(bin) => {
                 let hit = previous
                     .get(&id)
-                    .filter(|v| v.origin == origin && v.checked.elapsed() < CACHE_TTL)
+                    .filter(|v| v.origin == origin && cache_fresh(v))
                     .cloned();
                 if hit.is_none() && bin.is_none() {
                     Some(Cached {
@@ -586,6 +584,18 @@ fn agy(
     out
 }
 
+fn cache_fresh(entry: &Cached) -> bool {
+    let ttl = match entry.metadata.classification {
+        Classification::Unknown => UNKNOWN_CACHE_TTL,
+        Classification::VerifiedRoot | Classification::Subagent => CACHE_TTL,
+    };
+    entry.checked.elapsed() < ttl
+}
+
+fn is_future_mtime(modified: SystemTime, now: SystemTime) -> bool {
+    modified > now + FUTURE_MTIME_SKEW
+}
+
 fn effective_db_activity(
     wal_path: &Path,
     db_modified: SystemTime,
@@ -594,7 +604,7 @@ fn effective_db_activity(
     match std::fs::symlink_metadata(wal_path) {
         Ok(_) => {
             let wal_stamp = trusted_file(wal_path).and_then(|f| Stamp::read(&f))?;
-            if wal_stamp.modified > now {
+            if is_future_mtime(wal_stamp.modified, now) {
                 return None;
             }
             Some(db_modified.max(wal_stamp.modified))
@@ -1757,5 +1767,95 @@ esac
         assert_eq!(found[0].id, hit_id);
         assert!(cache.agy_meta.contains_key(hit_id));
         assert!(!cache.agy_meta.contains_key(slow_id));
+    }
+
+    #[test]
+    fn agy_tolerates_small_concurrent_mtime_skew_and_expires_unknown_cache_early() {
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        let ann_dir = dir.path().join("annotations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+
+        let id = "66666666-6666-6666-6666-666666666666";
+        let db = conv_dir.join(format!("{id}.db"));
+        let wal = conv_dir.join(format!("{id}.db-wal"));
+        let ann = ann_dir.join(format!("{id}.pbtxt"));
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+        std::fs::write(&ann, br#"title:"Active""#).unwrap();
+
+        // Simulate concurrent write bumping .db-wal slightly after `now` was sampled.
+        let slightly_ahead = SystemTime::now() + Duration::from_secs(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal)
+            .unwrap()
+            .set_modified(slightly_ahead)
+            .unwrap();
+
+        let policy = DiscoveryPolicy {
+            enabled: true,
+            agy: AgyDiscoveryPolicy {
+                enabled: true,
+                conversations_dir: Some(conv_dir.clone()),
+                annotations_dir: Some(ann_dir.clone()),
+                max_sessions: 4,
+                max_age_secs: 3600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let found_inspect = discover_all(
+            &policy,
+            Mode::Inspect,
+            &BTreeSet::new(),
+            &mut DiscoveryCache::default(),
+        );
+        assert_eq!(found_inspect.len(), 1);
+        assert_eq!(found_inspect[0].id, id);
+
+        // Far-future .db-wal is still rejected fail-closed.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(86400))
+            .unwrap();
+        assert!(discover_all(
+            &policy,
+            Mode::Inspect,
+            &BTreeSet::new(),
+            &mut DiscoveryCache::default(),
+        )
+        .is_empty());
+
+        // Check Unknown cache TTL vs VerifiedRoot cache TTL directly via cache_fresh().
+        let db_identity = aim_fs::identity(&trusted_file(&db).unwrap()).unwrap();
+        let annotation = Stamp::read(&trusted_file(&ann).unwrap()).unwrap();
+        let origin = AgyOrigin {
+            db_identity,
+            annotation,
+        };
+        let expired_unknown = Cached {
+            origin: origin.clone(),
+            checked: Instant::now() - UNKNOWN_CACHE_TTL - Duration::from_secs(1),
+            metadata: AgyMetadata {
+                classification: Classification::Unknown,
+                cwd: None,
+            },
+        };
+        assert!(!cache_fresh(&expired_unknown));
+
+        let still_fresh_root = Cached {
+            origin,
+            checked: Instant::now() - UNKNOWN_CACHE_TTL - Duration::from_secs(1),
+            metadata: AgyMetadata {
+                classification: Classification::VerifiedRoot,
+                cwd: None,
+            },
+        };
+        assert!(cache_fresh(&still_fresh_root));
     }
 }

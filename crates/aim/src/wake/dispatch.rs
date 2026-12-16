@@ -762,7 +762,7 @@ pub(super) fn resolve_agentapi_hub_env_in_dir(
     // Cache only the winning descriptor path. Recheck privacy, PID and listener on every use.
     static LAST: Mutex<Option<(Instant, PathBuf)>> = Mutex::new(None);
     let dir = daemon_dir;
-    let deadline = deadline.min(Instant::now() + Duration::from_millis(800));
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
     if Instant::now() >= deadline || super::shutdown_requested() {
         return None;
     }
