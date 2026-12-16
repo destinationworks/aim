@@ -203,23 +203,29 @@ impl HostRateLimiter {
     }
 
     fn check_and_record_at(&self, host: &str, now: std::time::Instant) -> Result<(), u64> {
-        let cutoff = now - Duration::from_secs(60);
+        let window = Duration::from_secs(60);
         let mut guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 64 {
             guard.retain(|_, q| {
-                while q.front().is_some_and(|t| *t <= cutoff) {
+                while q
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+                {
                     q.pop_front();
                 }
                 !q.is_empty()
             });
         }
         let entries = guard.entry(host.to_string()).or_default();
-        while entries.front().is_some_and(|t| *t <= cutoff) {
+        while entries
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
             entries.pop_front();
         }
         if entries.len() >= self.max_per_minute as usize {
             let oldest = entries.front().copied().unwrap_or(now);
-            let remaining = Duration::from_secs(60)
+            let remaining = window
                 .saturating_sub(now.saturating_duration_since(oldest))
                 .as_secs()
                 .max(1);
@@ -235,6 +241,8 @@ fn rate_limited_response(retry_after: u64, msg: &str) -> Response {
     if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
         resp.headers_mut().insert(RETRY_AFTER, val);
     }
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 
@@ -1214,5 +1222,14 @@ mod tests {
         assert!(limiter
             .check_and_record_at("host-a", t0 + Duration::from_secs(61))
             .is_ok());
+    }
+
+    #[test]
+    fn host_rate_limiter_handles_fresh_instants_without_underflow_panic() {
+        let limiter = HostRateLimiter::new(2);
+        let now = std::time::Instant::now();
+        assert!(limiter.check_and_record_at("host-a", now).is_ok());
+        assert!(limiter.check_and_record_at("host-a", now).is_ok());
+        assert!(limiter.check_and_record_at("host-a", now).is_err());
     }
 }

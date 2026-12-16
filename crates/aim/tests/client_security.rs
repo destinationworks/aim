@@ -979,3 +979,72 @@ fn agent_auth_v3_nonce_is_non_deterministic_csprng() {
     )
     .unwrap();
 }
+
+#[test]
+fn mcp_confinement_blocks_gemini_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let gemini_dir = root.join(".gemini").join("antigravity").join("daemon");
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    let hub_file = gemini_dir.join("hub_123.json");
+    std::fs::write(&hub_file, b"{}").unwrap();
+    let gemini_md = root.join("GEMINI.md");
+    std::fs::write(&gemini_md, b"# notes").unwrap();
+
+    let policy = ArtifactPathPolicy {
+        download_dir: Some(root.to_path_buf()),
+        upload_roots: vec![root.to_path_buf()],
+        protected_paths: Vec::new(),
+    };
+    assert!(resolve_mcp_upload_path(&policy, &hub_file).is_err());
+    assert!(resolve_mcp_upload_path(&policy, &gemini_md).is_err());
+    assert!(resolve_mcp_download_path(&policy, &hub_file).is_err());
+    assert!(resolve_mcp_download_path(&policy, Path::new("GEMINI.md")).is_err());
+}
+
+#[test]
+fn trusted_hosts_with_trusted_agent_keys_still_enforces_hmac() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = sample_resolved_config(dir.path().join("host.key"));
+    cfg.trusted_hosts = vec!["shared-host".into()];
+    cfg.trusted_agents.clear(); // only in trusted_hosts + trusted_agent_keys!
+
+    let lead_key = Zeroizing::new(b"per-agent-hmac-secret-key-0123456789".to_vec());
+    let now_ms = 1_700_000_020_000i64;
+    let mut auth_policy = AgentAuthPolicy::default();
+    auth_policy
+        .trusted_agent_keys
+        .insert("shared-host:codex:lead".into(), lead_key.clone());
+
+    let unsigned = sample_message("shared-host:codex:lead", "spoofed without hmac");
+    assert_eq!(
+        cfg.classify_sender_with_auth_required(&unsigned, &auth_policy, now_ms, false),
+        PeerTrust::Untrusted
+    );
+
+    let mut req = SendRequest {
+        agent: "shared-host:codex:lead".into(),
+        to: vec!["shared-host:claude:worker".into()],
+        performative: Performative::Request,
+        thread: Some("thr-host-key-1".into()),
+        reply_to: None,
+        body: "Signed from trusted host".into(),
+        payload: None,
+        idempotency_key: None,
+        expires_in_secs: Some(600),
+        lease_secs: None,
+        task_category: None,
+        not_before_ms: None,
+    };
+    sign_send_request(&mut req, "shared-host:codex:lead", &lead_key, now_ms).unwrap();
+
+    let mut signed = sample_message("shared-host:codex:lead", &req.body);
+    signed.msg_id = "m-host-key-1".into();
+    signed.thread = "thr-host-key-1".into();
+    signed.payload = req.payload;
+    signed.created_ms = now_ms;
+    assert_eq!(
+        cfg.classify_sender_with_auth_required(&signed, &auth_policy, now_ms + 500, true),
+        PeerTrust::TrustedAgent
+    );
+}

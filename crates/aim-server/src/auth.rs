@@ -6,7 +6,7 @@ use std::time::Instant;
 use aim_proto::crypto::{decode_hex_48, sha384_hex, CryptoPolicy};
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CONNECTION, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -621,6 +621,8 @@ fn unauthorized() -> Response {
         .into_response();
     resp.headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 
@@ -632,6 +634,8 @@ fn too_many_requests() -> Response {
         .into_response();
     resp.headers_mut()
         .insert("Retry-After", HeaderValue::from_static("60"));
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 

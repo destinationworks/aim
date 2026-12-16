@@ -122,10 +122,10 @@ impl HostAuthzPolicy {
             .get(host)
             .is_some_and(|acl| acl.allowed_repos.contains(repo));
         host_ok
-            || self
-                .clusters
-                .iter()
-                .any(|c| c.hosts.contains(host) && c.allowed_repos.contains(repo))
+            || self.clusters.iter().any(|c| {
+                c.hosts.contains(host)
+                    && (c.allowed_repos.contains(repo) || c.allowed_repos.contains("*"))
+            })
     }
 
     pub fn host_allows_cap(&self, host: &str, cap: &str) -> bool {
@@ -137,10 +137,10 @@ impl HostAuthzPolicy {
             .get(host)
             .is_some_and(|acl| acl.allowed_caps.contains(cap));
         host_ok
-            || self
-                .clusters
-                .iter()
-                .any(|c| c.hosts.contains(host) && c.allowed_caps.contains(cap))
+            || self.clusters.iter().any(|c| {
+                c.hosts.contains(host)
+                    && (c.allowed_caps.contains(cap) || c.allowed_caps.contains("*"))
+            })
     }
 
     pub fn check_agent_identity(&self, agent_id: &AgentId) -> Result<(), String> {
@@ -296,9 +296,9 @@ impl HostAuthzPolicy {
                 let host_ok = host_acl.is_some_and(|acl| acl.allowed_repos.contains(repo.as_str()));
                 if has_clusters {
                     host_ok
-                        || self
-                            .shared_clusters(sender_host, caller_host)
-                            .any(|c| c.allowed_repos.contains(repo.as_str()))
+                        || self.shared_clusters(sender_host, caller_host).any(|c| {
+                            c.allowed_repos.contains(repo.as_str()) || c.allowed_repos.contains("*")
+                        })
                 } else {
                     host_ok
                 }
@@ -307,9 +307,9 @@ impl HostAuthzPolicy {
                 let host_ok = host_acl.is_some_and(|acl| acl.allowed_caps.contains(cap.as_str()));
                 if has_clusters {
                     host_ok
-                        || self
-                            .shared_clusters(sender_host, caller_host)
-                            .any(|c| c.allowed_caps.contains(cap.as_str()))
+                        || self.shared_clusters(sender_host, caller_host).any(|c| {
+                            c.allowed_caps.contains(cap.as_str()) || c.allowed_caps.contains("*")
+                        })
                 } else {
                     host_ok
                 }

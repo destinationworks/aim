@@ -1159,3 +1159,373 @@ fn escaped_inbox_responses_fit_wire_budget_and_resume_without_gaps() {
     }
     assert_eq!(seen, [140, 140]);
 }
+
+#[tokio::test]
+async fn non_group_request_rejects_unaddressed_agent_controls() {
+    let h = start_enforced_harness().await;
+    let mac = h.client_for(&h.mac_key);
+    let wks = h.client_for(&h.wks_key);
+
+    for (client, agent, caps) in [
+        (&mac, "codex:lead", vec![]),
+        (&mac, "codex:bystander", vec![]),
+        (&wks, "codex:w1", vec!["macos-gui".into()]),
+        (&wks, "codex:other", vec![]),
+    ] {
+        let client = client.clone();
+        let agent = agent.to_string();
+        blocking(move || {
+            client.register(&RegisterRequest {
+                agent,
+                repo: Some("aim".into()),
+                branch: Some("main".into()),
+                head: None,
+                worktree: None,
+                caps,
+                note: None,
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    let direct_req = blocking({
+        let c = mac.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "codex:lead".into(),
+                to: vec!["workstation:codex:w1".into()],
+                performative: Performative::Request,
+                thread: None,
+                reply_to: None,
+                body: "Direct task".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(600),
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    // Unaddressed agents on both visible hosts must be blocked from hijacking FSM controls.
+    for (client, agent, perf) in [
+        (&wks, "codex:other", Performative::Accept),
+        (&wks, "codex:other", Performative::Progress),
+        (&wks, "codex:other", Performative::Reject),
+        (&wks, "codex:other", Performative::Result),
+        (&mac, "codex:bystander", Performative::Accept),
+        (&mac, "codex:bystander", Performative::Result),
+    ] {
+        let res = blocking({
+            let c = client.clone();
+            let agent = agent.to_string();
+            let thread = direct_req.thread.clone();
+            let seq = direct_req.seq;
+            move || {
+                c.send(&SendRequest {
+                    agent,
+                    to: vec!["macbook:codex:lead".into()],
+                    performative: perf,
+                    thread: Some(thread),
+                    reply_to: Some(seq),
+                    body: "hijack".into(),
+                    payload: None,
+                    idempotency_key: None,
+                    expires_in_secs: None,
+                    lease_secs: None,
+                    task_category: None,
+                    not_before_ms: None,
+                })
+            }
+        })
+        .await;
+        assert!(res.is_err(), "unaddressed {agent} must not send {perf:?}");
+    }
+
+    // Addressed recipient succeeds.
+    blocking({
+        let c = wks.clone();
+        let thread = direct_req.thread.clone();
+        let seq = direct_req.seq;
+        move || {
+            c.send(&SendRequest {
+                agent: "codex:w1".into(),
+                to: vec!["macbook:codex:lead".into()],
+                performative: Performative::Accept,
+                thread: Some(thread),
+                reply_to: Some(seq),
+                body: "accepted".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: Some(300),
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    // Selector-addressed request (`cap:macos-gui`) only lets cap-matching recipients take over.
+    let cap_req = blocking({
+        let c = mac.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "codex:lead".into(),
+                to: vec!["cap:macos-gui".into()],
+                performative: Performative::Request,
+                thread: None,
+                reply_to: None,
+                body: "Cap task".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(600),
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    let non_cap_accept = blocking({
+        let c = wks.clone();
+        let thread = cap_req.thread.clone();
+        let seq = cap_req.seq;
+        move || {
+            c.send(&SendRequest {
+                agent: "codex:other".into(),
+                to: vec!["macbook:codex:lead".into()],
+                performative: Performative::Accept,
+                thread: Some(thread),
+                reply_to: Some(seq),
+                body: "no cap".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await;
+    assert!(
+        non_cap_accept.is_err(),
+        "agent lacking cap:macos-gui must not accept cap:macos-gui request"
+    );
+
+    blocking({
+        let c = wks.clone();
+        let thread = cap_req.thread.clone();
+        let seq = cap_req.seq;
+        move || {
+            c.send(&SendRequest {
+                agent: "codex:w1".into(),
+                to: vec!["macbook:codex:lead".into()],
+                performative: Performative::Result,
+                thread: Some(thread),
+                reply_to: Some(seq),
+                body: "done".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: None,
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ca_cert = root.join("ca.crt");
+    let ca_key = root.join("ca.key");
+    let srv_cert = root.join("server.crt");
+    let srv_key = root.join("server.key");
+    init_ca(&ca_cert, &ca_key, "AIM Wildcard CA", 365, false).unwrap();
+    init_server_cert(
+        &ca_cert,
+        &ca_key,
+        &srv_cert,
+        &srv_key,
+        &["127.0.0.1".into(), "localhost".into()],
+        365,
+        false,
+    )
+    .unwrap();
+
+    let mac_tok = generate_token();
+    let wks_tok = generate_token();
+    let out_tok = generate_token();
+    let mac_key = root.join("mac.key");
+    let wks_key = root.join("wks.key");
+    let out_key = root.join("out.key");
+    aim_fs::write_private_atomic(&mac_key, mac_tok.as_bytes(), false).unwrap();
+    aim_fs::write_private_atomic(&wks_key, wks_tok.as_bytes(), false).unwrap();
+    aim_fs::write_private_atomic(&out_key, out_tok.as_bytes(), false).unwrap();
+
+    let mut cfg = ServerConfig::defaults_for(root.join("data"), srv_cert.clone(), srv_key.clone());
+    cfg.keys = vec![
+        KeyEntry::with_sha384("mac", hash_token_sha384_hex(&mac_tok), true),
+        KeyEntry::with_sha384("mini-pc", hash_token_sha384_hex(&wks_tok), true),
+        KeyEntry::with_sha384("outsider", hash_token_sha384_hex(&out_tok), true),
+    ];
+    cfg.visibility_acl = VisibilityAclConfig {
+        mode: VisibilityMode::Enforced,
+        allow_broadcast_by_default: false,
+        share_worktree_in_status: false,
+        clusters: vec![ClusterConfig {
+            name: "personal-fleet".into(),
+            hosts: vec!["mac".into(), "mini-pc".into()],
+            allowed_repos: vec!["*".into()],
+            allowed_caps: vec!["*".into()],
+            allowed_harnesses: vec![
+                "agy".into(),
+                "claude".into(),
+                "codex".into(),
+                "orust".into(),
+            ],
+            share_status: true,
+            allow_broadcast: true,
+        }],
+    };
+    cfg.validate().unwrap();
+
+    let state = build_hub_state(&cfg).unwrap();
+    let tls = load_tls_config_with_policy(&srv_cert, &srv_key, None, cfg.crypto_policy)
+        .await
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = Handle::new();
+    let app = build_router(&cfg.base_path, state);
+    tokio::spawn({
+        let h = handle.clone();
+        async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .unwrap()
+                .handle(h)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        }
+    });
+    let base_url = Url::parse(&format!("https://{addr}/aim")).unwrap();
+    let client_for = |kf: &Path| {
+        AimClient::from_config(&ResolvedConfig {
+            url: base_url.clone(),
+            ca_cert: ca_cert.clone(),
+            key_file: kf.to_path_buf(),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: CryptoPolicy::default(),
+            default_agent: None,
+            caps: vec![],
+            timeout_secs: 10,
+            trusted_hosts: Vec::new(),
+            trusted_agents: Vec::new(),
+        })
+        .unwrap()
+    };
+    let mac = client_for(&mac_key);
+    let mini = client_for(&wks_key);
+    let out = client_for(&out_key);
+
+    blocking({
+        let c = mini.clone();
+        move || {
+            c.register(&RegisterRequest {
+                agent: "codex:worker".into(),
+                repo: Some("custom-project".into()),
+                branch: Some("main".into()),
+                head: None,
+                worktree: Some("/home/dst/secret-wt".into()),
+                caps: vec!["custom-cap".into()],
+                note: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+    blocking({
+        let c = mac.clone();
+        move || {
+            c.send(&SendRequest {
+                agent: "agy:lead".into(),
+                to: vec!["repo:custom-project".into()],
+                performative: Performative::Announce,
+                thread: None,
+                reply_to: None,
+                body: "fleet wildcard msg".into(),
+                payload: None,
+                idempotency_key: None,
+                expires_in_secs: Some(600),
+                lease_secs: None,
+                task_category: None,
+                not_before_ms: None,
+            })
+        }
+    })
+    .await
+    .unwrap();
+
+    let mac_status = blocking({
+        let c = mac.clone();
+        move || c.status()
+    })
+    .await
+    .unwrap();
+    let mini_agent = mac_status
+        .agents
+        .iter()
+        .find(|a| a.id == "mini-pc:codex:worker")
+        .expect("cluster peer should be visible");
+    assert_eq!(mini_agent.worktree, None, "worktree must remain redacted");
+
+    let mini_inbox = blocking({
+        let c = mini.clone();
+        move || c.inbox("codex:worker", Some(0), None, None, None, false)
+    })
+    .await
+    .unwrap();
+    assert_eq!(mini_inbox.messages.len(), 1);
+
+    // Outsider cannot see cluster agents or register any repo/cap.
+    let out_status = blocking({
+        let c = out.clone();
+        move || c.status()
+    })
+    .await
+    .unwrap();
+    assert!(out_status.agents.is_empty());
+    let out_reg = blocking({
+        let c = out.clone();
+        move || {
+            c.register(&RegisterRequest {
+                agent: "codex:probe".into(),
+                repo: Some("custom-project".into()),
+                branch: None,
+                head: None,
+                worktree: None,
+                caps: vec![],
+                note: None,
+            })
+        }
+    })
+    .await;
+    assert!(out_reg.is_err());
+
+    handle.shutdown();
+}

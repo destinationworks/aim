@@ -6,12 +6,13 @@ pub mod config;
 pub mod handlers;
 pub mod store;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -33,17 +34,51 @@ use crate::store::{HostAuthzPolicy, SharedHostAuthz, Store, StoreConfig};
 pub const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(crate) trait PeerIp {
+    fn peer_ip(&self) -> Option<IpAddr>;
+}
+
+impl PeerIp for tokio::net::TcpStream {
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.peer_addr()
+            .ok()
+            .map(|addr| crate::config::canonical_ip(addr.ip()))
+    }
+}
+
+struct IpConnectionGuard {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            if *count <= 1 {
+                guard.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ConcurrencyLimitAcceptor<A> {
     inner: A,
     semaphore: Arc<Semaphore>,
+    max_per_ip: usize,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl<A> ConcurrencyLimitAcceptor<A> {
-    fn new(inner: A, max_connections: usize) -> Self {
+    fn new(inner: A, max_connections: usize, max_per_ip: usize) -> Self {
         Self {
             inner,
             semaphore: Arc::new(Semaphore::new(max_connections.max(1))),
+            max_per_ip: max_per_ip.max(1),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -51,6 +86,7 @@ impl<A> ConcurrencyLimitAcceptor<A> {
 struct PermitStream<IO> {
     inner: IO,
     _permit: OwnedSemaphorePermit,
+    _ip_guard: Option<IpConnectionGuard>,
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for PermitStream<IO> {
@@ -99,7 +135,7 @@ where
     A::Stream: Send,
     A::Service: Send,
     A::Future: Send,
-    I: Send + 'static,
+    I: PeerIp + Send + 'static,
     S: Send + 'static,
 {
     type Stream = PermitStream<A::Stream>;
@@ -107,7 +143,27 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
+        let ip_guard = if let Some(ip) = stream.peer_ip() {
+            let mut guard = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(ip).or_insert(0);
+            if *entry >= self.max_per_ip {
+                drop(guard);
+                drop(stream);
+                return Box::pin(std::future::ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "max concurrent connections per IP reached",
+                ))));
+            }
+            *entry += 1;
+            Some(IpConnectionGuard {
+                ip,
+                counts: self.per_ip.clone(),
+            })
+        } else {
+            None
+        };
         let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            drop(ip_guard);
             drop(stream);
             return Box::pin(std::future::ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -121,6 +177,7 @@ where
                 PermitStream {
                     inner: io,
                     _permit: permit,
+                    _ip_guard: ip_guard,
                 },
                 svc,
             ))
@@ -178,16 +235,10 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
     })
 }
 
-pub fn enforce_server_policy_floor(
+pub fn check_server_policy_floor(
     data_dir: &Path,
     active_policy: CryptoPolicy,
-) -> Result<(), String> {
-    aim_fs::ensure_private_dir(data_dir).map_err(|e| {
-        format!(
-            "failed preparing aim-server data_dir {}: {e}",
-            data_dir.display()
-        )
-    })?;
+) -> Result<Option<CryptoPolicy>, String> {
     let floor_path = data_dir.join("crypto_policy.floor");
     let current_floor = match std::fs::symlink_metadata(&floor_path) {
         Ok(meta) => {
@@ -211,10 +262,27 @@ pub fn enforce_server_policy_floor(
                 floor.as_str()
             ));
         }
+    }
+    Ok(current_floor)
+}
+
+pub fn enforce_server_policy_floor(
+    data_dir: &Path,
+    active_policy: CryptoPolicy,
+) -> Result<(), String> {
+    aim_fs::ensure_private_dir(data_dir).map_err(|e| {
+        format!(
+            "failed preparing aim-server data_dir {}: {e}",
+            data_dir.display()
+        )
+    })?;
+    let current_floor = check_server_policy_floor(data_dir, active_policy)?;
+    if let Some(floor) = current_floor {
         if active_policy.rank() == floor.rank() {
             return Ok(());
         }
     }
+    let floor_path = data_dir.join("crypto_policy.floor");
     aim_fs::write_private_atomic(&floor_path, active_policy.as_str().as_bytes(), true)
 }
 
@@ -438,10 +506,9 @@ pub async fn serve_with_timeouts(
                 while sighup.recv().await.is_some() {
                     match ServerConfig::load(&cfg_path) {
                         Ok(new_cfg) => {
-                            if let Err(floor_err) = enforce_server_policy_floor(
-                                &initial_data_dir,
-                                new_cfg.crypto_policy,
-                            ) {
+                            if let Err(floor_err) =
+                                check_server_policy_floor(&initial_data_dir, new_cfg.crypto_policy)
+                            {
                                 reload_audit.record_key_reload(
                                     false,
                                     0,
@@ -468,6 +535,22 @@ pub async fn serve_with_timeouts(
                                         new_cfg.crypto_policy,
                                     ) {
                                         Ok(n) => {
+                                            if let Err(floor_err) = enforce_server_policy_floor(
+                                                &initial_data_dir,
+                                                new_cfg.crypto_policy,
+                                            ) {
+                                                reload_audit.record_key_reload(
+                                                    false,
+                                                    0,
+                                                    new_cfg.groups.len(),
+                                                    Some(new_cfg.crypto_policy.as_str()),
+                                                    Some("policy_floor_write_failed"),
+                                                );
+                                                eprintln!(
+                                                    "aim-server: SIGHUP: failed persisting policy floor: {floor_err}"
+                                                );
+                                                continue;
+                                            }
                                             let _ =
                                                 trusted_proxies.reload(&new_cfg.trusted_proxies);
                                             reload_store.reload_authz(
@@ -579,7 +662,13 @@ pub async fn serve_with_timeouts(
         .handle(handle)
         .http1_only()
         .first_request_timeout(Some(first_request_timeout))
-        .map(|inner| ConcurrencyLimitAcceptor::new(inner, cfg.max_concurrent_connections));
+        .map(|inner| {
+            ConcurrencyLimitAcceptor::new(
+                inner,
+                cfg.max_concurrent_connections,
+                cfg.max_concurrent_connections_per_ip,
+            )
+        });
     server
         .http_builder()
         .http1()
