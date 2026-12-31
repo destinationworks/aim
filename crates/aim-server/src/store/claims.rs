@@ -193,7 +193,7 @@ impl Store {
 
         // Determine which paths are new vs renewals before checking quotas or
         // reclaiming grace-window claims from other offline sessions.
-        let mut path_targets: Vec<(&str, Option<i64>)> = Vec::with_capacity(req.paths.len());
+        let mut path_targets: Vec<(&str, Option<i64>)> = Vec::new();
         let mut new_paths_needed = 0usize;
         for path in &req.paths {
             let existing_id: Option<i64> = tx
@@ -271,7 +271,7 @@ impl Store {
             ],
         )?;
 
-        let mut claims = Vec::with_capacity(path_targets.len());
+        let mut claims = Vec::new();
         for (path, existing_id) in path_targets {
             let id = if let Some(id) = existing_id {
                 tx.execute(

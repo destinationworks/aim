@@ -105,8 +105,9 @@ pub struct WatchArgs {
     #[arg(long, default_value_t = 60)]
     pub heartbeat_secs: u64,
 
-    /// Sliding TTL floor (seconds from now) requested on each active heartbeat
-    #[arg(long, default_value_t = 600)]
+    /// Sliding TTL floor (seconds from now) requested on each active heartbeat.
+    /// It is also the longest hub outage that a live session's claims survive.
+    #[arg(long, default_value_t = 1800)]
     pub extend_ttl_secs: u64,
 
     /// Grace seconds after `turn_aborted` / cancel before releasing claims
@@ -1982,6 +1983,8 @@ mod tests {
         ));
     }
 
+    /// Other systems have no read-only lock probe and rely on the transcript.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn agy_kernel_presence_lock_tracks_active_crash_idle_and_deleted() {
         let dir = TempDir::new().unwrap();

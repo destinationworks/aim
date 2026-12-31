@@ -103,11 +103,24 @@ async fn mcp_claim_of_a_session_without_a_file_survives_while_the_parent_lives()
         stdout.read_line(&mut line).unwrap();
         assert!(line.contains("headless"), "{line}");
 
-        let first = client.status().unwrap().claims[0].owner_seen_ms;
+        // Baseline from the claim response itself: the watcher may already have
+        // sent its first heartbeat, and the next one is a minute away.
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let text: String = text.split_whitespace().collect();
+        let first = text
+            .split_once("\"owner_seen_ms\":")
+            .map(|(_, rest)| {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                rest[..end].parse::<i64>().unwrap()
+            })
+            .unwrap_or_else(|| panic!("no owner_seen_ms in {line}"));
         wait_until("watcher heartbeat instead of a release", || {
             let claims = client.status().unwrap().claims;
             assert_eq!(claims.len(), 1, "a live session lost its claim");
-            claims[0].owner_seen_ms > first
+            claims[0].owner_seen_ms > Some(first)
         });
         assert_eq!(claims_of(&client, agent), 1);
         client
