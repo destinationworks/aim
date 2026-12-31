@@ -16,7 +16,7 @@ use aim_proto::names::sanitize_display;
 use aim_proto::wire::{
     AckRequest, Message, MultiInboxAgentQuery, MultiInboxEntry, MultiInboxRequest, RegisterRequest,
 };
-use aim_proto::{MAX_MULTI_INBOX_AGENTS, MAX_WAIT_SECS};
+use aim_proto::{LEGACY_MAX_MULTI_INBOX_AGENTS, MAX_MULTI_INBOX_AGENTS, MAX_WAIT_SECS};
 use clap::Args;
 use serde::Serialize;
 
@@ -191,10 +191,22 @@ impl<'a> TargetEntry<'a> {
         }
     }
 
+    fn min_created_ms(&self) -> Option<i64> {
+        match self {
+            Self::Discovered { source, .. } => source.created_at_ms,
+            Self::Session { .. } | Self::Spawner { .. } => None,
+        }
+    }
+
     fn rule(&self, local_host: Option<&'a str>) -> config::MessageRule<'a> {
         match self {
-            Self::Session { id, policy, .. } | Self::Discovered { id, policy, .. } => {
-                policy.as_rule(id, local_host)
+            Self::Session { id, policy, .. } => policy.as_rule(id, local_host),
+            Self::Discovered {
+                id, policy, source, ..
+            } => {
+                let mut rule = policy.as_rule(id, local_host);
+                rule.min_created_ms = source.created_at_ms;
+                rule
             }
             Self::Spawner { id, policy, .. } => policy.as_rule(id, local_host),
         }
@@ -266,8 +278,13 @@ struct TargetStatusView {
     backend: String,
     enabled: bool,
     cursor: Option<u64>,
+    acked: Option<u64>,
+    pending_ack: Option<u64>,
+    skipped_through: Option<u64>,
     deferred: usize,
     delivered: usize,
+    queued: usize,
+    simulated: usize,
     uncertain: usize,
     failed: usize,
     in_flight: usize,
@@ -301,7 +318,7 @@ pub fn run_status(args: &WakeArgs, pretty: bool) -> Result<i32, String> {
         Ok(p) => (p, None),
         Err(e) => (WakePolicyFile::default(), Some(e)),
     };
-    let state = WakeState::load_readonly(&state_path).unwrap_or_default();
+    let state = WakeState::load_readonly(&state_path)?;
 
     let mut targets = Vec::new();
     for (id, sess) in &policy.sessions {
@@ -380,12 +397,16 @@ fn build_status_view(
     st: Option<&state::AgentWakeState>,
 ) -> TargetStatusView {
     let mut delivered = 0usize;
+    let mut queued = 0usize;
+    let mut simulated = 0usize;
     let mut uncertain = 0usize;
     let mut failed = 0usize;
     let mut in_flight = 0usize;
     if let Some(st) = st {
         for rec in st.records.values() {
             match rec.status {
+                DispatchStatus::Delivered if rec.is_queued() => queued += 1,
+                DispatchStatus::Delivered if rec.is_simulated() => simulated += 1,
                 DispatchStatus::Delivered => delivered += 1,
                 DispatchStatus::Uncertain => uncertain += 1,
                 DispatchStatus::Failed => failed += 1,
@@ -401,8 +422,13 @@ fn build_status_view(
         backend,
         enabled,
         cursor: st.and_then(|s| s.cursor),
+        acked: st.and_then(|s| s.acked),
+        pending_ack: st.and_then(|s| s.pending_ack),
+        skipped_through: st.and_then(|s| s.skipped_through.filter(|n| *n > s.acked.unwrap_or(0))),
         deferred: st.map_or(0, |s| s.deferred.len()),
         delivered,
+        queued,
+        simulated,
         uncertain,
         failed,
         in_flight,
@@ -595,6 +621,17 @@ fn verify_target_binaries(
                 let _ = resolve_executable(explicit, prog)?;
             }
         }
+        if policy.discovery.codex.enabled {
+            let backend = policy
+                .discovery
+                .codex
+                .backend
+                .unwrap_or(BackendKind::CodexQueue);
+            let (prog, explicit) = backend_binary(policy, backend);
+            if needed.insert((prog, explicit.map(Path::to_path_buf))) {
+                let _ = resolve_executable(explicit, prog)?;
+            }
+        }
     }
     Ok(())
 }
@@ -604,7 +641,7 @@ fn backend_binary(policy: &WakePolicyFile, backend: BackendKind) -> (&'static st
         BackendKind::Agentapi => ("agentapi", policy.agentapi_bin.as_deref()),
         BackendKind::AgyCli => ("agy", policy.agy_bin.as_deref()),
         BackendKind::ClaudeCli => ("claude", policy.claude_bin.as_deref()),
-        BackendKind::CodexCli => ("codex", policy.codex_bin.as_deref()),
+        BackendKind::CodexCli | BackendKind::CodexQueue => ("codex", policy.codex_bin.as_deref()),
     }
 }
 
@@ -628,6 +665,7 @@ fn run_loop_with_state(
         ..WakeRunSummary::default()
     };
 
+    let mut chunk_size = client.multi_inbox_limit();
     let reserved = reserved_ids(policy);
     let live = !args.dry_run || args.probe_metadata;
     let discovery_agentapi_bin = metadata_bin(policy, live);
@@ -915,6 +953,7 @@ fn run_loop_with_state(
                     break;
                 };
                 let orig_deliver_at = deferred_entry.deliver_at_ms;
+                let seq = deferred_entry.message.seq;
                 match try_dispatch_message(
                     cfg,
                     policy,
@@ -932,9 +971,11 @@ fn run_loop_with_state(
                     &mut in_flight_count,
                     &mut summary,
                 ) {
-                    DispatchAttempt::Accepted
-                    | DispatchAttempt::DeferredLater
-                    | DispatchAttempt::Skipped => {
+                    DispatchAttempt::Skipped => {
+                        state.agent_mut(&agent_id).leave_unread(seq);
+                        deferred_dirty = true;
+                    }
+                    DispatchAttempt::Accepted | DispatchAttempt::DeferredLater => {
                         deferred_dirty = true;
                     }
                     DispatchAttempt::Busy(deferred_msg) => {
@@ -1013,6 +1054,7 @@ fn run_loop_with_state(
         if summary.multi_inbox_supported && !queries.is_empty() {
             let entries = poll_chunks(
                 &queries,
+                &mut chunk_size,
                 cycle_wait,
                 &mut chunk_retries,
                 &mut summary,
@@ -1100,16 +1142,26 @@ fn run_loop_with_state(
                     dirty_state = true;
                 }
                 if st.cursor.is_none() {
-                    let initial_hwm = if entry.seq_head > 0 || entry.messages.is_empty() {
-                        entry.seq_head
+                    if target.min_created_ms().is_some() {
+                        // Scan everything the session has not read yet, with min_created_ms
+                        // filtering, so requests sent right after thread creation are never
+                        // skipped on first discovery and handled ones are never replayed.
+                        let agent_state = state.agent_mut(&key);
+                        agent_state.cursor = Some(entry.read_position);
+                        agent_state.bootstrap_seq_head = Some(entry.seq_head);
+                        dirty_state = true;
                     } else {
-                        entry.next_after
-                    };
-                    let agent_state = state.agent_mut(&key);
-                    agent_state.cursor = Some(initial_hwm);
-                    agent_state.bootstrap_seq_head = Some(initial_hwm);
-                    dirty_state = true;
-                    continue;
+                        let initial_hwm = if entry.seq_head > 0 || entry.messages.is_empty() {
+                            entry.seq_head
+                        } else {
+                            entry.next_after
+                        };
+                        let agent_state = state.agent_mut(&key);
+                        agent_state.cursor = Some(initial_hwm);
+                        agent_state.bootstrap_seq_head = Some(initial_hwm);
+                        dirty_state = true;
+                        continue;
+                    }
                 }
 
                 let mut next_cursor = state.agent_mut(&key).cursor.unwrap_or(0);
@@ -1142,12 +1194,8 @@ fn run_loop_with_state(
                             &mut in_flight_count,
                             &mut summary,
                         ) {
-                            DispatchAttempt::Accepted
-                            | DispatchAttempt::DeferredLater
-                            | DispatchAttempt::Skipped => {
-                                next_cursor = next_cursor.max(seq);
-                                dirty_state = true;
-                            }
+                            DispatchAttempt::Skipped => state.agent_mut(&key).leave_unread(seq),
+                            DispatchAttempt::Accepted | DispatchAttempt::DeferredLater => {}
                             DispatchAttempt::Busy(_) => {
                                 // Stop advancing cursor for THIS target so the next cycle re-reads this seq.
                                 if target.is_busy() {
@@ -1158,6 +1206,8 @@ fn run_loop_with_state(
                                 break;
                             }
                         }
+                        next_cursor = seq;
+                        dirty_state = true;
                     }
                 }
                 if !entry_backpressured {
@@ -1416,6 +1466,11 @@ fn try_dispatch_message(
 
     let spawner_key = target.is_spawner().then(|| key.clone());
     let ack_on_dispatch = target.ack_on_dispatch();
+    let queue_only = matches!(
+        target,
+        TargetEntry::Session { policy, .. } | TargetEntry::Discovered { policy, .. }
+            if policy.resolve_backend() == Ok(BackendKind::CodexQueue)
+    );
     let job = DispatchJob {
         agent_id: key,
         target_name: target.agent_id().to_string(),
@@ -1437,7 +1492,14 @@ fn try_dispatch_message(
             if shutdown_requested() || source.is_some_and(|d| !d.dispatchable()) {
                 DispatchOutcome::Cancelled
             } else {
-                dispatch::execute_checked(&job.command, expected_dir)
+                let mut result = dispatch::execute_checked(&job.command, expected_dir);
+                // A successful queue command can still warn that resume failed.
+                if let DispatchOutcome::Delivered { detail } = &mut result {
+                    if queue_only {
+                        *detail = Some("queued".into());
+                    }
+                }
+                result
             }
         })
         .unwrap_or_else(|_| DispatchOutcome::Failed {
@@ -1549,18 +1611,20 @@ fn apply_completion(
             }
             summary.dispatched = summary.dispatched.saturating_sub(1);
         }
-        DispatchOutcome::Delivered { .. } => {
+        DispatchOutcome::Delivered { detail } => {
             summary.succeeded += 1;
+            let queued = detail.as_deref() == Some("queued");
+            let action = if queued { "queued" } else { "delivered" };
             wake_log(
                 "INFO",
-                &format!("delivered seq={} to {}", seq, done.agent_id),
+                &format!("{action} seq={} to {}", seq, done.agent_id),
             );
             state.agent_mut(&done.agent_id).finish_record(
                 seq,
                 &done.message.msg_id,
                 DispatchStatus::Delivered,
                 current_ms,
-                None,
+                queued.then(|| "queued".into()),
             );
             if done.ack_on_dispatch {
                 let st = state.agent_mut(&done.agent_id);
@@ -1594,7 +1658,11 @@ fn apply_completion(
 
 fn safe_ack_watermark(st: &state::AgentWakeState, delivered_seq: u64) -> Option<u64> {
     let acked = st.acked.unwrap_or(0);
-    if st.bootstrap_seq_head.is_some_and(|head| head > acked) {
+    if st
+        .bootstrap_seq_head
+        .max(st.skipped_through)
+        .is_some_and(|head| head > acked)
+    {
         return None;
     }
     let min_blocking = st
@@ -1716,6 +1784,7 @@ fn register_target(
         head: git.head,
         caps,
         note,
+        passive: matches!(target, TargetEntry::Session { .. }),
     };
     if let Some(owner) = owner {
         match presence.request(
@@ -1736,7 +1805,10 @@ fn register_target(
     }
 }
 
-trait WakeHub {
+trait WakeHub: Sync {
+    fn multi_inbox_limit(&self) -> usize {
+        LEGACY_MAX_MULTI_INBOX_AGENTS
+    }
     fn register_static(&self, req: RegisterRequest) -> Result<String, String>;
     fn presence(
         &self,
@@ -1756,6 +1828,14 @@ trait WakeHub {
 }
 
 impl WakeHub for AimClient {
+    fn multi_inbox_limit(&self) -> usize {
+        match request_until_shutdown(self, |c| c.hub_version()) {
+            Ok(Some(info)) if info.features.iter().any(|f| f == "multi_inbox_256") => {
+                MAX_MULTI_INBOX_AGENTS
+            }
+            _ => LEGACY_MAX_MULTI_INBOX_AGENTS,
+        }
+    }
     fn register_static(&self, req: RegisterRequest) -> Result<String, String> {
         request_until_shutdown(self, move |c| c.register(&req).map(|r| r.host))
     }
@@ -1782,13 +1862,14 @@ impl WakeHub for AimClient {
         request_until_shutdown(self, move |c| {
             let mut limit = 100;
             loop {
-                let reply = c.inbox(
+                let reply = c.inbox_with_options(
                     &q.agent,
                     q.after,
                     if limit == 100 { wait } else { Some(0) },
                     Some(limit),
                     q.thread.as_deref(),
                     q.include_self,
+                    true,
                 );
                 if !matches!(&reply, Err(e) if e == crate::client::RESPONSE_LIMIT_ERROR)
                     || limit == 1
@@ -1899,6 +1980,7 @@ fn flush_acks_with(
         let req = AckRequest {
             agent: agent.clone(),
             read_to,
+            passive: true,
         };
         match ack(req) {
             Ok(resp) => {
@@ -1920,72 +2002,128 @@ type ChunkRetries = BTreeMap<Vec<String>, (Instant, u32)>;
 
 fn poll_chunks(
     queries: &[MultiInboxAgentQuery],
+    chunk_limit: &mut usize,
     wait: Option<u64>,
     retries: &mut ChunkRetries,
     summary: &mut WakeRunSummary,
-    mut fetch: impl FnMut(
-        MultiInboxRequest,
-    ) -> Result<Option<aim_proto::wire::MultiInboxResponse>, String>,
+    fetch: impl Fn(MultiInboxRequest) -> Result<Option<aim_proto::wire::MultiInboxResponse>, String>
+        + Sync,
 ) -> Vec<MultiInboxEntry> {
-    let mut entries = Vec::new();
+    const MAX_PARALLEL_CHUNKS: usize = 4;
+
+    let chunk_size = (*chunk_limit).max(1);
     let old = std::mem::take(retries);
-    let mut chunks = queries.chunks(MAX_MULTI_INBOX_AGENTS).peekable();
-    while let Some(chunk) = chunks.next() {
+    let mut ready = Vec::new();
+    let now = Instant::now();
+    for chunk in queries.chunks(chunk_size) {
         let key: Vec<_> = chunk.iter().map(|q| q.agent.clone()).collect();
         let mut attempts = 0;
         if let Some(&(due, failures)) = old.get(&key) {
-            if Instant::now() < due {
+            if now < due {
                 retries.insert(key, (due, failures));
                 continue;
             }
             attempts = failures;
         }
+        ready.push((chunk, key, attempts));
+    }
+    if ready.is_empty() {
+        return Vec::new();
+    }
+
+    let parallel = ready.len() > 1;
+    let poll_one = |chunk: &[MultiInboxAgentQuery],
+                    key: Vec<String>,
+                    attempts: u32,
+                    initial_wait: Option<u64>| {
         let mut limit = 100;
         loop {
             if shutdown_requested() {
-                return entries;
+                return (Vec::new(), false, None);
             }
-            let wait_secs = if chunks.peek().is_some()
-                || entries
-                    .iter()
-                    .any(|e: &MultiInboxEntry| !e.messages.is_empty())
-                || limit < 100
-            {
-                Some(0)
-            } else if queries.len() > MAX_MULTI_INBOX_AGENTS {
-                wait.map(|w| w.min(2))
-            } else {
-                wait
-            };
+            let wait_secs = if limit < 100 { Some(0) } else { initial_wait };
             let req = MultiInboxRequest {
                 agents: chunk.to_vec(),
                 limit: Some(limit),
                 wait_secs,
+                passive: Some(true),
             };
             match fetch(req) {
-                Ok(Some(resp)) => {
-                    entries.extend(resp.inboxes);
-                    break;
-                }
-                Ok(None) => {
-                    summary.multi_inbox_supported = false;
-                    return entries;
-                }
+                Ok(Some(resp)) => return (resp.inboxes, true, None),
+                Ok(None) => return (Vec::new(), false, None),
                 Err(e) if e == crate::client::RESPONSE_LIMIT_ERROR && limit > 1 => {
                     limit = (limit / 2).max(1);
                 }
                 Err(e) => {
-                    retries.insert(
+                    let retry = (
                         key,
                         (
                             Instant::now() + Duration::from_secs(1 << attempts.min(4)),
                             attempts.saturating_add(1),
                         ),
                     );
-                    push_bounded_error(&mut summary.errors, e);
-                    break;
+                    return (Vec::new(), true, Some((retry, e)));
                 }
             }
+        }
+    };
+
+    let errors = &mut summary.errors;
+    let mut note_failure = |(key, retry): (Vec<String>, (Instant, u32)), err: String| {
+        // The hub was replaced by an older one after the limit was negotiated.
+        // Repeating the same oversized request could never succeed.
+        if key.len() > LEGACY_MAX_MULTI_INBOX_AGENTS && err.starts_with("AIM server error (400)") {
+            *chunk_limit = LEGACY_MAX_MULTI_INBOX_AGENTS;
+        } else {
+            retries.insert(key, retry);
+        }
+        push_bounded_error(errors, err);
+    };
+
+    let mut entries = Vec::new();
+    if !parallel {
+        let (chunk, key, attempts) = ready.remove(0);
+        let (got, supported, err) = poll_one(chunk, key, attempts, wait);
+        entries.extend(got);
+        if !supported && !shutdown_requested() {
+            summary.multi_inbox_supported = false;
+        }
+        if let Some((retry, e)) = err {
+            note_failure(retry, e);
+        }
+        return entries;
+    }
+
+    let capped_wait = wait.map(|w| w.min(3));
+    for batch in ready.chunks(MAX_PARALLEL_CHUNKS) {
+        if shutdown_requested() {
+            break;
+        }
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(chunk, key, attempts)| {
+                    let key = key.clone();
+                    let attempts = *attempts;
+                    scope.spawn(move || poll_one(chunk, key, attempts, capped_wait))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect::<Vec<_>>()
+        });
+        for (got, supported, err) in outcomes {
+            entries.extend(got);
+            if !supported && !shutdown_requested() {
+                summary.multi_inbox_supported = false;
+            }
+            if let Some((retry, e)) = err {
+                note_failure(retry, e);
+            }
+        }
+        if !summary.multi_inbox_supported {
+            break;
         }
     }
     entries
@@ -1997,8 +2135,16 @@ fn build_queries(targets: &[TargetEntry<'_>], state: &WakeState) -> Vec<MultiInb
         .map(|t| {
             let id = t.agent_id();
             let cursor = state.agents.get(id).and_then(|s| s.cursor);
-            // First poll queries past i64::MAX so the server returns seq_head atomically with zero old rows.
-            let after = cursor.or(Some(i64::MAX as u64));
+            // Targets with a creation floor bootstrap from seq 0 so messages sent right
+            // after thread creation are caught. Other targets query past i64::MAX to
+            // jump straight to seq_head atomically with zero old rows.
+            let after = cursor.or_else(|| {
+                if t.min_created_ms().is_some() {
+                    Some(0)
+                } else {
+                    Some(i64::MAX as u64)
+                }
+            });
             MultiInboxAgentQuery {
                 agent: id.to_string(),
                 after,
@@ -3153,6 +3299,22 @@ require_agent_auth=true
     }
 
     #[test]
+    fn a_retired_codex_cursor_outlives_every_message_it_could_replay() {
+        use super::*;
+        const DAY_MS: i64 = 86_400_000;
+        let mut state = WakeState::default();
+        for id in ["codex:thread", "claude:session"] {
+            let st = state.agent_mut(id);
+            st.discovered_ms = Some(1);
+            st.cursor = Some(9);
+        }
+        state.collect_retired(&BTreeSet::new(), 29 * DAY_MS);
+        assert_eq!(state.agents.keys().collect::<Vec<_>>(), ["codex:thread"]);
+        state.collect_retired(&BTreeSet::new(), 31 * DAY_MS);
+        assert!(state.agents.is_empty());
+    }
+
+    #[test]
     fn partial_chunks_and_oversize_retries_keep_successful_entries() {
         use super::*;
         let queries: Vec<_> = (0..65)
@@ -3166,30 +3328,37 @@ require_agent_auth=true
         for failed in ["agy:s0", "agy:s64"] {
             let mut summary = WakeRunSummary::default();
             let mut retries = ChunkRetries::new();
-            let entries = poll_chunks(&queries, Some(25), &mut retries, &mut summary, |req| {
-                if req.agents[0].agent == failed {
-                    return Err("server unavailable".into());
-                }
-                if req.limit.unwrap() > 50 {
-                    return Err(crate::client::RESPONSE_LIMIT_ERROR.into());
-                }
-                Ok(Some(aim_proto::wire::MultiInboxResponse {
-                    notice: String::new(),
-                    seq_head: 7,
-                    inboxes: req
-                        .agents
-                        .into_iter()
-                        .map(|q| MultiInboxEntry {
-                            agent: q.agent,
-                            thread: None,
-                            messages: vec![],
-                            seq_head: 7,
-                            next_after: 7,
-                            read_position: 0,
-                        })
-                        .collect(),
-                }))
-            });
+            let entries = poll_chunks(
+                &queries,
+                &mut LEGACY_MAX_MULTI_INBOX_AGENTS.clone(),
+                Some(25),
+                &mut retries,
+                &mut summary,
+                |req| {
+                    if req.agents[0].agent == failed {
+                        return Err("server unavailable".into());
+                    }
+                    if req.limit.unwrap() > 50 {
+                        return Err(crate::client::RESPONSE_LIMIT_ERROR.into());
+                    }
+                    Ok(Some(aim_proto::wire::MultiInboxResponse {
+                        notice: String::new(),
+                        seq_head: 7,
+                        inboxes: req
+                            .agents
+                            .into_iter()
+                            .map(|q| MultiInboxEntry {
+                                agent: q.agent,
+                                thread: None,
+                                messages: vec![],
+                                seq_head: 7,
+                                next_after: 7,
+                                read_position: 0,
+                            })
+                            .collect(),
+                    }))
+                },
+            );
             assert_eq!(entries.len(), if failed == "agy:s0" { 1 } else { 64 });
             assert!(entries
                 .iter()
@@ -3520,6 +3689,445 @@ enabled = true
                 parse_policy_toml(cfg).is_err(),
                 "invalid discovery config case #{idx} unexpectedly succeeded:\n{cfg}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_queue_policy_and_uncategorized_direct_request_rules() {
+        let valid = parse_policy_toml(
+            r#"
+enabled = true
+[sessions.desk]
+enabled = true
+harness = "codex"
+backend = "codex_queue"
+profile = "desk"
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+allow_uncategorized_direct_requests = true
+"#,
+        )
+        .unwrap();
+        let sess = &valid.sessions["desk"];
+        let mut msg = sample_msg(Performative::Request, "mac:agy:lead", None);
+        msg.to = vec!["local:codex:desk".into()];
+        msg.assigned_group = None;
+        msg.assigned_role = None;
+        msg.task_category = None;
+        assert_eq!(
+            evaluate_message(&sess.as_rule("desk", Some("local")), &msg, 1_500_000),
+            FilterDecision::DeliverNow
+        );
+
+        // The opt-in covers exact recipients only, even where broadcasts may wake.
+        let mut open_rule = sess.as_rule("desk", Some("local"));
+        open_rule.allow_broadcast = true;
+        let mut broadcast = msg.clone();
+        broadcast.to = vec!["*".into()];
+        assert!(matches!(
+            evaluate_message(&open_rule, &broadcast, 1_500_000),
+            FilterDecision::Skip(_)
+        ));
+        broadcast.task_category = Some("review".into());
+        assert_eq!(
+            evaluate_message(&open_rule, &broadcast, 1_500_000),
+            FilterDecision::DeliverNow
+        );
+
+        let mut strict_rule = sess.as_rule("desk", Some("local"));
+        strict_rule.allow_uncategorized_direct_requests = false;
+        assert!(matches!(
+            evaluate_message(&strict_rule, &msg, 1_500_000),
+            FilterDecision::Skip(_)
+        ));
+
+        let mut floor_rule = sess.as_rule("desk", Some("local"));
+        floor_rule.min_created_ms = Some(1_000_001);
+        assert!(matches!(
+            evaluate_message(&floor_rule, &msg, 1_500_000),
+            FilterDecision::Skip(_)
+        ));
+        floor_rule.min_created_ms = Some(1_000_000);
+        assert_eq!(
+            evaluate_message(&floor_rule, &msg, 1_500_000),
+            FilterDecision::DeliverNow
+        );
+
+        // Codex discovery may set its own allowed_performatives independently.
+        let disc_ok = parse_policy_toml(
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+[discovery.codex]
+enabled = true
+allowed_performatives = ["REQUEST"]
+allow_uncategorized_direct_requests = true
+enabled_from_ms = 1000
+max_age_secs = 3600
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            disc_ok.discovery.codex.backend, None,
+            "defaults to codex_queue in to_codex_session_policy"
+        );
+        assert_eq!(
+            disc_ok
+                .discovery
+                .to_codex_session_policy(None)
+                .resolve_backend()
+                .unwrap(),
+            BackendKind::CodexQueue
+        );
+
+        for bad in [
+            // codex_queue rejected on spawners
+            r#"
+enabled = true
+[spawners.bad]
+enabled = true
+harness = "codex"
+backend = "codex_queue"
+cwd = "/tmp"
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+require_group = false
+"#,
+            // codex_queue rejects mode
+            r#"
+enabled = true
+[sessions.bad]
+enabled = true
+harness = "codex"
+backend = "codex_queue"
+mode = "auto"
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+"#,
+            // codex_queue rejects model
+            r#"
+enabled = true
+[sessions.bad]
+enabled = true
+harness = "codex"
+backend = "codex_queue"
+model = "o3"
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+"#,
+            // codex_queue rejects dangerously_skip_permissions
+            r#"
+enabled = true
+[sessions.bad]
+enabled = true
+harness = "codex"
+backend = "codex_queue"
+dangerously_skip_permissions = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+"#,
+            // negative enabled_from_ms rejected
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["mac"]
+allowed_performatives = ["REQUEST"]
+[discovery.codex]
+enabled = true
+enabled_from_ms = -1
+"#,
+        ] {
+            assert!(
+                parse_policy_toml(bad).is_err(),
+                "invalid codex_queue config unexpectedly passed:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn min_created_ms_bootstrap_delivers_new_and_skips_old() {
+        use super::*;
+        use aim_proto::wire::{
+            AckResponse, InboxResponse, MultiInboxResponse, StatusResponse, WakePresence,
+            WakePresenceResponse,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state_5.sqlite");
+        let thread_id = "99999999-9999-9999-9999-999999999999";
+        let now = now_ms();
+        let t0 = now - 5_000;
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER, updated_at_ms INTEGER, thread_source TEXT, originator TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1,'',?2,?2,'vscode','openai',?3,'Desk','','',0,?4,?4,'user','Codex Desktop')",
+            rusqlite::params![thread_id, t0 / 1000, dir.path().to_str().unwrap(), t0],
+        )
+        .unwrap();
+        drop(conn);
+
+        struct CodexHub {
+            agent: String,
+            t0: i64,
+            polls: AtomicUsize,
+        }
+        impl WakeHub for CodexHub {
+            fn multi_inbox_limit(&self) -> usize {
+                MAX_MULTI_INBOX_AGENTS
+            }
+            fn register_static(&self, _: RegisterRequest) -> Result<String, String> {
+                panic!("unexpected static reg")
+            }
+            fn presence(&self, _: WakePresence) -> Result<Option<WakePresenceResponse>, String> {
+                Ok(Some(WakePresenceResponse {
+                    host: "local".into(),
+                    owned: true,
+                }))
+            }
+            fn live_status(&self) -> Result<StatusResponse, String> {
+                panic!("unexpected status")
+            }
+            fn multi(&self, req: MultiInboxRequest) -> Result<Option<MultiInboxResponse>, String> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(req.agents[0].after, Some(0));
+                let mut old_msg = sample_msg(Performative::Request, "remote:agy:lead", None);
+                old_msg.seq = 1;
+                old_msg.to = vec![format!("local:{}", self.agent)];
+                old_msg.assigned_group = None;
+                old_msg.assigned_role = None;
+                old_msg.task_category = None;
+                old_msg.created_ms = self.t0 - 1_000;
+                old_msg.expires_ms = self.t0 + 60_000;
+
+                let mut read_msg = old_msg.clone();
+                read_msg.created_ms = self.t0 + 100;
+                old_msg.seq = 2;
+                old_msg.msg_id = "m-old".into();
+                let mut new_msg = old_msg.clone();
+                new_msg.seq = 3;
+                new_msg.msg_id = "m-3".into();
+                new_msg.created_ms = self.t0 + 500;
+
+                Ok(Some(MultiInboxResponse {
+                    notice: String::new(),
+                    seq_head: 3,
+                    inboxes: vec![MultiInboxEntry {
+                        agent: self.agent.clone(),
+                        thread: None,
+                        messages: vec![read_msg, old_msg, new_msg],
+                        seq_head: 3,
+                        next_after: 3,
+                        read_position: 1,
+                    }],
+                }))
+            }
+            fn single(
+                &self,
+                _: MultiInboxAgentQuery,
+                _: Option<u64>,
+            ) -> Result<InboxResponse, String> {
+                panic!("unexpected single")
+            }
+            fn acknowledge(&self, _: AckRequest) -> Result<AckResponse, String> {
+                panic!("unexpected ack")
+            }
+        }
+
+        let agent = format!("codex:{thread_id}");
+        let policy = parse_policy_toml(&format!(
+            r#"
+enabled = true
+[discovery]
+enabled = true
+trusted_sender_hosts = ["remote"]
+allowed_performatives = ["REQUEST"]
+allow_uncategorized_direct_requests = true
+[discovery.codex]
+enabled = true
+state_db = {db_path:?}
+"#
+        ))
+        .unwrap();
+        let cfg = crate::config::ResolvedConfig {
+            url: "https://127.0.0.1".parse().unwrap(),
+            ca_cert: "ca".into(),
+            key_file: "key".into(),
+            client_cert: None,
+            client_key: None,
+            crypto_policy: Default::default(),
+            default_agent: None,
+            caps: vec![],
+            timeout_secs: 1,
+            trusted_hosts: vec![],
+            trusted_agents: vec![],
+        };
+        let args = WakeArgs {
+            policy: None,
+            state: None,
+            once: true,
+            status: false,
+            dry_run: true,
+            probe_metadata: false,
+            wait: Some(0),
+            max_cycles: None,
+        };
+        let hub = CodexHub {
+            agent: agent.clone(),
+            t0,
+            polls: AtomicUsize::new(0),
+        };
+        let mut state = WakeState::default();
+        let summary = run_loop_with_state(
+            &cfg,
+            &hub,
+            &policy,
+            &AgentAuthPolicy::default(),
+            &[],
+            &dir.path().join("wake-state.json"),
+            &mut state,
+            &args,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hub.polls.load(Ordering::Relaxed), 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.dispatched, 1);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(state.agents[&agent].cursor, Some(3));
+        // #1 was already read by the session, #2 predates it.
+        let records: Vec<_> = state.agents[&agent].records.keys().copied().collect();
+        assert_eq!(records, [3]);
+    }
+
+    #[test]
+    fn multi_inbox_256_uses_single_chunk_and_legacy_runs_parallel_chunks() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_queries = |n: usize| -> Vec<MultiInboxAgentQuery> {
+            (0..n)
+                .map(|i| MultiInboxAgentQuery {
+                    agent: format!("codex:s{i}"),
+                    after: Some(0),
+                    thread: None,
+                    include_self: false,
+                })
+                .collect()
+        };
+        let q80 = make_queries(80);
+        let calls = AtomicUsize::new(0);
+        let mut summary = WakeRunSummary::default();
+        let mut retries = ChunkRetries::new();
+        let entries = poll_chunks(
+            &q80,
+            &mut MAX_MULTI_INBOX_AGENTS.clone(),
+            Some(25),
+            &mut retries,
+            &mut summary,
+            |req| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(req.agents.len(), 80);
+                assert_eq!(req.wait_secs, Some(25));
+                Ok(Some(aim_proto::wire::MultiInboxResponse {
+                    notice: String::new(),
+                    seq_head: 7,
+                    inboxes: req
+                        .agents
+                        .into_iter()
+                        .map(|q| MultiInboxEntry {
+                            agent: q.agent,
+                            thread: None,
+                            messages: vec![],
+                            seq_head: 7,
+                            next_after: 7,
+                            read_position: 0,
+                        })
+                        .collect(),
+                }))
+            },
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(entries.len(), 80);
+
+        let q130 = make_queries(130);
+        let legacy_calls = AtomicUsize::new(0);
+        let legacy_entries = poll_chunks(
+            &q130,
+            &mut LEGACY_MAX_MULTI_INBOX_AGENTS.clone(),
+            Some(25),
+            &mut retries,
+            &mut summary,
+            |req| {
+                legacy_calls.fetch_add(1, Ordering::Relaxed);
+                assert!(req.agents.len() <= LEGACY_MAX_MULTI_INBOX_AGENTS);
+                assert!(req.wait_secs.unwrap() <= 3);
+                Ok(Some(aim_proto::wire::MultiInboxResponse {
+                    notice: String::new(),
+                    seq_head: 9,
+                    inboxes: req
+                        .agents
+                        .into_iter()
+                        .map(|q| MultiInboxEntry {
+                            agent: q.agent,
+                            thread: None,
+                            messages: vec![],
+                            seq_head: 9,
+                            next_after: 9,
+                            read_position: 0,
+                        })
+                        .collect(),
+                }))
+            },
+        );
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(legacy_entries.len(), 130);
+
+        // The hub is rolled back while the daemon runs: fall back to 64 at once.
+        let mut limit = MAX_MULTI_INBOX_AGENTS;
+        for expected in [0, 80] {
+            let got = poll_chunks(
+                &q80,
+                &mut limit,
+                Some(0),
+                &mut retries,
+                &mut summary,
+                |req| {
+                    if req.agents.len() > LEGACY_MAX_MULTI_INBOX_AGENTS {
+                        return Err("AIM server error (400): too many agents".into());
+                    }
+                    Ok(Some(aim_proto::wire::MultiInboxResponse {
+                        notice: String::new(),
+                        seq_head: 1,
+                        inboxes: req
+                            .agents
+                            .into_iter()
+                            .map(|q| MultiInboxEntry {
+                                agent: q.agent,
+                                thread: None,
+                                messages: vec![],
+                                seq_head: 1,
+                                next_after: 1,
+                                read_position: 0,
+                            })
+                            .collect(),
+                    }))
+                },
+            );
+            assert_eq!(got.len(), expected);
+            assert_eq!(limit, LEGACY_MAX_MULTI_INBOX_AGENTS);
         }
     }
 }

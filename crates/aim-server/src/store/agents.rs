@@ -42,6 +42,9 @@ impl Store {
         if excess == 0 {
             return Ok(0);
         }
+        // Reap expired and past-grace stale claims before dropping offline
+        // agent rows so grace-window claim owners keep their seen_ms intact.
+        self.reap_stale_claims(db, now)?;
         let cutoff = now.saturating_sub(self.cfg.agent_ttl_ms);
         let deleted = db.execute(
             "DELETE FROM agents
@@ -50,12 +53,79 @@ impl Store {
                  WHERE host=?1
                    AND seen_ms < ?2
                    AND (?3 IS NULL OR id != ?3)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM claims c
+                       WHERE c.agent = agents.id AND c.expires_ms > ?4
+                   )
                  ORDER BY seen_ms ASC, id ASC
-                 LIMIT ?4
+                 LIMIT ?5
              )",
-            params![host, cutoff, exclude_agent, excess as i64],
+            params![host, cutoff, exclude_agent, now, excess as i64],
         )?;
         Ok(deleted)
+    }
+
+    /// Frees up to `needed` retained agent rows of `host` when an agent quota is
+    /// full. Claim-free passive rows go first (never one that a running wake
+    /// daemon owns), then offline rows with their stale claims. Live interactive
+    /// owners, `exclude_agent` and the rows of other hosts are never evicted.
+    fn reclaim_agent_slots_under_pressure(
+        &self,
+        db: &Connection,
+        host: &str,
+        now: i64,
+        exclude_agent: &str,
+        needed: usize,
+    ) -> Result<(), StoreError> {
+        let live_cutoff = self.live_agent_cutoff(now);
+        let reclaimed = db.execute(
+            "DELETE FROM agents
+             WHERE id IN (
+                 SELECT id FROM agents
+                 WHERE host=?1
+                   AND active_ms IS NULL
+                   AND id != ?2
+                   AND (seen_ms < ?3 OR NOT EXISTS (
+                       SELECT 1 FROM wake_owners w WHERE w.agent = agents.id
+                   ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM claims c
+                       WHERE c.agent = agents.id AND c.expires_ms > ?4
+                   )
+                 ORDER BY seen_ms ASC, id ASC
+                 LIMIT ?5
+             )",
+            params![host, exclude_agent, live_cutoff, now, needed as i64],
+        )?;
+        if reclaimed >= needed || !self.owner_silence_is_known(now) {
+            return Ok(());
+        }
+        let victims = {
+            let mut stmt = db.prepare(
+                "SELECT id FROM agents
+                 WHERE host=?1
+                   AND seen_ms < ?2
+                   AND (active_ms IS NULL OR active_ms < ?2)
+                   AND id != ?3
+                 ORDER BY COALESCE(active_ms, seen_ms) ASC, id ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    host,
+                    live_cutoff,
+                    exclude_agent,
+                    (needed - reclaimed) as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for victim in victims {
+            db.execute("DELETE FROM claims WHERE agent=?1", [&victim])?;
+            db.execute("DELETE FROM agents WHERE id=?1", [&victim])?;
+        }
+        Ok(())
     }
 
     pub(super) fn check_agent_quota(&self, db: &Connection, agent: &str) -> Result<(), StoreError> {
@@ -65,25 +135,45 @@ impl Store {
             |r| r.get(0),
         )?;
         if !exists {
+            let now = now_ms();
             if let Some((host, _)) = agent.split_once(':') {
-                self.reap_stale_agents_for_host(db, host, now_ms(), Some(agent))?;
-                let host_count: i64 =
+                self.reap_stale_agents_for_host(db, host, now, Some(agent))?;
+                let mut host_count: i64 =
                     db.query_row("SELECT COUNT(*) FROM agents WHERE host=?1", [host], |r| {
                         r.get(0)
                     })?;
                 if host_count as usize >= self.cfg.max_agents_per_host {
-                    return Err(StoreError::QuotaExceeded(format!(
-                        "maximum retained agents for host '{host}' ({}) reached",
-                        self.cfg.max_agents_per_host
-                    )));
+                    let needed = (host_count as usize)
+                        .saturating_sub(self.cfg.max_agents_per_host)
+                        .saturating_add(1);
+                    self.reclaim_agent_slots_under_pressure(db, host, now, agent, needed)?;
+                    host_count =
+                        db.query_row("SELECT COUNT(*) FROM agents WHERE host=?1", [host], |r| {
+                            r.get(0)
+                        })?;
+                    if host_count as usize >= self.cfg.max_agents_per_host {
+                        return Err(StoreError::QuotaExceeded(format!(
+                            "maximum retained agents for host '{host}' ({}) reached",
+                            self.cfg.max_agents_per_host
+                        )));
+                    }
                 }
             }
-            let count: i64 = db.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+            let mut count: i64 = db.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
             if count as usize >= self.cfg.max_agents {
-                return Err(StoreError::QuotaExceeded(format!(
-                    "maximum retained agents ({}) reached",
-                    self.cfg.max_agents
-                )));
+                let needed = (count as usize)
+                    .saturating_sub(self.cfg.max_agents)
+                    .saturating_add(1);
+                if let Some((host, _)) = agent.split_once(':') {
+                    self.reclaim_agent_slots_under_pressure(db, host, now, agent, needed)?;
+                }
+                count = db.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+                if count as usize >= self.cfg.max_agents {
+                    return Err(StoreError::QuotaExceeded(format!(
+                        "maximum retained agents ({}) reached",
+                        self.cfg.max_agents
+                    )));
+                }
             }
         }
         Ok(())
@@ -156,7 +246,7 @@ impl Store {
             .lock()
             .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
+        self.reap_stale_claims(&tx, now)?;
 
         let cutoff = now.saturating_sub(self.cfg.agent_ttl_ms);
         self.reap_stale_agents_for_host(&tx, &agent_id.host, now, Some(&agent_str))?;
@@ -164,8 +254,8 @@ impl Store {
 
         if let Some(token) = owner {
             let inserted = tx.execute(
-                "INSERT INTO agents(id, host, harness, session, caps_json, note, seen_ms, read_position)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,0) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO agents(id, host, harness, session, caps_json, note, seen_ms, active_ms, read_position)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,0) ON CONFLICT(id) DO NOTHING",
                 params![agent_str,agent_id.host,agent_id.harness,agent_id.session,caps_json,req.note,now])?;
             if inserted == 1 {
                 tx.execute(
@@ -185,11 +275,37 @@ impl Store {
                     params![agent_str, now, token, req.note],
                 )?;
             }
+        } else if req.passive {
+            tx.execute(
+                "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, active_ms, read_position)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                   repo = COALESCE(agents.repo, excluded.repo),
+                   worktree = COALESCE(agents.worktree, excluded.worktree),
+                   branch = COALESCE(agents.branch, excluded.branch),
+                   head = COALESCE(agents.head, excluded.head),
+                   caps_json = CASE WHEN agents.caps_json = '[]' THEN excluded.caps_json ELSE agents.caps_json END,
+                   note = COALESCE(agents.note, excluded.note),
+                   seen_ms = excluded.seen_ms",
+                params![
+                    agent_str,
+                    agent_id.host,
+                    agent_id.harness,
+                    agent_id.session,
+                    req.repo,
+                    req.worktree,
+                    req.branch,
+                    req.head,
+                    caps_json,
+                    req.note,
+                    now,
+                ],
+            )?;
         } else {
             tx.execute("DELETE FROM wake_owners WHERE agent=?1", [&agent_str])?;
             tx.execute(
-                "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, read_position)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                "INSERT INTO agents(id, host, harness, session, repo, worktree, branch, head, caps_json, note, seen_ms, active_ms, read_position)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, 0)
                  ON CONFLICT(id) DO UPDATE SET
                    host=excluded.host,
                    harness=excluded.harness,
@@ -200,7 +316,8 @@ impl Store {
                    head=excluded.head,
                    caps_json=excluded.caps_json,
                    note=excluded.note,
-                   seen_ms=excluded.seen_ms",
+                   seen_ms=excluded.seen_ms,
+                   active_ms=excluded.active_ms",
                 params![
                     agent_str,
                     agent_id.host,
@@ -231,29 +348,11 @@ impl Store {
             |r| r.get(0),
         )?;
 
-        let mut conflicts = Vec::new();
-        if let Some(ref repo) = req.repo {
-            let mut stmt = tx.prepare(
-                "SELECT id, agent, repo, path, note, expires_ms FROM claims
-                 WHERE repo=?1 AND agent != ?2 AND expires_ms > ?3 ORDER BY id",
-            )?;
-            let mut rows = stmt.query(params![repo, &agent_str, now])?;
-            while let Some(row) = rows.next()? {
-                let claim_agent: String = row.get(1)?;
-                let claim_host = claim_agent.split(':').next().unwrap_or("");
-                if !authz.can_view_status_from(host, claim_host) {
-                    continue;
-                }
-                conflicts.push(ClaimInfo {
-                    id: row.get(0)?,
-                    agent: claim_agent,
-                    repo: row.get(2)?,
-                    path: row.get(3)?,
-                    note: row.get(4)?,
-                    expires_ms: row.get(5)?,
-                });
-            }
-        }
+        let conflicts = if let Some(ref repo) = req.repo {
+            self.load_repo_claim_conflicts(&tx, host, &agent_str, repo, now, &authz)?
+        } else {
+            Vec::new()
+        };
 
         let owned = if let Some(token) = owner {
             tx.query_row(
@@ -324,43 +423,49 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         agent_str: &str,
     ) -> Result<CachedAgentMeta, StoreError> {
-        let row: Option<(Option<String>, String, i64, i64)> = tx
+        let row: Option<CachedAgentMeta> = tx
             .query_row(
-                "SELECT repo, caps_json, read_position, seen_ms FROM agents WHERE id=?1",
+                "SELECT repo, caps_json, read_position, seen_ms, active_ms FROM agents WHERE id=?1",
                 [agent_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    let caps_json: String = r.get(1)?;
+                    let rp: i64 = r.get(2)?;
+                    Ok(CachedAgentMeta {
+                        repo: r.get(0)?,
+                        caps: serde_json::from_str(&caps_json).unwrap_or_default(),
+                        read_position: rp.max(0) as u64,
+                        seen_ms: Some(r.get(3)?),
+                        active_ms: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
-        Ok(match row {
-            Some((repo, caps_json, rp, seen_ms)) => {
-                let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
-                CachedAgentMeta {
-                    repo,
-                    caps,
-                    read_position: rp.max(0) as u64,
-                    seen_ms: Some(seen_ms),
-                }
-            }
-            None => CachedAgentMeta {
-                repo: None,
-                caps: Vec::new(),
-                read_position: 0,
-                seen_ms: None,
-            },
-        })
+        Ok(row.unwrap_or(CachedAgentMeta {
+            repo: None,
+            caps: Vec::new(),
+            read_position: 0,
+            seen_ms: None,
+            active_ms: None,
+        }))
     }
 
     pub(super) fn refresh_stale_agents(
         &self,
-        candidates: Vec<(String, Option<i64>)>,
+        candidates: Vec<(String, Option<i64>, Option<i64>)>,
         now: i64,
+        touch_active: bool,
     ) -> Result<(), StoreError> {
         // Refresh presence after read snapshots close. Authenticated inbox reads
         // act as listener heartbeats, throttled to a fraction of the TTL.
+        // Passive polls refresh only wakeable `seen_ms`, never claim-owning `active_ms`.
         let heartbeat_cutoff = now.saturating_sub((self.cfg.agent_ttl_ms / 3).clamp(1, 60_000));
         let mut due_ids = HashSet::new();
-        for (id, seen_ms) in candidates {
-            if seen_ms.is_some_and(|seen| seen <= heartbeat_cutoff) {
+        for (id, seen_ms, active_ms) in candidates {
+            let needs_seen = seen_ms.is_some_and(|seen| seen <= heartbeat_cutoff);
+            let needs_active = touch_active
+                && seen_ms.is_some()
+                && active_ms.is_none_or(|a| a <= heartbeat_cutoff);
+            if needs_seen || needs_active {
                 due_ids.insert(id);
             }
         }
@@ -378,10 +483,19 @@ impl Store {
             if let Some((host, _)) = id.split_once(':') {
                 hosts.insert(host.to_string());
             }
-            tx.execute(
-                "UPDATE agents SET seen_ms=?2 WHERE id=?1 AND seen_ms<=?3",
-                params![id, now, heartbeat_cutoff],
-            )?;
+            if touch_active {
+                tx.execute("DELETE FROM wake_owners WHERE agent=?1", [&id])?;
+                tx.execute(
+                    "UPDATE agents SET seen_ms=?2, active_ms=?2
+                     WHERE id=?1 AND (seen_ms<=?3 OR active_ms IS NULL OR active_ms<=?3)",
+                    params![id, now, heartbeat_cutoff],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE agents SET seen_ms=?2 WHERE id=?1 AND seen_ms<=?3",
+                    params![id, now, heartbeat_cutoff],
+                )?;
+            }
         }
         for host in hosts {
             self.reap_stale_agents_for_host(&tx, &host, now, None)?;
@@ -461,17 +575,29 @@ impl Store {
 
         let mut claims = Vec::new();
         {
-            let mut stmt = db.prepare(
-                "SELECT id, agent, repo, path, note, expires_ms FROM claims
-                 WHERE expires_ms > ?1 ORDER BY id ASC",
-            )?;
-            let mut rows = stmt.query([now])?;
+            let sql = if live_only {
+                "SELECT c.id, c.agent, c.repo, c.path, c.note, c.expires_ms, a.active_ms
+                 FROM claims c
+                 INNER JOIN agents a ON a.id = c.agent
+                 WHERE c.expires_ms > ?1 AND a.active_ms IS NOT NULL AND a.active_ms >= ?2
+                 ORDER BY c.id ASC"
+            } else {
+                "SELECT c.id, c.agent, c.repo, c.path, c.note, c.expires_ms, a.active_ms
+                 FROM claims c
+                 LEFT JOIN agents a ON a.id = c.agent
+                 WHERE c.expires_ms > ?1
+                 ORDER BY CASE WHEN a.active_ms IS NOT NULL AND a.active_ms >= ?2 THEN 0 ELSE 1 END ASC, c.id ASC"
+            };
+            let mut stmt = db.prepare(sql)?;
+            let mut rows = stmt.query(params![now, cutoff])?;
             while let Some(row) = rows.next()? {
                 let claim_agent: String = row.get(1)?;
                 let claim_host = claim_agent.split(':').next().unwrap_or("");
                 if !authz.can_view_status_from(caller_host, claim_host) {
                     continue;
                 }
+                let owner_active_ms: Option<i64> = row.get(6)?;
+                let agent_live = owner_active_ms.is_some_and(|active| active >= cutoff);
                 claims.push(ClaimInfo {
                     id: row.get(0)?,
                     agent: claim_agent,
@@ -479,6 +605,8 @@ impl Store {
                     path: row.get(3)?,
                     note: row.get(4)?,
                     expires_ms: row.get(5)?,
+                    agent_live: Some(agent_live),
+                    owner_seen_ms: owner_active_ms,
                 });
                 if claims.len() == 200 {
                     break;

@@ -21,6 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 rand.workspace = true
 toml.workspace = true
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 brotli.workspace = true
 clap.workspace = true
 zeroize.workspace = true
@@ -35,7 +36,7 @@ rustls.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_NetworkManagement_IpHelper"] }
 
 [build-dependencies]
 cc = "1"

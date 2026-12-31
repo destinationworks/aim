@@ -25,6 +25,7 @@ dependencies = [
  "fips205",
  "libc",
  "rand",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

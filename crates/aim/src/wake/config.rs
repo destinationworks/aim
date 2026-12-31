@@ -26,6 +26,8 @@ pub const DEFAULT_AGY_DISCOVERY_MAX_SESSIONS: usize = 16;
 pub const DEFAULT_AGY_DISCOVERY_MAX_AGE_SECS: u64 = 86_400;
 pub const MAX_DISCOVERY_AGE_SECS: u64 = 30 * 86_400;
 pub const DEFAULT_CLAUDE_DISCOVERY_MAX_SESSIONS: usize = 24;
+pub const DEFAULT_CODEX_DISCOVERY_MAX_SESSIONS: usize = 64;
+pub const DEFAULT_CODEX_QUEUE_TIMEOUT_SECS: u64 = 30;
 
 const FORBIDDEN_POLICY_KEYS: &[&str] = &[
     "key",
@@ -85,6 +87,7 @@ pub enum BackendKind {
     AgyCli,
     ClaudeCli,
     CodexCli,
+    CodexQueue,
 }
 
 impl BackendKind {
@@ -94,6 +97,7 @@ impl BackendKind {
             Self::AgyCli => "agy_cli",
             Self::ClaudeCli => "claude_cli",
             Self::CodexCli => "codex_cli",
+            Self::CodexQueue => "codex_queue",
         }
     }
 }
@@ -146,6 +150,22 @@ fn default_claude_discovery_max_sessions() -> usize {
     DEFAULT_CLAUDE_DISCOVERY_MAX_SESSIONS
 }
 
+fn default_codex_discovery_max_sessions() -> usize {
+    DEFAULT_CODEX_DISCOVERY_MAX_SESSIONS
+}
+
+fn default_codex_originators() -> Vec<String> {
+    vec!["Codex Desktop".to_string()]
+}
+
+fn default_codex_sources() -> Vec<String> {
+    vec!["vscode".to_string()]
+}
+
+fn default_codex_thread_sources() -> Vec<String> {
+    vec!["user".to_string(), "agent_created_thread".to_string()]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryPolicy {
@@ -154,6 +174,9 @@ pub struct DiscoveryPolicy {
     pub allow_legacy_registered_wake: bool,
     #[serde(default)]
     pub allow_broadcast: bool,
+    /// Opt-in to allow direct root REQUEST/REQUEST_VERIFY messages without task_category.
+    #[serde(default)]
+    pub allow_uncategorized_direct_requests: bool,
     #[serde(default)]
     pub share_titles: bool,
     #[serde(default)]
@@ -184,6 +207,8 @@ pub struct DiscoveryPolicy {
     pub agy: AgyDiscoveryPolicy,
     #[serde(default)]
     pub claude: ClaudeDiscoveryPolicy,
+    #[serde(default)]
+    pub codex: CodexDiscoveryPolicy,
 }
 
 impl Default for DiscoveryPolicy {
@@ -193,6 +218,7 @@ impl Default for DiscoveryPolicy {
             refresh_secs: default_discovery_refresh_secs(),
             allow_legacy_registered_wake: false,
             allow_broadcast: false,
+            allow_uncategorized_direct_requests: false,
             share_titles: false,
             log_working_dirs: false,
             trusted_sender_hosts: Vec::new(),
@@ -206,6 +232,7 @@ impl Default for DiscoveryPolicy {
             pass_env: Vec::new(),
             agy: AgyDiscoveryPolicy::default(),
             claude: ClaudeDiscoveryPolicy::default(),
+            codex: CodexDiscoveryPolicy::default(),
         }
     }
 }
@@ -267,6 +294,8 @@ pub struct ClaudeDiscoveryPolicy {
     #[serde(default = "default_true")]
     pub skip_busy: bool,
     #[serde(default)]
+    pub entrypoints: Vec<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
@@ -285,6 +314,7 @@ impl Default for ClaudeDiscoveryPolicy {
             sessions_dir: None,
             max_sessions: default_claude_discovery_max_sessions(),
             skip_busy: true,
+            entrypoints: Vec::new(),
             model: None,
             mode: None,
             dangerously_skip_permissions: false,
@@ -294,21 +324,77 @@ impl Default for ClaudeDiscoveryPolicy {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDiscoveryPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub state_db: Option<PathBuf>,
+    #[serde(default = "default_codex_discovery_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default)]
+    pub max_age_secs: Option<u64>,
+    #[serde(default)]
+    pub enabled_from_ms: Option<i64>,
+    #[serde(default = "default_codex_originators")]
+    pub originators: Vec<String>,
+    #[serde(default = "default_codex_sources")]
+    pub sources: Vec<String>,
+    #[serde(default = "default_codex_thread_sources")]
+    pub thread_sources: Vec<String>,
+    #[serde(default)]
+    pub allow_uncategorized_direct_requests: Option<bool>,
+    #[serde(default)]
+    pub allowed_performatives: Vec<AllowedPerformative>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+}
+
+impl Default for CodexDiscoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: None,
+            state_db: None,
+            max_sessions: default_codex_discovery_max_sessions(),
+            max_age_secs: None,
+            enabled_from_ms: None,
+            originators: default_codex_originators(),
+            sources: default_codex_sources(),
+            thread_sources: default_codex_thread_sources(),
+            allow_uncategorized_direct_requests: None,
+            allowed_performatives: Vec::new(),
+            profile: None,
+            timeout_secs: None,
+            pass_env: Vec::new(),
+        }
+    }
+}
+
 impl DiscoveryPolicy {
     pub fn is_active(&self) -> bool {
-        self.enabled && (self.agy.enabled || self.claude.enabled)
+        self.enabled && (self.agy.enabled || self.claude.enabled || self.codex.enabled)
     }
 
     pub fn to_agy_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
         SessionPolicy {
             enabled: true,
             allow_broadcast: self.allow_broadcast,
+            allow_uncategorized_direct_requests: self.allow_uncategorized_direct_requests,
             harness: "agy".to_string(),
             backend: Some(self.agy.backend.unwrap_or(BackendKind::Agentapi)),
             target_id: None,
             cwd,
             model: self.agy.model.clone(),
             mode: self.agy.mode.clone(),
+            profile: None,
             dangerously_skip_permissions: self.agy.dangerously_skip_permissions,
             project: None,
             trusted_sender_hosts: self.trusted_sender_hosts.clone(),
@@ -328,12 +414,14 @@ impl DiscoveryPolicy {
         SessionPolicy {
             enabled: true,
             allow_broadcast: self.allow_broadcast,
+            allow_uncategorized_direct_requests: self.allow_uncategorized_direct_requests,
             harness: "claude".to_string(),
             backend: Some(BackendKind::ClaudeCli),
             target_id: None,
             cwd,
             model: self.claude.model.clone(),
             mode: self.claude.mode.clone(),
+            profile: None,
             dangerously_skip_permissions: self.claude.dangerously_skip_permissions,
             project: None,
             trusted_sender_hosts: self.trusted_sender_hosts.clone(),
@@ -345,6 +433,49 @@ impl DiscoveryPolicy {
             ack_on_dispatch: self.ack_on_dispatch,
             timeout_secs: self.claude.timeout_secs,
             pass_env: merge_unique_strings(&self.pass_env, &self.claude.pass_env),
+            require_agent_auth: self.require_agent_auth,
+        }
+    }
+
+    pub fn to_codex_session_policy(&self, cwd: Option<PathBuf>) -> SessionPolicy {
+        let backend = self.codex.backend.unwrap_or(BackendKind::CodexQueue);
+        let allowed_performatives = if self.codex.allowed_performatives.is_empty() {
+            self.allowed_performatives.clone()
+        } else {
+            self.codex.allowed_performatives.clone()
+        };
+        let timeout_secs = if backend == BackendKind::CodexQueue {
+            self.codex
+                .timeout_secs
+                .or(Some(DEFAULT_CODEX_QUEUE_TIMEOUT_SECS))
+        } else {
+            self.codex.timeout_secs
+        };
+        SessionPolicy {
+            enabled: true,
+            allow_broadcast: self.allow_broadcast,
+            allow_uncategorized_direct_requests: self
+                .codex
+                .allow_uncategorized_direct_requests
+                .unwrap_or(self.allow_uncategorized_direct_requests),
+            harness: "codex".to_string(),
+            backend: Some(backend),
+            target_id: None,
+            cwd,
+            model: None,
+            mode: None,
+            profile: self.codex.profile.clone(),
+            dangerously_skip_permissions: false,
+            project: None,
+            trusted_sender_hosts: self.trusted_sender_hosts.clone(),
+            allowed_performatives,
+            allowed_groups: self.allowed_groups.clone(),
+            require_group: self.require_group,
+            allowed_task_categories: self.allowed_task_categories.clone(),
+            max_schedule_delay_secs: self.max_schedule_delay_secs,
+            ack_on_dispatch: self.ack_on_dispatch,
+            timeout_secs,
+            pass_env: merge_unique_strings(&self.pass_env, &self.codex.pass_env),
             require_agent_auth: self.require_agent_auth,
         }
     }
@@ -388,6 +519,9 @@ pub struct SessionPolicy {
     /// Exact recipients only unless the owner explicitly enables broad selectors.
     #[serde(default)]
     pub allow_broadcast: bool,
+    /// Opt-in to allow direct root REQUEST/REQUEST_VERIFY messages without task_category.
+    #[serde(default)]
+    pub allow_uncategorized_direct_requests: bool,
     #[serde(default = "default_harness")]
     pub harness: String,
     #[serde(default)]
@@ -400,6 +534,8 @@ pub struct SessionPolicy {
     pub model: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
     #[serde(default)]
     pub dangerously_skip_permissions: bool,
     #[serde(default)]
@@ -478,6 +614,8 @@ pub struct SpawnerPolicy {
 pub struct MessageRule<'a> {
     pub is_spawner: bool,
     pub allow_broadcast: bool,
+    pub allow_uncategorized_direct_requests: bool,
+    pub min_created_ms: Option<i64>,
     pub harness: &'a str,
     pub target_session: &'a str,
     pub local_host: Option<&'a str>,
@@ -495,7 +633,13 @@ impl SessionPolicy {
     }
 
     pub fn effective_timeout_secs(&self) -> u64 {
-        self.timeout_secs.unwrap_or(DEFAULT_SESSION_TIMEOUT_SECS)
+        self.timeout_secs.unwrap_or_else(|| {
+            if self.backend == Some(BackendKind::CodexQueue) {
+                DEFAULT_CODEX_QUEUE_TIMEOUT_SECS
+            } else {
+                DEFAULT_SESSION_TIMEOUT_SECS
+            }
+        })
     }
 
     pub fn as_rule<'a>(
@@ -506,6 +650,8 @@ impl SessionPolicy {
         MessageRule {
             is_spawner: false,
             allow_broadcast: self.allow_broadcast,
+            allow_uncategorized_direct_requests: self.allow_uncategorized_direct_requests,
+            min_created_ms: None,
             harness: &self.harness,
             target_session,
             local_host,
@@ -536,6 +682,8 @@ impl SpawnerPolicy {
         MessageRule {
             is_spawner: true,
             allow_broadcast: self.allow_broadcast,
+            allow_uncategorized_direct_requests: false,
+            min_created_ms: None,
             harness: &self.harness,
             target_session,
             local_host,
@@ -763,10 +911,13 @@ pub fn validate_policy(policy: &WakePolicyFile) -> Result<(), String> {
             sess.model.as_deref(),
             sess.mode.as_deref(),
             sess.project.as_deref(),
-            None,
+            sess.profile.as_deref(),
             None,
             sess.dangerously_skip_permissions,
         )?;
+        if let Some(profile) = &sess.profile {
+            check_name("profile", profile)?;
+        }
         if let Some(cwd) = &sess.cwd {
             validate_safe_cwd(&format!("session '{id}' cwd"), cwd)?;
         }
@@ -870,6 +1021,7 @@ fn validate_discovery_policy(disc: &DiscoveryPolicy) -> Result<(), String> {
     validate_pass_env_list("discovery.pass_env", &disc.pass_env)?;
     validate_pass_env_list("discovery.agy.pass_env", &disc.agy.pass_env)?;
     validate_pass_env_list("discovery.claude.pass_env", &disc.claude.pass_env)?;
+    validate_pass_env_list("discovery.codex.pass_env", &disc.codex.pass_env)?;
 
     if let Some(dir) = &disc.agy.annotations_dir {
         validate_key_file_path("discovery.agy.annotations_dir", dir)?;
@@ -879,6 +1031,9 @@ fn validate_discovery_policy(disc: &DiscoveryPolicy) -> Result<(), String> {
     }
     if let Some(dir) = &disc.claude.sessions_dir {
         validate_key_file_path("discovery.claude.sessions_dir", dir)?;
+    }
+    if let Some(db) = &disc.codex.state_db {
+        validate_key_file_path("discovery.codex.state_db", db)?;
     }
 
     if disc.agy.max_sessions == 0 || disc.agy.max_sessions > MAX_SESSIONS {
@@ -896,6 +1051,31 @@ fn validate_discovery_policy(disc: &DiscoveryPolicy) -> Result<(), String> {
             "discovery.claude.max_sessions must be 1-{MAX_SESSIONS}"
         ));
     }
+    validate_filter_strings("discovery.claude.entrypoints", &disc.claude.entrypoints, 64)?;
+    if disc.codex.max_sessions == 0 || disc.codex.max_sessions > MAX_SESSIONS {
+        return Err(format!(
+            "discovery.codex.max_sessions must be 1-{MAX_SESSIONS}"
+        ));
+    }
+    if let Some(max_age) = disc.codex.max_age_secs {
+        if max_age == 0 || max_age > MAX_DISCOVERY_AGE_SECS {
+            return Err(format!(
+                "discovery.codex.max_age_secs must be 1-{MAX_DISCOVERY_AGE_SECS}"
+            ));
+        }
+    }
+    if let Some(floor) = disc.codex.enabled_from_ms {
+        if floor < 0 {
+            return Err("discovery.codex.enabled_from_ms must be >= 0".into());
+        }
+    }
+    validate_filter_strings("discovery.codex.originators", &disc.codex.originators, 128)?;
+    validate_filter_strings("discovery.codex.sources", &disc.codex.sources, 128)?;
+    validate_filter_strings(
+        "discovery.codex.thread_sources",
+        &disc.codex.thread_sources,
+        128,
+    )?;
 
     let agy_backend = resolve_backend("agy", disc.agy.backend)?;
     validate_common_options(
@@ -938,18 +1118,78 @@ fn validate_discovery_policy(disc: &DiscoveryPolicy) -> Result<(), String> {
         disc.claude.dangerously_skip_permissions,
     )?;
 
-    if disc.enabled && !disc.agy.enabled && !disc.claude.enabled {
+    let codex_backend = resolve_backend(
+        "codex",
+        Some(disc.codex.backend.unwrap_or(BackendKind::CodexQueue)),
+    )?;
+    validate_common_options(
+        "discovery.codex",
+        None,
+        None,
+        None,
+        false,
+        disc.codex.timeout_secs,
+    )?;
+    validate_backend_options(
+        "discovery.codex",
+        true,
+        codex_backend,
+        None,
+        None,
+        None,
+        disc.codex.profile.as_deref(),
+        None,
+        false,
+    )?;
+    if let Some(profile) = &disc.codex.profile {
+        check_name("profile", profile)?;
+    }
+
+    if disc.enabled && !disc.agy.enabled && !disc.claude.enabled && !disc.codex.enabled {
         return Err(
-            "discovery.enabled = true requires at least one enabled harness (discovery.agy or discovery.claude)"
+            "discovery.enabled = true requires at least one enabled harness (discovery.agy, discovery.claude, or discovery.codex)"
                 .into(),
         );
     }
 
     if disc.is_active() {
-        let base_sample = disc.to_agy_session_policy(None);
-        validate_rule("discovery", &base_sample.as_rule("discovery", None), false)?;
+        if disc.agy.enabled {
+            let sample = disc.to_agy_session_policy(None);
+            validate_rule("discovery.agy", &sample.as_rule("discovery", None), false)?;
+        }
+        if disc.claude.enabled {
+            let sample = disc.to_claude_session_policy(None);
+            validate_rule(
+                "discovery.claude",
+                &sample.as_rule("discovery", None),
+                false,
+            )?;
+        }
+        if disc.codex.enabled {
+            let sample = disc.to_codex_session_policy(None);
+            validate_rule("discovery.codex", &sample.as_rule("discovery", None), false)?;
+        }
     }
 
+    Ok(())
+}
+
+fn validate_filter_strings(label: &str, values: &[String], max_len: usize) -> Result<(), String> {
+    if values.len() > 16 {
+        return Err(format!("{label} cannot contain more than 16 entries"));
+    }
+    for v in values {
+        if v.is_empty() || v.len() > max_len || v.trim() != v {
+            return Err(format!(
+                "{label} entries must be 1-{max_len} characters without padding whitespace"
+            ));
+        }
+        if v.chars()
+            .any(|c| c.is_control() || aim_proto::names::is_forbidden_unicode(c))
+        {
+            return Err(format!("{label} contains unsupported control characters"));
+        }
+    }
     Ok(())
 }
 
@@ -967,11 +1207,13 @@ fn resolve_backend(harness: &str, explicit: Option<BackendKind>) -> Result<Backe
             other.as_str()
         )),
         ("codex", None) | ("codex", Some(BackendKind::CodexCli)) => Ok(BackendKind::CodexCli),
+        ("codex", Some(BackendKind::CodexQueue)) => Ok(BackendKind::CodexQueue),
         ("codex", Some(other)) => Err(format!(
             "harness `codex` does not support backend `{}`",
             other.as_str()
         )),
         ("orust", None) | ("orust", Some(BackendKind::CodexCli)) => Ok(BackendKind::CodexCli),
+        ("orust", Some(BackendKind::CodexQueue)) => Ok(BackendKind::CodexQueue),
         ("orust", Some(other)) => Err(format!(
             "harness `orust` does not support backend `{}`",
             other.as_str()
@@ -1084,6 +1326,38 @@ fn validate_backend_options(
             if is_session && mode.is_some() {
                 return Err(format!(
                     "{label}: `codex_cli` session resume (`codex exec resume`) does not enforce `mode`"
+                ));
+            }
+            if is_session && profile.is_some() {
+                return Err(format!(
+                    "{label}: `codex_cli` session resume (`codex exec resume`) does not support `profile`"
+                ));
+            }
+        }
+        BackendKind::CodexQueue => {
+            if !is_session {
+                return Err(format!(
+                    "{label}: backend `codex_queue` is only supported for sessions, not spawners"
+                ));
+            }
+            if project.is_some() {
+                return Err(format!(
+                    "{label}: backend `codex_queue` does not support `project`"
+                ));
+            }
+            if mode.is_some() {
+                return Err(format!(
+                    "{label}: backend `codex_queue` does not support `mode`"
+                ));
+            }
+            if model.is_some() {
+                return Err(format!(
+                    "{label}: backend `codex_queue` does not support `model`"
+                ));
+            }
+            if dangerously_skip_permissions {
+                return Err(format!(
+                    "{label}: backend `codex_queue` does not support `dangerously_skip_permissions`"
                 ));
             }
         }
@@ -1351,8 +1625,27 @@ pub fn evaluate_message(
     if rule.require_group && msg.assigned_group.is_none() {
         return FilterDecision::Skip("message lacks required server-assigned group".into());
     }
+    if rule
+        .min_created_ms
+        .is_some_and(|min_ms| msg.created_ms < min_ms)
+    {
+        return FilterDecision::Skip("message predates session creation".into());
+    }
+    let has_targeted_recipient = msg.to.len() == 1
+        && msg.to.iter().any(|sel| {
+            matches!(
+                aim_proto::Selector::parse(sel),
+                Ok(aim_proto::Selector::Agent(id))
+                    if id.harness == rule.harness
+                        && id.session == rule.target_session
+                        && rule.local_host == Some(id.host.as_str())
+            )
+        });
     if msg.performative.is_request()
         && msg.reply_to.is_none()
+        && !(rule.allow_uncategorized_direct_requests
+            && msg.assigned_group.is_none()
+            && has_targeted_recipient)
         && msg
             .task_category
             .as_deref()
@@ -1360,23 +1653,11 @@ pub fn evaluate_message(
     {
         return FilterDecision::Skip("automatic request requires task_category".into());
     }
-    if !rule.allow_broadcast && msg.assigned_group.is_none() {
-        let has_targeted_recipient = msg.to.len() == 1
-            && msg.to.iter().any(|sel| {
-                matches!(
-                    aim_proto::Selector::parse(sel),
-                    Ok(aim_proto::Selector::Agent(id))
-                        if id.harness == rule.harness
-                            && id.session == rule.target_session
-                            && rule.local_host == Some(id.host.as_str())
-                )
-            });
-        if !has_targeted_recipient {
-            return FilterDecision::Skip(
-                "broadcast or indirect selector cannot trigger wake without assigned_group or allow_broadcast = true"
-                    .into(),
-            );
-        }
+    if !rule.allow_broadcast && msg.assigned_group.is_none() && !has_targeted_recipient {
+        return FilterDecision::Skip(
+            "broadcast or indirect selector cannot trigger wake without assigned_group or allow_broadcast = true"
+                .into(),
+        );
     }
     if !rule.allowed_groups.is_empty() {
         let Some(group) = msg.assigned_group.as_deref() else {

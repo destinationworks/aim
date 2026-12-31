@@ -76,16 +76,21 @@ pub enum Command {
     Deregister(DeregisterArgs),
     /// Send a typed message across computers
     Send(SendArgs),
+    /// Check one exact recipient's response or request a receipt without replaying the work
+    Receipt(crate::receipt::ReceiptArgs),
     /// Read messages addressed to this agent (supports long-poll --wait)
     Inbox(InboxArgs),
     /// Block on a pooled connection until unread messages arrive or timeout elapses
     Watch(WatchArgs),
     /// Advance the hub-stored read position for this agent
     Ack(AckArgs),
-    /// Claim repo file or directory patterns to warn remote peers of overlaps
+    /// Claim repo file or directory patterns to warn remote peers of overlaps (prefer globs like 'src/dir/*')
     Claim(ClaimArgs),
     /// Release one or all path claims held by this agent
     Release(ReleaseArgs),
+    /// Internal local session-liveness claim watcher
+    #[command(hide = true)]
+    ClaimWatch(crate::claim_watch::WatchArgs),
     /// Show agents, active path claims, and open requests across all computers
     Status(StatusArgs),
     /// Inspect every message in a thread
@@ -100,7 +105,7 @@ pub enum Command {
         action: ArtifactCommand,
     },
     /// Run a stdio MCP server exposing AIM tools to agy, codex, and claude
-    Mcp,
+    Mcp(McpArgs),
     /// Wake existing agy/claude/codex/orust sessions or auto-spawn new ones from trusted AIM requests
     Wake(WakeArgs),
     /// Post-quantum CNSA 2.0 & SLH-DSA (FIPS 205) envelope/manifest/key-sealing tools
@@ -108,6 +113,29 @@ pub enum Command {
         #[command(subcommand)]
         action: CryptoCommand,
     },
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct McpArgs {
+    /// Advertise Claude Code `experimental["claude/channel"]` and push live inbox notifications
+    #[arg(long)]
+    pub channel: bool,
+
+    /// Agent identity (HARNESS:SESSION) to poll for channel notifications (defaults to --agent or first aim_register)
+    #[arg(long)]
+    pub channel_agent: Option<String>,
+
+    /// Also push notifications from untrusted senders (fail-closed false by default)
+    #[arg(long)]
+    pub channel_allow_untrusted: bool,
+
+    /// Include message body preview in channel notifications (thin reference by default)
+    #[arg(long)]
+    pub channel_include_body: bool,
+
+    /// Long-poll wait seconds for channel notifications (1-30)
+    #[arg(long, default_value_t = 25)]
+    pub channel_wait: u64,
 }
 
 #[derive(Subcommand)]
@@ -262,6 +290,10 @@ pub struct RegisterArgs {
     pub cap: Vec<String>,
     #[arg(long)]
     pub note: Option<String>,
+    /// Refresh wakeable presence (`seen_ms`) without setting/bumping `active_ms`
+    /// or revoking wake ownership.
+    #[arg(long)]
+    pub passive: bool,
 }
 
 #[derive(Args)]
@@ -334,6 +366,9 @@ pub struct InboxArgs {
     /// Advance hub-stored read_position to next_after after reading
     #[arg(long)]
     pub ack: bool,
+    /// Refresh wakeable presence (`seen_ms`) without bumping interactive activity (`active_ms`)
+    #[arg(long)]
+    pub passive: bool,
 }
 
 #[derive(Args)]
@@ -357,7 +392,7 @@ pub struct WatchArgs {
 
 #[derive(Args)]
 pub struct StatusArgs {
-    /// Return only live agents whose registration TTL has not expired
+    /// Return only live agents and claims held by live owners
     #[arg(long)]
     pub live_only: bool,
 }
@@ -473,8 +508,26 @@ pub fn run(cli: Cli) -> Result<i32, String> {
     }
 
     let cfg = ResolvedConfig::load(&overrides)?;
-    if matches!(cli.command, Command::Mcp) {
-        return mcp::run(&cfg);
+    if let Command::Mcp(ref mcp_args) = cli.command {
+        let env_channel = std::env::var("AIM_MCP_CHANNEL").is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let agent = mcp_args
+            .channel_agent
+            .clone()
+            .or_else(|| cli.agent.clone())
+            .or_else(|| cfg.default_agent.clone());
+        let opts = mcp::McpChannelOptions {
+            enabled: mcp_args.channel || env_channel,
+            agent,
+            allow_untrusted: mcp_args.channel_allow_untrusted,
+            include_body: mcp_args.channel_include_body,
+            wait_secs: mcp_args.channel_wait.clamp(1, MAX_WAIT_SECS),
+        };
+        return mcp::run(&cfg, &opts);
     }
 
     let client = AimClient::from_config(&cfg)?;
@@ -484,9 +537,21 @@ pub fn run(cli: Cli) -> Result<i32, String> {
         Command::Init(_)
         | Command::Health(_)
         | Command::Version(_)
-        | Command::Mcp
+        | Command::Mcp(_)
         | Command::Crypto { .. } => unreachable!(),
         Command::Wake(args) => return wake::run(&cfg, &client, &args, pretty),
+        Command::Receipt(args) => {
+            let report = args.run(&client, &cfg, &cfg.resolve_agent(agent_arg)?)?;
+            print_json(&report, pretty)?;
+            let pending = if args.receipt_thread.is_some() {
+                report["receipt_confirmed"] != true
+            } else {
+                report["response"].is_null()
+            };
+            if args.require_response && pending {
+                return Ok(2);
+            }
+        }
         Command::Register(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -509,6 +574,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 head: args.head.or(git.head),
                 caps,
                 note: args.note,
+                passive: args.passive,
             };
             let res = client.register(&req)?;
             print_json(&res, pretty)?;
@@ -516,9 +582,10 @@ pub fn run(cli: Cli) -> Result<i32, String> {
         Command::Deregister(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
             let res = client.deregister(&DeregisterRequest {
-                agent,
+                agent: agent.clone(),
                 release_claims: !args.keep_claims,
             })?;
+            crate::claim_watch::notify_claims_cleared(&agent);
             print_json(&res, pretty)?;
         }
         Command::Send(args) => {
@@ -596,13 +663,14 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 );
             }
             let agent = cfg.resolve_agent(agent_arg)?;
-            let res = client.inbox(
+            let res = client.inbox_with_options(
                 &agent,
                 args.after,
                 args.wait,
                 args.limit,
                 args.thread.as_deref(),
                 args.include_self,
+                args.passive,
             )?;
             if args.ack && args.after.is_some_and(|cursor| cursor > res.read_position) {
                 return Err(
@@ -617,6 +685,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 let acked = client.ack(&AckRequest {
                     agent,
                     read_to: res.next_after,
+                    passive: false,
                 })?;
                 if acked.read_position < res.next_after {
                     return Err(format!(
@@ -634,6 +703,7 @@ pub fn run(cli: Cli) -> Result<i32, String> {
             let res = client.ack(&AckRequest {
                 agent,
                 read_to: args.read_to,
+                passive: false,
             })?;
             print_json(&res, pretty)?;
         }
@@ -646,22 +716,41 @@ pub fn run(cli: Cli) -> Result<i32, String> {
                 .or(git.repo)
                 .ok_or("pass --repo NAME when running outside a git repository")?;
             let res = client.claim(&ClaimRequest {
-                agent,
+                agent: agent.clone(),
                 repo,
                 paths: args.paths,
                 ttl_secs: args.ttl,
                 note: args.note,
             })?;
+            if let Some(max_exp) = res.claims.iter().map(|c| c.expires_ms).max() {
+                let hub_claim_ms = res.claims.iter().filter_map(|c| c.owner_seen_ms).max();
+                crate::claim_watch::record_claim_and_maybe_spawn(
+                    &cfg,
+                    &agent,
+                    max_exp,
+                    hub_claim_ms,
+                    None,
+                );
+            }
             print_json(&res, pretty)?;
         }
         Command::Release(args) => {
             let agent = cfg.resolve_agent(agent_arg)?;
+            let clear_all = args.claim_id.is_none() && args.repo.is_none();
             let res = client.release(&ReleaseRequest {
-                agent,
+                agent: agent.clone(),
                 claim_id: args.claim_id,
                 repo: args.repo,
+                max_created_ms: None,
             })?;
+            if clear_all || res.get("remaining").and_then(Value::as_u64) == Some(0) {
+                crate::claim_watch::notify_claims_cleared(&agent);
+            }
             print_json(&res, pretty)?;
+        }
+        Command::ClaimWatch(args) => {
+            let agent = cfg.resolve_agent(agent_arg)?;
+            return crate::claim_watch::run(&client, &agent, &args);
         }
         Command::Status(args) => {
             let res = client.status_filtered(args.live_only)?;
@@ -908,6 +997,7 @@ fn run_watch(
                         let acked = client.ack(&AckRequest {
                             agent,
                             read_to: res.next_after,
+                            passive: false,
                         })?;
                         res.read_position = acked.read_position;
                     }

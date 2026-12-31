@@ -118,9 +118,9 @@ fn touch_sender(
 ) -> Result<(), StoreError> {
     tx.execute("DELETE FROM wake_owners WHERE agent=?1", [sender])?;
     tx.execute(
-        "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
-         VALUES(?1, ?2, ?3, ?4, '[]', ?5, 0)
-         ON CONFLICT(id) DO UPDATE SET seen_ms=excluded.seen_ms",
+        "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, active_ms, read_position)
+         VALUES(?1, ?2, ?3, ?4, '[]', ?5, ?5, 0)
+         ON CONFLICT(id) DO UPDATE SET seen_ms=excluded.seen_ms, active_ms=excluded.active_ms",
         params![
             sender,
             sender_id.host,
@@ -862,6 +862,20 @@ impl Store {
         thread: Option<&str>,
         include_self: bool,
     ) -> Result<InboxResponse, StoreError> {
+        self.inbox_with_options(host, agent, after, limit, thread, include_self, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inbox_with_options(
+        &self,
+        host: &str,
+        agent: &str,
+        after: Option<u64>,
+        limit: Option<u32>,
+        thread: Option<&str>,
+        include_self: bool,
+        passive: bool,
+    ) -> Result<InboxResponse, StoreError> {
         let agent_id = AgentId::from_local(host, agent).map_err(StoreError::BadRequest)?;
         if let Some(t) = thread {
             check_name("thread", t).map_err(StoreError::BadRequest)?;
@@ -883,6 +897,7 @@ impl Store {
         let meta = Self::lookup_agent_meta(&tx, &agent_str)?;
         let read_position = meta.read_position;
         let seen_ms = meta.seen_ms;
+        let active_ms = meta.active_ms;
 
         // Read the boundary and recipient-visible messages from the same
         // SQLite snapshot. A send committed after this snapshot is established
@@ -922,7 +937,7 @@ impl Store {
         tx.commit()?;
         drop(db);
 
-        self.refresh_stale_agents(vec![(agent_str, seen_ms)], now)?;
+        self.refresh_stale_agents(vec![(agent_str, seen_ms, active_ms)], now, !passive)?;
 
         Ok(InboxResponse {
             notice: UNTRUSTED_NOTICE.to_string(),
@@ -1018,7 +1033,7 @@ impl Store {
                 .map_err(StoreError::Forbidden)?;
             if !meta_cache.contains_key(&q.id_str) {
                 let meta = Self::lookup_agent_meta(&tx, &q.id_str)?;
-                stale_candidates.push((q.id_str.clone(), meta.seen_ms));
+                stale_candidates.push((q.id_str.clone(), meta.seen_ms, meta.active_ms));
                 meta_cache.insert(q.id_str.clone(), meta);
             }
             let meta = &meta_cache[&q.id_str];
@@ -1051,7 +1066,10 @@ impl Store {
         tx.commit()?;
         drop(db);
 
-        self.refresh_stale_agents(stale_candidates, now)?;
+        // Default multi-inbox polls to passive so un-upgraded wake daemons
+        // cannot falsely extend claim owner activity (`active_ms`).
+        let passive = req.passive.unwrap_or(true);
+        self.refresh_stale_agents(stale_candidates, now, !passive)?;
 
         Ok(MultiInboxResponse {
             notice: UNTRUSTED_NOTICE.to_string(),
@@ -1219,11 +1237,15 @@ impl Store {
         let clamped_read_to = read_to_i64.min(seq_head);
         self.check_agent_quota(&tx, &agent_str)?;
 
+        if !req.passive {
+            tx.execute("DELETE FROM wake_owners WHERE agent=?1", [&agent_str])?;
+        }
         tx.execute(
-            "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
-             VALUES(?1, ?2, ?3, ?4, '[]', ?5, ?6)
+            "INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, active_ms, read_position)
+             VALUES(?1, ?2, ?3, ?4, '[]', ?5, ?7, ?6)
              ON CONFLICT(id) DO UPDATE SET
                seen_ms=excluded.seen_ms,
+               active_ms=COALESCE(excluded.active_ms, agents.active_ms),
                read_position=MAX(agents.read_position, excluded.read_position)",
             params![
                 agent_str,
@@ -1232,6 +1254,7 @@ impl Store {
                 agent_id.session,
                 now,
                 clamped_read_to,
+                (!req.passive).then_some(now),
             ],
         )?;
         let read_position: i64 = tx.query_row(

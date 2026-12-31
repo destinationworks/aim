@@ -3,14 +3,14 @@ use super::*;
 use aim_proto::wire::{
     AckResponse, InboxResponse, MultiInboxResponse, WakePresence, WakePresenceResponse,
 };
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Hub {
     denied: bool,
     source: PathBuf,
     busy_on_poll: bool,
-    polls: Cell<usize>,
-    retired: Cell<usize>,
+    polls: AtomicUsize,
+    retired: AtomicUsize,
 }
 
 fn message(seq: u64) -> Message {
@@ -41,7 +41,7 @@ impl WakeHub for Hub {
         req.validate().unwrap();
         assert_eq!(req.registration.agent, "claude:one");
         if req.retire {
-            self.retired.set(self.retired.get() + 1);
+            self.retired.fetch_add(1, Ordering::Relaxed);
         } else {
             assert!(!req.registration.note.unwrap().contains("confidential"));
             assert!(req.registration.worktree.is_none());
@@ -58,18 +58,26 @@ impl WakeHub for Hub {
         panic!("a supported hub must not use legacy status")
     }
     fn multi(&self, req: MultiInboxRequest) -> Result<Option<MultiInboxResponse>, String> {
-        self.polls.set(self.polls.get() + 1);
+        self.polls.fetch_add(1, Ordering::Relaxed);
         assert_eq!(req.agents.len(), 1);
         if self.busy_on_poll {
             self.write("busy");
         }
+        let mut messages = Vec::new();
+        if req.agents[0].after == Some(0) {
+            let mut query = message(1);
+            query.performative = aim_proto::Performative::Query;
+            query.task_category = None;
+            messages.push(query);
+        }
+        messages.push(message(2));
         Ok(Some(MultiInboxResponse {
             notice: String::new(),
             seq_head: 2,
             inboxes: vec![MultiInboxEntry {
                 agent: "claude:one".into(),
                 thread: None,
-                messages: vec![message(2)],
+                messages,
                 seq_head: 2,
                 next_after: 2,
                 read_position: 0,
@@ -159,8 +167,8 @@ fn registration_gates_both_queues_and_busy_after_poll_preserves_cursor() {
         denied: true,
         source: dir.path().join("source.json"),
         busy_on_poll: false,
-        polls: Cell::new(0),
-        retired: Cell::new(0),
+        polls: AtomicUsize::new(0),
+        retired: AtomicUsize::new(0),
     };
     hub.write("idle");
     let program = std::env::current_exe().unwrap();
@@ -172,7 +180,11 @@ fn registration_gates_both_queues_and_busy_after_poll_preserves_cursor() {
     state.defer(id, now_ms() - 100, scheduled).unwrap();
     let result = hub.run(&mut state, &program, true);
     assert_eq!(
-        (result.registered, hub.polls.get(), result.dispatched),
+        (
+            result.registered,
+            hub.polls.load(Ordering::Relaxed),
+            result.dispatched
+        ),
         (0, 0, 0)
     );
     assert_eq!(state.agents[id].deferred.len(), 1);
@@ -191,7 +203,7 @@ fn registration_gates_both_queues_and_busy_after_poll_preserves_cursor() {
     assert_eq!(state.agents[id].cursor, Some(2));
     std::fs::remove_file(&hub.source).unwrap();
     hub.run(&mut state, &program, false);
-    assert_eq!(hub.retired.get(), 1);
+    assert_eq!(hub.retired.load(Ordering::Relaxed), 1);
     assert!(state.agents[id].presence_owner.is_none());
 }
 
@@ -204,8 +216,8 @@ fn post_spawn_error_is_uncertain_and_never_replayed_or_copied() {
         denied: false,
         source: dir.path().join("one.json"),
         busy_on_poll: false,
-        polls: Cell::new(0),
-        retired: Cell::new(0),
+        polls: AtomicUsize::new(0),
+        retired: AtomicUsize::new(0),
     };
     hub.write("idle");
     let program = dir.path().join("mock");
@@ -238,6 +250,38 @@ exit 1
         std::fs::read_to_string(dir.path().join("calls")).unwrap(),
         "side-effect\n"
     );
+}
+
+#[test]
+fn a_policy_skipped_question_stays_unread_after_a_later_success_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub {
+        denied: false,
+        source: dir.path().join("one.json"),
+        busy_on_poll: false,
+        polls: AtomicUsize::new(0),
+        retired: AtomicUsize::new(0),
+    };
+    hub.write("idle");
+    let id = "claude:one";
+    for deferred in [false, true] {
+        let mut state = WakeState::default();
+        state.agent_mut(id).cursor = Some(u64::from(deferred));
+        if deferred {
+            let mut query = message(1);
+            query.performative = aim_proto::Performative::Query;
+            query.task_category = None;
+            state.defer(id, now_ms() - 1, query).unwrap();
+        }
+        let result = hub.run(&mut state, &std::env::current_exe().unwrap(), true);
+        assert_eq!((result.skipped, result.succeeded), (1, 1));
+        let mut saved = WakeState::load_readonly(&dir.path().join("wake-state.json")).unwrap();
+        let inbox = saved.agent_mut(id);
+        assert_eq!(inbox.cursor, Some(2));
+        assert_eq!(safe_ack_watermark(inbox, 2), None, "cannot ACK past QUERY");
+        inbox.acked = Some(1);
+        assert_eq!(safe_ack_watermark(inbox, 2), Some(2));
+    }
 }
 
 #[test]

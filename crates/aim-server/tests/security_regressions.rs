@@ -64,6 +64,7 @@ fn every_agent_creation_path_respects_retained_agent_quota() {
                     AckRequest {
                         agent: "test:two".into(),
                         read_to: 0,
+                        passive: false,
                     },
                 )
                 .map(|_| ()),

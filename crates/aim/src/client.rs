@@ -221,6 +221,20 @@ impl AimClient {
         thread: Option<&str>,
         include_self: bool,
     ) -> Result<InboxResponse, String> {
+        self.inbox_with_options(agent, after, wait_secs, limit, thread, include_self, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inbox_with_options(
+        &self,
+        agent: &str,
+        after: Option<u64>,
+        wait_secs: Option<u64>,
+        limit: Option<u32>,
+        thread: Option<&str>,
+        include_self: bool,
+        passive: bool,
+    ) -> Result<InboxResponse, String> {
         validate_agent(agent)?;
         if let Some(t) = thread {
             check_name("thread", t)?;
@@ -244,6 +258,9 @@ impl AimClient {
             }
             if include_self {
                 qp.append_pair("include_self", "true");
+            }
+            if passive {
+                qp.append_pair("passive", "true");
             }
         }
         let call_timeout = wait_secs
@@ -313,6 +330,30 @@ impl AimClient {
     pub fn release(&self, req: &ReleaseRequest) -> Result<serde_json::Value, String> {
         req.validate()?;
         self.post_json("/v1/release", req)
+    }
+
+    pub fn claim_heartbeat(
+        &self,
+        req: &aim_proto::wire::ClaimHeartbeatRequest,
+    ) -> Result<aim_proto::wire::ClaimHeartbeatResponse, String> {
+        match self.claim_heartbeat_if_supported(req)? {
+            Some(res) => Ok(res),
+            None => Err("AIM hub does not support /v1/claim/heartbeat".into()),
+        }
+    }
+
+    /// Posts `POST /v1/claim/heartbeat`, returning `Ok(None)` when an older hub
+    /// reports `404`, `405`, or `501`.
+    pub fn claim_heartbeat_if_supported(
+        &self,
+        req: &aim_proto::wire::ClaimHeartbeatRequest,
+    ) -> Result<Option<aim_proto::wire::ClaimHeartbeatResponse>, String> {
+        req.validate()?;
+        let resp = self.post_response("/v1/claim/heartbeat", req)?;
+        if matches!(resp.status().as_u16(), 404 | 405 | 501) {
+            return Ok(None);
+        }
+        parse_json_response(resp).map(Some)
     }
 
     pub fn status(&self) -> Result<StatusResponse, String> {

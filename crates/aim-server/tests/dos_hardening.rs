@@ -447,18 +447,21 @@ async fn ack_release_and_read_endpoints_are_rate_limited_per_host() {
         ca.ack(&AckRequest {
             agent: "codex:a1".into(),
             read_to: 0,
+            passive: false,
         })
         .unwrap();
         ca.release(&ReleaseRequest {
             agent: "codex:a1".into(),
             claim_id: Some(999_999),
             repo: None,
+            max_created_ms: None,
         })
         .unwrap();
         let err = ca
             .ack(&AckRequest {
                 agent: "codex:a1".into(),
                 read_to: 0,
+                passive: false,
             })
             .unwrap_err();
         assert!(
@@ -475,6 +478,7 @@ async fn ack_release_and_read_endpoints_are_rate_limited_per_host() {
         cb.ack(&AckRequest {
             agent: "codex:b1".into(),
             read_to: 0,
+            passive: false,
         })
         .unwrap();
     })
@@ -496,6 +500,7 @@ async fn ack_release_and_read_endpoints_are_rate_limited_per_host() {
             }],
             limit: Some(10),
             wait_secs: Some(0),
+            passive: None,
         })
         .unwrap();
         let err = ca.status().unwrap_err();
@@ -680,6 +685,7 @@ fn inbox_multi_rejects_duplicates_and_caps_total_budget_without_skipping_message
                 ],
                 limit: None,
                 wait_secs: None,
+                passive: None,
             },
         )
         .unwrap_err();
@@ -727,6 +733,7 @@ fn inbox_multi_rejects_duplicates_and_caps_total_budget_without_skipping_message
                 agents: queries.clone(),
                 limit: Some(200),
                 wait_secs: None,
+                passive: None,
             },
         )
         .unwrap();
@@ -756,6 +763,7 @@ fn inbox_multi_rejects_duplicates_and_caps_total_budget_without_skipping_message
                 agents: follow_queries,
                 limit: Some(200),
                 wait_secs: None,
+                passive: None,
             },
         )
         .unwrap();
@@ -804,6 +812,7 @@ fn inbox_multi_rejects_duplicates_and_caps_total_budget_without_skipping_message
                 agents: big_queries.clone(),
                 limit: Some(200),
                 wait_secs: None,
+                passive: None,
             },
         )
         .unwrap();
@@ -830,6 +839,7 @@ fn inbox_multi_rejects_duplicates_and_caps_total_budget_without_skipping_message
                 agents: follow_big,
                 limit: Some(200),
                 wait_secs: None,
+                passive: None,
             },
         )
         .unwrap();

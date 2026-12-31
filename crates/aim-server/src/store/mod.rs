@@ -49,12 +49,14 @@ pub struct StoreConfig {
     pub agent_ttl_ms: i64,
     pub default_message_ttl_ms: i64,
     pub default_claim_ttl_ms: i64,
+    pub claim_stale_grace_ms: i64,
     pub default_accept_lease_ms: i64,
     pub max_messages: usize,
     pub max_messages_per_host: usize,
     pub max_agents: usize,
     pub max_agents_per_host: usize,
     pub max_claims_per_host: usize,
+    pub max_claims_per_agent: usize,
     pub max_artifacts_total_bytes: u64,
     pub max_artifacts_bytes_per_host: u64,
     pub agent_retention_ms: i64,
@@ -67,13 +69,15 @@ impl Default for StoreConfig {
         Self {
             agent_ttl_ms: 300_000,
             default_message_ttl_ms: 7 * 24 * 3600 * 1000,
-            default_claim_ttl_ms: 3600 * 1000,
+            default_claim_ttl_ms: 1800 * 1000,
+            claim_stale_grace_ms: 600 * 1000,
             default_accept_lease_ms: 900 * 1000,
             max_messages: 50_000,
             max_messages_per_host: 10_000,
             max_agents: 2_000,
             max_agents_per_host: 256,
             max_claims_per_host: 256,
+            max_claims_per_agent: 64,
             max_artifacts_total_bytes: 512 * 1024 * 1024,
             max_artifacts_bytes_per_host: 128 * 1024 * 1024,
             agent_retention_ms: 30 * 24 * 3600 * 1000,
@@ -191,6 +195,8 @@ pub struct Store {
     pub(super) artifact_io_lock: Arc<Mutex<()>>,
     pub(super) cfg: StoreConfig,
     pub(super) keyring: Option<crate::auth::KeyRing>,
+    /// Owner silence measured before this time may be the hub's own downtime.
+    pub(super) silence_trusted_from_ms: Arc<std::sync::atomic::AtomicI64>,
 }
 
 pub(super) struct CachedAgentMeta {
@@ -198,6 +204,7 @@ pub(super) struct CachedAgentMeta {
     pub(super) caps: Vec<String>,
     pub(super) read_position: u64,
     pub(super) seen_ms: Option<i64>,
+    pub(super) active_ms: Option<i64>,
 }
 
 pub fn now_ms() -> i64 {
@@ -278,12 +285,11 @@ impl Store {
                 .map_err(|_| StoreError::Internal("db lock poisoned".into()))?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-            // Prune stale agents
+            // Prune stale agents (claims past grace first so offline owners don't leave ghosts).
+            let msgs = tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", [now])?;
+            let claims = self.reap_stale_claims(&tx, now)?;
             let agent_cutoff = now.saturating_sub(self.cfg.agent_retention_ms);
             let _ = tx.execute("DELETE FROM agents WHERE seen_ms <= ?1", [agent_cutoff])?;
-
-            let msgs = tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", [now])?;
-            let claims = tx.execute("DELETE FROM claims WHERE expires_ms <= ?1", [now])?;
 
             let mut expired_shas = Vec::new();
             {

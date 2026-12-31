@@ -10,6 +10,9 @@ const MAX_DEFERRED_PER_AGENT: usize = 256;
 const MAX_TARGET_DEFERRED_BYTES: usize = 256 * 1024;
 const MAX_DEFERRED_BYTES: usize = 2 * 1024 * 1024;
 const RETENTION_MS: i64 = 86_400_000;
+/// A rediscovered Codex thread is scanned from its creation, so its cursor must
+/// outlive every message that could still be delivered again.
+const CODEX_RETENTION_MS: i64 = aim_proto::wire::MAX_EXPIRY_SECS as i64 * 1000;
 const MAX_RETIRED: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,18 @@ pub struct DispatchRecord {
     pub updated_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+impl DispatchRecord {
+    // Keep the v1 state format readable by existing daemons. Only fixed local
+    // tags can appear in delivery reports, never child process diagnostics.
+    pub fn is_queued(&self) -> bool {
+        self.status == DispatchStatus::Delivered && self.detail.as_deref() == Some("queued")
+    }
+
+    pub fn is_simulated(&self) -> bool {
+        self.status == DispatchStatus::Delivered && self.detail.as_deref() == Some("dry-run")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +66,10 @@ pub struct AgentWakeState {
     pub cursor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_seq_head: Option<u64>,
+    /// Highest message left to the interactive reader by the wake filter.
+    /// The scan cursor may pass it. A cumulative ACK must not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_through: Option<u64>,
     #[serde(default)]
     pub records: BTreeMap<u64, DispatchRecord>,
     #[serde(default)]
@@ -171,7 +190,12 @@ impl WakeState {
         }
         retained.sort_unstable();
         for (index, (std::cmp::Reverse(seen), id)) in retained.into_iter().enumerate() {
-            if index >= MAX_RETIRED || now.saturating_sub(seen) >= RETENTION_MS {
+            let retention = if id.starts_with("codex:") {
+                CODEX_RETENTION_MS
+            } else {
+                RETENTION_MS
+            };
+            if index >= MAX_RETIRED || now.saturating_sub(seen) >= retention {
                 self.agents.remove(&id);
                 changed = true;
             }
@@ -230,6 +254,12 @@ fn deferred_size(deliver_at_ms: i64, message: &Message) -> usize {
 }
 
 impl AgentWakeState {
+    pub fn leave_unread(&mut self, seq: u64) {
+        if seq > self.acked.unwrap_or(0) {
+            self.skipped_through = self.skipped_through.max(Some(seq));
+        }
+    }
+
     fn deferred_bytes(&self) -> usize {
         self.deferred
             .iter()
