@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use aim_proto::address::AgentId;
 use aim_proto::wire::{
-    check_sha256, AckRequest, BuildInfo, ClaimRequest, DeregisterRequest, HealthResponse,
-    MultiInboxRequest, MultiInboxResponse, RegisterRequest, ReleaseRequest, SendRequest,
+    check_sha256, AckRequest, BuildInfo, ClaimHeartbeatRequest, ClaimRequest, DeregisterRequest,
+    HealthResponse, MultiInboxRequest, MultiInboxResponse, RegisterRequest, ReleaseRequest,
+    SendRequest,
 };
 use aim_proto::{MAX_ARTIFACT_BR_BYTES, MAX_WAIT_SECS, PROTOCOL};
 use axum::body::{Body, Bytes, HttpBody};
@@ -449,6 +450,7 @@ pub fn build_router(base_path: &str, state: HubState) -> Router {
     let ack_limited = Router::new()
         .route("/v1/ack", post(ack_handler))
         .route("/v1/release", post(release_handler))
+        .route("/v1/claim/heartbeat", post(claim_heartbeat_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             body_read_timeout,
@@ -708,8 +710,10 @@ pub struct InboxQuery {
     pub wait: Option<u64>,
     pub thread: Option<String>,
     pub include_self: Option<bool>,
+    pub passive: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_query(
     store: Store,
     host: String,
@@ -718,9 +722,20 @@ async fn run_query(
     limit: Option<u32>,
     thread: Option<String>,
     include_self: bool,
+    passive: bool,
 ) -> Result<aim_proto::wire::InboxResponse, ApiError> {
-    blocking(move || store.inbox(&host, &agent, after, limit, thread.as_deref(), include_self))
-        .await
+    blocking(move || {
+        store.inbox_with_options(
+            &host,
+            &agent,
+            after,
+            limit,
+            thread.as_deref(),
+            include_self,
+            passive,
+        )
+    })
+    .await
 }
 
 async fn run_multi_query(
@@ -738,6 +753,7 @@ async fn inbox_handler(
 ) -> Result<Json<aim_proto::wire::InboxResponse>, ApiError> {
     let wait_secs = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
     let include_self = q.include_self.unwrap_or(false);
+    let passive = q.passive.unwrap_or(false);
     let (mut broadcast_rx, mut host_rx) = state.notifier.subscribe(&host);
     broadcast_rx.borrow_and_update();
     host_rx.borrow_and_update();
@@ -750,6 +766,7 @@ async fn inbox_handler(
         q.limit,
         q.thread.clone(),
         include_self,
+        passive,
     )
     .await?;
 
@@ -794,6 +811,7 @@ async fn inbox_handler(
             q.limit,
             q.thread.clone(),
             include_self,
+            passive,
         )
         .await?;
         if !latest.messages.is_empty() {
@@ -896,8 +914,20 @@ async fn release_handler(
     Json(req): Json<ReleaseRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store.clone();
-    let released = blocking(move || store.release(&host, req)).await?;
-    Ok(Json(json!({ "released": released })))
+    let (released, remaining) = blocking(move || store.release(&host, req)).await?;
+    Ok(Json(
+        json!({ "released": released, "remaining": remaining }),
+    ))
+}
+
+async fn claim_heartbeat_handler(
+    State(state): State<HubState>,
+    Extension(AuthenticatedHost(host)): Extension<AuthenticatedHost>,
+    Json(req): Json<ClaimHeartbeatRequest>,
+) -> Result<Json<aim_proto::wire::ClaimHeartbeatResponse>, ApiError> {
+    let store = state.store.clone();
+    let res = blocking(move || store.claim_heartbeat(&host, req)).await?;
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]

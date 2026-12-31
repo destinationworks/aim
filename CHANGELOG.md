@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Claim liveness**: The hub separates interactive activity (`active_ms`) from wakeable presence (`seen_ms`), reports `agent_live` and `owner_seen_ms` on claims, and deletes claims of silent owners after `claim_stale_grace_secs`. New `POST /aim/v1/claim/heartbeat`, `max_claims_per_agent`, and `passive` variants of register, inbox and ack.
+- **Local claim watcher**: `aim claim` and MCP `aim_claim` start one detached `aim claim-watch` per local session. It renews claims while the session works and releases them after it ends. Set `AIM_CLAIM_WATCH=0` to turn it off.
+- **`aim receipt`**: Checks one recipient's response to one message, or asks for a receipt without repeating the work. See [docs/DELIVERY.md](docs/DELIVERY.md).
+- **Codex Desktop wake**: `codex_queue` backend and `[discovery.codex]` with thin notifications.
+- **`aim mcp --channel`**: Opt-in Claude Code channel notifications.
+- **Multi-inbox for 256 agents** (`multi_inbox_256`), with parallel 64-agent requests on older hubs.
+
+### Changed
+- The default claim TTL is 30 minutes instead of 60.
+- When agent or claim quotas are full, the hub first frees offline rows of the same host.
+
+### Fixed
+- `aim wake` no longer acknowledges past a message that its policy skipped. `aim wake --status` reports an unreadable state file as an error.
+
 ## 0.2.0
 
 ### Added

@@ -111,6 +111,49 @@ fn ensure_artifact_columns(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_agent_activity_column(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(agents)")
+        .map_err(|e| format!("cannot inspect agent schema: {e}"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("cannot inspect agent schema: {e}"))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()
+        .map_err(|e| format!("cannot read agent schema: {e}"))?;
+    drop(stmt);
+
+    if !columns.contains("active_ms") {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("cannot start agent active_ms migration: {e}"))?;
+        tx.execute("ALTER TABLE agents ADD COLUMN active_ms INTEGER", [])
+            .map_err(|e| format!("cannot add agent active_ms column: {e}"))?;
+        // Backfill interactive rows while leaving wake-owned rows NULL until
+        // an interactive session call or claim heartbeat confirms activity.
+        let has_wake_owners: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_owners')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("cannot inspect wake_owners table: {e}"))?;
+        if has_wake_owners {
+            tx.execute(
+                "UPDATE agents SET active_ms = seen_ms
+                 WHERE id NOT IN (SELECT agent FROM wake_owners)",
+                [],
+            )
+            .map_err(|e| format!("cannot backfill agent active_ms column: {e}"))?;
+        } else {
+            tx.execute("UPDATE agents SET active_ms = seen_ms", [])
+                .map_err(|e| format!("cannot backfill agent active_ms column: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("cannot commit agent active_ms migration: {e}"))?;
+    }
+    Ok(())
+}
+
 fn ensure_assignment_columns(conn: &Connection) -> Result<(), String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(messages)")
@@ -276,6 +319,7 @@ impl Store {
                 caps_json TEXT NOT NULL,
                 note TEXT,
                 seen_ms INTEGER NOT NULL,
+                active_ms INTEGER,
                 read_position INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_agents_host_seen ON agents(host, seen_ms);
@@ -381,6 +425,7 @@ impl Store {
         .map_err(|e| format!("failed initializing schema: {e}"))?;
         ensure_assignment_columns(&conn)?;
         ensure_artifact_columns(&conn)?;
+        ensure_agent_activity_column(&conn)?;
         ensure_recipient_index(&conn)?;
 
         // Import legacy artifact ownership once only. Repeating this on each
@@ -430,6 +475,7 @@ impl Store {
             artifact_io_lock: Arc::new(Mutex::new(())),
             cfg,
             keyring,
+            silence_trusted_from_ms: Arc::default(),
         })
     }
 }
@@ -1266,6 +1312,7 @@ mod schema_tests {
                     }],
                     limit: Some(10),
                     wait_secs: None,
+                    passive: None,
                 },
             )
             .unwrap();
@@ -1293,5 +1340,52 @@ mod schema_tests {
             .unwrap();
         assert!(dereg.removed);
         assert_eq!(dereg.released_claims, 1);
+    }
+
+    #[test]
+    fn migrates_agent_active_ms_and_excludes_wake_owned_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                host TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                session TEXT NOT NULL,
+                caps_json TEXT NOT NULL,
+                seen_ms INTEGER NOT NULL,
+                read_position INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE wake_owners (
+                agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL
+            );
+            INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                VALUES('mac:codex:interactive', 'mac', 'codex', 'interactive', '[]', 1111, 0);
+            INSERT INTO agents(id, host, harness, session, caps_json, seen_ms, read_position)
+                VALUES('mac:agy:wake-only', 'mac', 'agy', 'wake-only', '[]', 2222, 0);
+            INSERT INTO wake_owners(agent, owner)
+                VALUES('mac:agy:wake-only', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');",
+        )
+        .unwrap();
+
+        super::ensure_agent_activity_column(&conn).unwrap();
+        super::ensure_agent_activity_column(&conn).unwrap();
+
+        let interactive_active: Option<i64> = conn
+            .query_row(
+                "SELECT active_ms FROM agents WHERE id='mac:codex:interactive'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let wake_active: Option<i64> = conn
+            .query_row(
+                "SELECT active_ms FROM agents WHERE id='mac:agy:wake-only'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(interactive_active, Some(1111));
+        assert_eq!(wake_active, None);
     }
 }

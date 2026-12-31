@@ -428,6 +428,7 @@ async fn enforced_acl_isolates_status_registration_selectors_threads_and_artifac
                     ],
                     limit: Some(50),
                     wait_secs: None,
+                    passive: None,
                 })
             }
         })
@@ -990,6 +991,7 @@ fn session_acl_applies_before_claim_inbox_ack_and_unsigned_trust() {
                 }],
                 limit: None,
                 wait_secs: None,
+                passive: None,
             }
         ),
         Err(StoreError::Forbidden(_))
@@ -999,7 +1001,8 @@ fn session_acl_applies_before_claim_inbox_ack_and_unsigned_trust() {
             "shared",
             AckRequest {
                 agent: denied.into(),
-                read_to: 1
+                read_to: 1,
+                passive: false
             }
         ),
         Err(StoreError::Forbidden(_))
@@ -1077,6 +1080,7 @@ fn wake_presence_respects_interactive_takeover_and_exclusive_ownership() {
                 repo: Some("example".into()),
                 head: Some("abcdef".into()),
                 worktree: Some("tree".into()),
+                passive: false,
             },
         )
         .unwrap();
@@ -1144,6 +1148,7 @@ fn escaped_inbox_responses_fit_wire_budget_and_resume_without_gaps() {
             .collect(),
         limit: Some(200),
         wait_secs: None,
+        passive: None,
     };
     let mut seen = [0, 0];
     for _ in 0..4 {
@@ -1183,6 +1188,7 @@ async fn non_group_request_rejects_unaddressed_agent_controls() {
                 worktree: None,
                 caps,
                 note: None,
+                passive: false,
             })
         })
         .await
@@ -1454,6 +1460,7 @@ async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
                 worktree: Some("/home/dst/secret-wt".into()),
                 caps: vec!["custom-cap".into()],
                 note: None,
+                passive: false,
             })
         }
     })
@@ -1521,6 +1528,7 @@ async fn enforced_cluster_wildcards_allow_fleet_and_block_outsiders() {
                 worktree: None,
                 caps: vec![],
                 note: None,
+                passive: false,
             })
         }
     })

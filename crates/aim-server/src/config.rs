@@ -180,6 +180,8 @@ pub struct ServerConfig {
     pub default_message_ttl_secs: u64,
     #[serde(default = "default_claim_ttl")]
     pub default_claim_ttl_secs: u64,
+    #[serde(default = "default_claim_stale_grace")]
+    pub claim_stale_grace_secs: u64,
     #[serde(default = "default_accept_lease")]
     pub default_accept_lease_secs: u64,
     #[serde(default = "default_max_messages")]
@@ -192,6 +194,8 @@ pub struct ServerConfig {
     pub max_agents_per_host: usize,
     #[serde(default = "default_max_claims_per_host")]
     pub max_claims_per_host: usize,
+    #[serde(default = "default_max_claims_per_agent")]
+    pub max_claims_per_agent: usize,
     #[serde(default = "default_max_artifacts_total_bytes")]
     pub max_artifacts_total_bytes: u64,
     #[serde(default = "default_max_artifacts_bytes_per_host")]
@@ -237,7 +241,10 @@ fn default_message_ttl() -> u64 {
     7 * 24 * 3600
 }
 fn default_claim_ttl() -> u64 {
-    3600
+    1800
+}
+fn default_claim_stale_grace() -> u64 {
+    600
 }
 fn default_accept_lease() -> u64 {
     900
@@ -256,6 +263,9 @@ fn default_max_agents_per_host() -> usize {
 }
 fn default_max_claims_per_host() -> usize {
     256
+}
+fn default_max_claims_per_agent() -> usize {
+    64
 }
 fn default_max_artifacts_total_bytes() -> u64 {
     512 * 1024 * 1024
@@ -324,12 +334,14 @@ impl ServerConfig {
             agent_ttl_secs: default_agent_ttl(),
             default_message_ttl_secs: default_message_ttl(),
             default_claim_ttl_secs: default_claim_ttl(),
+            claim_stale_grace_secs: default_claim_stale_grace(),
             default_accept_lease_secs: default_accept_lease(),
             max_messages: default_max_messages(),
             max_messages_per_host: default_max_messages_per_host(),
             max_agents: default_max_agents(),
             max_agents_per_host: default_max_agents_per_host(),
             max_claims_per_host: default_max_claims_per_host(),
+            max_claims_per_agent: default_max_claims_per_agent(),
             max_artifacts_total_bytes: default_max_artifacts_total_bytes(),
             max_artifacts_bytes_per_host: default_max_artifacts_bytes_per_host(),
             max_concurrent_connections: default_max_concurrent_connections(),
@@ -426,12 +438,18 @@ impl ServerConfig {
                 return Err(format!("{name} must be between 1 and {max}"));
             }
         }
+        if self.claim_stale_grace_secs > MAX_CLAIM_TTL_SECS {
+            return Err(format!(
+                "claim_stale_grace_secs must be between 0 and {MAX_CLAIM_TTL_SECS}"
+            ));
+        }
         let positive = [
             ("max_messages", self.max_messages as u64),
             ("max_messages_per_host", self.max_messages_per_host as u64),
             ("max_agents", self.max_agents as u64),
             ("max_agents_per_host", self.max_agents_per_host as u64),
             ("max_claims_per_host", self.max_claims_per_host as u64),
+            ("max_claims_per_agent", self.max_claims_per_agent as u64),
             ("max_artifacts_total_bytes", self.max_artifacts_total_bytes),
             (
                 "max_artifacts_bytes_per_host",
@@ -989,6 +1007,27 @@ posting_permissions = [
         cfg.max_messages_per_host = 10_000;
         cfg.max_artifacts_bytes_per_host = 0;
         assert!(cfg.validate().is_err());
+        cfg.max_artifacts_bytes_per_host = 1024;
+        assert_eq!(cfg.default_claim_ttl_secs, 1800);
+        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.max_claims_per_agent, 64);
+        cfg.claim_stale_grace_secs = 0;
+        cfg.validate().unwrap();
+        cfg.claim_stale_grace_secs = MAX_CLAIM_TTL_SECS + 1;
+        assert!(cfg.validate().is_err());
+        cfg.claim_stale_grace_secs = 600;
+        cfg.max_claims_per_agent = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_server_config_defaults_claim_liveness_and_per_agent_cap() {
+        let raw = "data_dir = \"d\"\ntls_cert = \"c\"\ntls_key = \"k\"\n";
+        let cfg: ServerConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.default_claim_ttl_secs, 1800);
+        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.max_claims_per_agent, 64);
+        cfg.validate().unwrap();
     }
 
     #[test]

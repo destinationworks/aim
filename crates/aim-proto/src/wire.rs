@@ -77,6 +77,10 @@ pub struct BuildInfo {
     pub features: Vec<String>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RegisterRequest {
     /// `HARNESS:SESSION`; the hub adds the host from the key.
@@ -93,6 +97,10 @@ pub struct RegisterRequest {
     pub caps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Refresh wakeable presence (`seen_ms`) without setting/bumping `active_ms`
+    /// or revoking wake ownership.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub passive: bool,
 }
 
 /// A wake process may only retire a row it created, using the same private state token.
@@ -420,6 +428,10 @@ pub struct MultiInboxRequest {
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_secs: Option<u64>,
+    /// When `true` (or omitted on multi-inbox), the poll refreshes wakeable
+    /// presence (`seen_ms`) without bumping interactive activity (`active_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive: Option<bool>,
 }
 
 impl MultiInboxRequest {
@@ -474,6 +486,10 @@ pub struct MultiInboxResponse {
 pub struct AckRequest {
     pub agent: String,
     pub read_to: u64,
+    /// Sent by a wake daemon: move the cursor and refresh `seen_ms` without
+    /// marking the session interactively active or revoking wake ownership.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub passive: bool,
 }
 
 impl AckRequest {
@@ -571,6 +587,12 @@ pub struct ClaimInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub expires_ms: i64,
+    /// Whether the owning agent's presence heartbeat is currently live on the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_live: Option<bool>,
+    /// Last-seen Unix timestamp (ms) of the owning agent, when retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_seen_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -590,6 +612,9 @@ pub struct ReleaseRequest {
     pub claim_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Optional ABA guard: delete only claims created at or before this hub timestamp (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_created_ms: Option<i64>,
 }
 
 impl ReleaseRequest {
@@ -598,8 +623,44 @@ impl ReleaseRequest {
         if let Some(repo) = &self.repo {
             check_name("repo", repo)?;
         }
+        if self.max_created_ms.is_some_and(|ts| ts <= 0) {
+            return Err("max_created_ms must be a positive Unix timestamp in milliseconds".into());
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClaimHeartbeatRequest {
+    pub agent: String,
+    /// Optional sliding TTL floor (seconds from now) applied to active claims
+    /// held by this agent without overwriting metadata or extending beyond the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extend_ttl_secs: Option<u64>,
+}
+
+impl ClaimHeartbeatRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        AgentId::validate_identity(&self.agent)?;
+        if self
+            .extend_ttl_secs
+            .is_some_and(|s| s == 0 || s > MAX_CLAIM_TTL_SECS)
+        {
+            return Err(format!("extend_ttl_secs must be 1-{MAX_CLAIM_TTL_SECS}"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimHeartbeatResponse {
+    pub agent: String,
+    pub active_claims: usize,
+    pub active_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_expires_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expires_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -765,6 +826,34 @@ mod tests {
     }
 
     #[test]
+    fn claim_info_liveness_fields_are_optional_and_wire_compatible() {
+        let legacy: ClaimInfo = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "agent": "host:codex:s1",
+            "repo": "aim",
+            "path": "src/*",
+            "expires_ms": 9999
+        }))
+        .unwrap();
+        assert_eq!(legacy.agent_live, None);
+        assert_eq!(legacy.owner_seen_ms, None);
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("agent_live").is_none());
+        assert!(serialized_legacy.get("owner_seen_ms").is_none());
+
+        let live = ClaimInfo {
+            agent_live: Some(true),
+            owner_seen_ms: Some(1234),
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&live).unwrap();
+        assert_eq!(encoded["agent_live"], true);
+        assert_eq!(encoded["owner_seen_ms"], 1234);
+        let decoded: ClaimInfo = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, live);
+    }
+
+    #[test]
     fn send_validation() {
         assert!(send(Performative::Announce, "pushed 1234abcd")
             .validate()
@@ -802,7 +891,8 @@ mod tests {
         assert!(r.validate().is_err());
         assert!(AckRequest {
             agent: "agy:s1".into(),
-            read_to: u64::MAX
+            read_to: u64::MAX,
+            passive: false
         }
         .validate()
         .is_err());
@@ -905,6 +995,7 @@ mod tests {
             agents: Vec::new(),
             limit: None,
             wait_secs: None,
+            passive: None,
         };
         assert!(empty.validate().is_err());
 
@@ -919,6 +1010,7 @@ mod tests {
                 .collect(),
             limit: None,
             wait_secs: None,
+            passive: None,
         };
         assert!(too_many.validate().is_err());
 
@@ -931,6 +1023,7 @@ mod tests {
             }],
             limit: None,
             wait_secs: None,
+            passive: None,
         };
         assert!(bad_after.validate().is_err());
 
@@ -943,6 +1036,7 @@ mod tests {
             }],
             limit: None,
             wait_secs: None,
+            passive: None,
         };
         assert!(bad_thread.validate().is_err());
 
@@ -963,8 +1057,19 @@ mod tests {
             ],
             limit: Some(50),
             wait_secs: Some(10),
+            passive: Some(true),
         };
         assert!(valid.validate().is_ok());
+
+        let legacy_multi: MultiInboxRequest = serde_json::from_value(serde_json::json!({
+            "agents": [{ "agent": "codex:s1" }]
+        }))
+        .unwrap();
+        assert_eq!(legacy_multi.passive, None);
+        assert!(serde_json::to_value(&legacy_multi)
+            .unwrap()
+            .get("passive")
+            .is_none());
 
         let duplicate = MultiInboxRequest {
             agents: vec![
@@ -983,6 +1088,7 @@ mod tests {
             ],
             limit: None,
             wait_secs: None,
+            passive: None,
         };
         assert!(duplicate.validate().is_err());
 
@@ -1004,7 +1110,103 @@ mod tests {
             ],
             limit: None,
             wait_secs: None,
+            passive: Some(false),
         };
         assert!(distinct.validate().is_ok());
+    }
+
+    #[test]
+    fn claim_heartbeat_validation_and_round_trip() {
+        let valid = ClaimHeartbeatRequest {
+            agent: "codex:s1".into(),
+            extend_ttl_secs: Some(600),
+        };
+        assert!(valid.validate().is_ok());
+
+        assert!(ClaimHeartbeatRequest {
+            agent: "codex:s1".into(),
+            extend_ttl_secs: None,
+        }
+        .validate()
+        .is_ok());
+
+        assert!(ClaimHeartbeatRequest {
+            agent: "codex:s1".into(),
+            extend_ttl_secs: Some(0),
+        }
+        .validate()
+        .is_err());
+
+        assert!(ClaimHeartbeatRequest {
+            agent: "codex:s1".into(),
+            extend_ttl_secs: Some(MAX_CLAIM_TTL_SECS + 1),
+        }
+        .validate()
+        .is_err());
+
+        assert!(ClaimHeartbeatRequest {
+            agent: "invalid".into(),
+            extend_ttl_secs: None,
+        }
+        .validate()
+        .is_err());
+
+        let resp = ClaimHeartbeatResponse {
+            agent: "mac:codex:s1".into(),
+            active_claims: 3,
+            active_ms: 12345,
+            min_expires_ms: Some(99999),
+            max_expires_ms: Some(150000),
+        };
+        let encoded = serde_json::to_value(&resp).unwrap();
+        let decoded: ClaimHeartbeatResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, resp);
+
+        let empty: ClaimHeartbeatResponse = serde_json::from_value(serde_json::json!({
+            "agent": "mac:codex:s1",
+            "active_claims": 0,
+            "active_ms": 12345
+        }))
+        .unwrap();
+        assert_eq!(empty.min_expires_ms, None);
+        assert_eq!(empty.max_expires_ms, None);
+    }
+
+    #[test]
+    fn register_passive_and_release_max_created_ms_round_trip_and_validate() {
+        let reg_default = RegisterRequest {
+            agent: "codex:s1".into(),
+            ..Default::default()
+        };
+        let val = serde_json::to_value(&reg_default).unwrap();
+        assert!(val.get("passive").is_none());
+
+        let reg_passive = RegisterRequest {
+            agent: "codex:s1".into(),
+            passive: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&reg_passive).unwrap();
+        assert_eq!(encoded["passive"], true);
+        let decoded: RegisterRequest = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.passive);
+
+        let rel_ok = ReleaseRequest {
+            agent: "codex:s1".into(),
+            claim_id: None,
+            repo: None,
+            max_created_ms: Some(1_700_000_000_000),
+        };
+        assert!(rel_ok.validate().is_ok());
+
+        for bad in [0, -1] {
+            let rel_bad = ReleaseRequest {
+                agent: "codex:s1".into(),
+                claim_id: None,
+                repo: None,
+                max_created_ms: Some(bad),
+            };
+            assert!(rel_bad.validate().is_err());
+        }
     }
 }

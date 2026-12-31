@@ -20,6 +20,11 @@ use axum_server::Handle;
 use tempfile::TempDir;
 use url::Url;
 
+#[path = "end_to_end/claim_watch.rs"]
+mod claim_watch;
+#[path = "end_to_end/receipt.rs"]
+mod receipt;
+
 struct Harness {
     _dir: TempDir,
     base_url: Url,
@@ -102,6 +107,7 @@ struct WakeControls {
     waiters:
         std::sync::Arc<std::sync::OnceLock<std::sync::Arc<aim_server::handlers::WaiterTracker>>>,
     fail_chunk_zero: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    legacy_multi_inbox_64: std::sync::Arc<std::sync::atomic::AtomicBool>,
     deny_presence: std::sync::Arc<std::sync::atomic::AtomicBool>,
     legacy_code: std::sync::Arc<std::sync::atomic::AtomicU16>,
     presence_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -191,6 +197,11 @@ async fn start_controlled_harness(
                     let legacy = flags.legacy_code.load(Ordering::SeqCst);
                     if legacy != 0 && (presence || req.uri().path().ends_with("/inbox/multi")) {
                         return StatusCode::from_u16(legacy).unwrap().into_response();
+                    }
+                    if req.uri().path().ends_with("/version")
+                        && flags.legacy_multi_inbox_64.load(Ordering::SeqCst)
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
                     }
                     if req.uri().path().ends_with("/inbox/multi")
                         && flags.fail_chunk_zero.load(Ordering::SeqCst)
@@ -1286,6 +1297,7 @@ async fn cross_host_protocol_tls_auth_leases_claims_and_artifacts() {
             c.ack(&AckRequest {
                 agent: "codex:m1".into(),
                 read_to: next,
+                passive: false,
             })
         }
     })
@@ -1472,6 +1484,7 @@ async fn cross_host_protocol_tls_auth_leases_claims_and_artifacts() {
                 agent: "agy:s1".into(),
                 claim_id: None,
                 repo: Some("example-app".into()),
+                max_created_ms: None,
             })
         }
     })
@@ -2061,6 +2074,7 @@ async fn multi_inbox_serves_multiple_agents_and_wakes_immediately() {
                 ],
                 limit: Some(50),
                 wait_secs: Some(15),
+                passive: None,
             })
         }
     });
@@ -3612,6 +3626,7 @@ async fn write_rate_limiter_enforces_per_host_429_without_blocking_reads_or_othe
                 agent: "codex:rl1".into(),
                 claim_id: None,
                 repo: None,
+                max_created_ms: None,
             })
             .is_ok());
 
@@ -5902,6 +5917,9 @@ skip_busy = true
 #[tokio::test]
 async fn wake_multi_inbox_second_chunk_only_and_partial_failure() {
     let controls = WakeControls::default();
+    controls
+        .legacy_multi_inbox_64
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let h = start_controlled_harness(
         vec![],
         |cfg| cfg.writes_per_minute_per_host = 2000,
@@ -5974,7 +5992,7 @@ skip_busy = false
         let state_path = root.join("wake-state.json");
         aim_fs::write_private_atomic(&policy_path, toml_buf.as_bytes(), true).unwrap();
 
-        // Cycle 1: 67 targets (> MAX_MULTI_INBOX_AGENTS = 64) bootstrap across 2 multi-inbox chunks.
+        // Cycle 1: 67 targets (> LEGACY_MAX_MULTI_INBOX_AGENTS = 64, <= MAX_MULTI_INBOX_AGENTS = 256) bootstrap across multi-inbox.
         let run1 = wake_command(&aim_bin, root)
             .args(["wake", "--once", "--policy"])
             .arg(&policy_path)
@@ -6807,5 +6825,236 @@ async fn sighup_failed_policy_upgrade_preserves_floor_and_allows_subsequent_pqc_
         rotated,
         "subsequent pqc SIGHUP reload after failed upgrade must succeed; stderr={}",
         std::fs::read_to_string(&stderr_path).unwrap_or_default()
+    );
+}
+
+#[tokio::test]
+async fn claim_heartbeat_passive_inbox_and_claim_watch_end_to_end() {
+    let h = start_harness().await;
+    let mac = h.client_for(&h.mac_key);
+    let sid = "01a2beef-1111-2222-3333-444455556666";
+    let agent = format!("codex:{sid}");
+
+    // Prepare a synthetic Codex session rollout marked active (`task_started`).
+    let codex_home = h._dir.path().join("codex-home");
+    let rollout_dir = codex_home
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("28");
+    std::fs::create_dir_all(&rollout_dir).unwrap();
+    let rollout = rollout_dir.join(format!("rollout-2026-12-28T00-00-00-{sid}.jsonl"));
+    std::fs::write(
+        &rollout,
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+    )
+    .unwrap();
+    let watch_dir = h._dir.path().join("claim-watch-state");
+    let cfg_path = h.isolated_config();
+    let aim_bin = aim_binary();
+
+    // 1. Register + claim + test passive inbox and /v1/claim/heartbeat over TLS.
+    tokio::task::spawn_blocking({
+        let c = mac.clone();
+        let ag = agent.clone();
+        move || {
+            c.register(&RegisterRequest {
+                agent: ag.clone(),
+                repo: Some("aim".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            c.claim(&ClaimRequest {
+                agent: ag.clone(),
+                repo: "aim".into(),
+                paths: vec!["src/watch.rs".into()],
+                ttl_secs: Some(300),
+                note: Some("e2e watch".into()),
+            })
+            .unwrap();
+            c.inbox_with_options(&ag, Some(0), Some(0), Some(10), None, false, true)
+                .unwrap();
+            let hb = c
+                .claim_heartbeat(&aim_proto::wire::ClaimHeartbeatRequest {
+                    agent: ag,
+                    extend_ttl_secs: Some(900),
+                })
+                .unwrap();
+            assert_eq!(hb.active_claims, 1);
+            assert!(hb.min_expires_ms.is_some());
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Run `aim claim-watch --once` while active -> claim remains and TTL is extended.
+    let bin_c = aim_bin.clone();
+    let cfg_c = cfg_path.clone();
+    let ag_c = agent.clone();
+    let ch_c = codex_home.clone();
+    let wd_c = watch_dir.clone();
+    let url_c = h.base_url.to_string();
+    let ca_c = h.ca_cert.clone();
+    let key_c = h.mac_key.clone();
+    tokio::task::spawn_blocking(move || {
+        // Seed state file with AIM_CLAIM_WATCH enabled and verify active run via CLI.
+        let out = Command::new(&bin_c)
+            .env("AIM_CONFIG", &cfg_c)
+            .env("AIM_URL", &url_c)
+            .env("AIM_CA_CERT", &ca_c)
+            .env("AIM_KEY_FILE", &key_c)
+            .env("CODEX_HOME", &ch_c)
+            .env("AIM_CLAIM_WATCH_DIR", &wd_c)
+            .env("AIM_CLAIM_WATCH", "0")
+            .args([
+                "--agent",
+                &ag_c,
+                "claim",
+                "--repo",
+                "aim",
+                "--ttl",
+                "300",
+                "src/watch.rs",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Now write state file using AIM_CLAIM_WATCH=1 indirectly via a normal claim? No,
+        // avoid background detached child in test by seeding state file directly and running --once.
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(ag_c.as_bytes());
+            let mut s = String::new();
+            for b in &d[..16] {
+                use std::fmt::Write;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
+        std::fs::create_dir_all(&wd_c).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        aim_fs::write_private_atomic(
+            &wd_c.join(format!("{digest}.json")),
+            serde_json::json!({
+                "agent": ag_c,
+                "last_claim_ms": now - 5_000,
+                "max_expires_ms": now + 300_000,
+                "stopped": false
+            })
+            .to_string()
+            .as_bytes(),
+            true,
+        )
+        .unwrap();
+
+        let active_run = Command::new(&bin_c)
+            .env("AIM_CONFIG", &cfg_c)
+            .env("AIM_URL", &url_c)
+            .env("AIM_CA_CERT", &ca_c)
+            .env("AIM_KEY_FILE", &key_c)
+            .env("CODEX_HOME", &ch_c)
+            .env("AIM_CLAIM_WATCH_DIR", &wd_c)
+            .args([
+                "--agent",
+                &ag_c,
+                "claim-watch",
+                "--once",
+                "--heartbeat-secs",
+                "1",
+                "--extend-ttl-secs",
+                "1200",
+                "--abort-grace-secs",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            active_run.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&active_run.stderr)
+        );
+    })
+    .await
+    .unwrap();
+
+    let after_active = tokio::task::spawn_blocking({
+        let c = mac.clone();
+        move || c.status_filtered(true)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_active.claims.len(), 1);
+    assert_eq!(after_active.claims[0].agent_live, Some(true));
+    let expected_min = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 1_100_000;
+    assert!(
+        after_active.claims[0].expires_ms >= expected_min,
+        "expected active claim-watch heartbeat to extend TTL, got {}",
+        after_active.claims[0].expires_ms
+    );
+
+    // 3. Transition rollout to `turn_aborted` and run `aim claim-watch --once --abort-grace-secs 0`
+    // -> claim must be released automatically.
+    std::fs::write(
+        &rollout,
+        [
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"item_completed"}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let url_abort = h.base_url.to_string();
+    let ca_abort = h.ca_cert.clone();
+    let key_abort = h.mac_key.clone();
+    tokio::task::spawn_blocking(move || {
+        let abort_run = Command::new(&aim_bin)
+            .env("AIM_CONFIG", &cfg_path)
+            .env("AIM_URL", &url_abort)
+            .env("AIM_CA_CERT", &ca_abort)
+            .env("AIM_KEY_FILE", &key_abort)
+            .env("CODEX_HOME", &codex_home)
+            .env("AIM_CLAIM_WATCH_DIR", &watch_dir)
+            .args([
+                "--agent",
+                &agent,
+                "claim-watch",
+                "--once",
+                "--abort-grace-secs",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            abort_run.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&abort_run.stderr)
+        );
+    })
+    .await
+    .unwrap();
+
+    let after_abort = tokio::task::spawn_blocking(move || mac.status_filtered(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        after_abort.claims.is_empty(),
+        "expected claim-watch to release aborted session claim, got {:?}",
+        after_abort.claims
     );
 }

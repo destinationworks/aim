@@ -75,6 +75,13 @@ enum Source {
         origin: AgyOrigin,
         checked: Instant,
     },
+    Codex {
+        db: PathBuf,
+        #[allow(dead_code)]
+        id: String,
+        #[allow(dead_code)]
+        created_at_ms: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +96,7 @@ pub struct DiscoveredSession {
     pub policy: SessionPolicy,
     pub classification: Classification,
     pub directory_id: Option<(u64, u64)>,
+    pub created_at_ms: Option<i64>,
     source: Source,
 }
 
@@ -131,6 +139,10 @@ impl DiscoveredSession {
                         .as_ref()
                         == Some(&origin.annotation)
             }
+            Source::Codex { db, .. } => {
+                // `codex queue --resume` safely queues onto busy threads.
+                std::fs::symlink_metadata(db).is_ok_and(|m| m.is_file())
+            }
         }
     }
 }
@@ -172,6 +184,7 @@ struct ClaudeSessionFile {
     session_id: Option<String>,
     cwd: Option<String>,
     kind: Option<String>,
+    entrypoint: Option<String>,
     status: Option<String>,
     name: Option<String>,
     #[serde(rename = "updatedAt")]
@@ -192,6 +205,9 @@ pub fn discover_all(
     if policy.claude.enabled {
         out.extend(claude(policy, reserved, deadline));
     }
+    if policy.codex.enabled {
+        out.extend(codex(policy, reserved, deadline));
+    }
     if policy.agy.enabled {
         out.extend(agy(policy, mode, reserved, cache, deadline));
     }
@@ -200,6 +216,10 @@ pub fn discover_all(
 
 pub fn discover_claude_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSession> {
     claude(policy, &BTreeSet::new(), Instant::now() + SCAN_TIME)
+}
+
+pub fn discover_codex_sessions(policy: &DiscoveryPolicy) -> Vec<DiscoveredSession> {
+    codex(policy, &BTreeSet::new(), Instant::now() + SCAN_TIME)
 }
 
 fn claude(
@@ -245,6 +265,17 @@ fn claude(
             continue;
         };
         if parsed.kind.as_deref() != Some("interactive") {
+            continue;
+        }
+        if !policy.claude.entrypoints.is_empty()
+            && !parsed.entrypoint.as_deref().is_some_and(|ep| {
+                policy
+                    .claude
+                    .entrypoints
+                    .iter()
+                    .any(|allowed| allowed == ep)
+            })
+        {
             continue;
         }
         let Some(sid) = parsed.session_id.as_deref().filter(|s| !s.is_empty()) else {
@@ -296,6 +327,7 @@ fn claude(
                 source: Source::Claude { path, pid },
                 classification: Classification::VerifiedRoot,
                 directory_id: Some(identity),
+                created_at_ms: None,
             },
         ));
         rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
@@ -567,6 +599,7 @@ fn agy(
             cwd,
             classification,
             directory_id,
+            created_at_ms: None,
             source: Source::Agy {
                 db: item.db,
                 annotation: item.annotation,
@@ -820,6 +853,164 @@ fn home_dir() -> Option<PathBuf> {
 
 fn default_claude_sessions_dir() -> Option<PathBuf> {
     Some(home_dir()?.join(".claude").join("sessions"))
+}
+
+fn default_codex_state_db() -> Option<PathBuf> {
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(codex_home).join("state_5.sqlite"));
+    }
+    Some(home_dir()?.join(".codex").join("state_5.sqlite"))
+}
+
+fn codex(
+    policy: &DiscoveryPolicy,
+    reserved: &BTreeSet<String>,
+    deadline: Instant,
+) -> Vec<DiscoveredSession> {
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::{params_from_iter, Connection, OpenFlags};
+
+    let Some(db_path) = policy
+        .codex
+        .state_db
+        .clone()
+        .or_else(default_codex_state_db)
+    else {
+        return Vec::new();
+    };
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(_pin) = aim_fs::open_local_dir(parent) else {
+        return Vec::new();
+    };
+    if aim_fs::verify_dir_not_writable_by_others(parent).is_err() {
+        return Vec::new();
+    }
+    if !std::fs::symlink_metadata(&db_path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    if conn.execute_batch("PRAGMA query_only = ON;").is_err() {
+        return Vec::new();
+    }
+
+    let mut sql = String::from(
+        "SELECT id, cwd, title, \
+         COALESCE(created_at_ms, created_at * 1000) AS created_ms, \
+         COALESCE(updated_at_ms, updated_at * 1000) AS updated_ms \
+         FROM threads WHERE archived = 0",
+    );
+    let mut params: Vec<SqlValue> = Vec::new();
+
+    if let Some(floor) = policy.codex.enabled_from_ms {
+        sql.push_str(" AND COALESCE(created_at_ms, created_at * 1000) >= ?");
+        params.push(SqlValue::Integer(floor));
+    }
+    if let Some(max_age_secs) = policy.codex.max_age_secs {
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        let cutoff = now_ms.saturating_sub((max_age_secs as i64).saturating_mul(1000));
+        sql.push_str(" AND COALESCE(updated_at_ms, updated_at * 1000) >= ?");
+        params.push(SqlValue::Integer(cutoff));
+    }
+    for (col, values) in [
+        ("originator", &policy.codex.originators),
+        ("source", &policy.codex.sources),
+        ("thread_source", &policy.codex.thread_sources),
+    ] {
+        if !values.is_empty() {
+            let placeholders = std::iter::repeat_n("?", values.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&format!(" AND {col} IN ({placeholders})"));
+            for v in values {
+                params.push(SqlValue::Text(v.clone()));
+            }
+        }
+    }
+    let fetch_limit = policy
+        .codex
+        .max_sessions
+        .saturating_mul(2)
+        .clamp(policy.codex.max_sessions, 512) as i64;
+    sql.push_str(" ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC, id DESC LIMIT ?");
+    params.push(SqlValue::Integer(fetch_limit));
+
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let floor = policy.codex.enabled_from_ms.unwrap_or(0);
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        if super::shutdown_requested() || Instant::now() >= deadline {
+            break;
+        }
+        let (id, cwd_opt, title_opt, created_ms) = row;
+        if check_name("session ID", &id).is_err() {
+            continue;
+        }
+        let agent_id = format!("codex:{id}");
+        if reserved.contains(&agent_id) || AgentId::validate_identity(&agent_id).is_err() {
+            continue;
+        }
+        let cwd = cwd_opt.as_deref().and_then(validate_existing_safe_dir);
+        let directory_id = cwd
+            .as_deref()
+            .and_then(|p| aim_fs::open_local_dir(p).and_then(|d| d.identity()).ok());
+        let min_created_ms = created_ms.max(floor);
+        let note = note(
+            "codex",
+            title_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
+            policy.share_titles,
+        );
+        let session_policy = policy.to_codex_session_policy(cwd.clone());
+        out.push(DiscoveredSession {
+            id: id.clone(),
+            agent_id,
+            harness: "codex".to_string(),
+            cwd,
+            note,
+            busy: false,
+            skip_busy: false,
+            policy: session_policy,
+            classification: Classification::VerifiedRoot,
+            directory_id,
+            created_at_ms: Some(min_created_ms),
+            source: Source::Codex {
+                db: db_path.clone(),
+                id,
+                created_at_ms: min_created_ms,
+            },
+        });
+        if out.len() >= policy.codex.max_sessions {
+            break;
+        }
+    }
+    out
 }
 
 fn default_agy_conversations_dir() -> Option<PathBuf> {
@@ -1857,5 +2048,243 @@ esac
             },
         };
         assert!(cache_fresh(&still_fresh_root));
+    }
+
+    #[test]
+    fn claude_discovery_filters_entrypoints_when_configured() {
+        let dir = TempDir::new().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            sessions_dir.join("desktop.json"),
+            serde_json::json!({
+                "pid": pid,
+                "sessionId": "11111111-1111-1111-1111-111111111111",
+                "cwd": work_dir,
+                "kind": "interactive",
+                "entrypoint": "claude-desktop",
+                "status": "idle",
+                "updatedAt": 2000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sessions_dir.join("cli.json"),
+            serde_json::json!({
+                "pid": pid,
+                "sessionId": "22222222-2222-2222-2222-222222222222",
+                "cwd": work_dir,
+                "kind": "interactive",
+                "entrypoint": "cli",
+                "status": "idle",
+                "updatedAt": 1000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut policy = DiscoveryPolicy {
+            enabled: true,
+            trusted_sender_hosts: vec!["mac".into()],
+            allowed_performatives: vec![AllowedPerformative::Request],
+            claude: ClaudeDiscoveryPolicy {
+                enabled: true,
+                sessions_dir: Some(sessions_dir),
+                ..ClaudeDiscoveryPolicy::default()
+            },
+            ..DiscoveryPolicy::default()
+        };
+        assert_eq!(discover_claude_sessions(&policy).len(), 2);
+        policy.claude.entrypoints = vec!["cli".into()];
+        let filtered = discover_claude_sessions(&policy);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "22222222-2222-2222-2222-222222222222");
+    }
+
+    #[test]
+    fn codex_discovery_filters_sqlite_schema_missing_cwd_and_symlinks() {
+        use crate::wake::config::CodexDiscoveryPolicy;
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state_5.sqlite");
+        let work_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let floor_ms = now_ms - 60_000;
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER,
+                updated_at_ms INTEGER,
+                thread_source TEXT,
+                originator TEXT
+            );",
+        )
+        .unwrap();
+        let insert = |id: &str,
+                      cwd: &str,
+                      title: &str,
+                      created_ms: i64,
+                      updated_ms: i64,
+                      archived: i64,
+                      originator: &str,
+                      source: &str,
+                      thread_source: &str| {
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, archived, created_at_ms, updated_at_ms, thread_source, originator)
+                 VALUES (?1, '', ?2, ?3, ?4, 'openai', ?5, ?6, '', '', ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    id,
+                    created_ms / 1000,
+                    updated_ms / 1000,
+                    source,
+                    cwd,
+                    title,
+                    archived,
+                    created_ms,
+                    updated_ms,
+                    thread_source,
+                    originator
+                ],
+            )
+            .unwrap();
+        };
+        let valid_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let missing_cwd_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let reserved_id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        insert(
+            valid_id,
+            work_dir.to_str().unwrap(),
+            "Secret Thread Title",
+            now_ms - 10_000,
+            now_ms - 1_000,
+            0,
+            "Codex Desktop",
+            "vscode",
+            "user",
+        );
+        insert(
+            missing_cwd_id,
+            dir.path().join("deleted-dir").to_str().unwrap(),
+            "Missing CWD",
+            now_ms - 20_000,
+            now_ms - 2_000,
+            0,
+            "Codex Desktop",
+            "vscode",
+            "agent_created_thread",
+        );
+        insert(
+            reserved_id,
+            work_dir.to_str().unwrap(),
+            "Reserved",
+            now_ms - 5_000,
+            now_ms - 500,
+            0,
+            "Codex Desktop",
+            "vscode",
+            "user",
+        );
+        // Archived, pre-floor, wrong originator, and invalid name must all be skipped.
+        insert(
+            "dddddddd-dddd-dddd-dddd-dddddddddddd",
+            work_dir.to_str().unwrap(),
+            "Archived",
+            now_ms - 5_000,
+            now_ms - 500,
+            1,
+            "Codex Desktop",
+            "vscode",
+            "user",
+        );
+        insert(
+            "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            work_dir.to_str().unwrap(),
+            "Old",
+            floor_ms - 10_000,
+            now_ms - 500,
+            0,
+            "Codex Desktop",
+            "vscode",
+            "user",
+        );
+        insert(
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            work_dir.to_str().unwrap(),
+            "CLI",
+            now_ms - 5_000,
+            now_ms - 500,
+            0,
+            "codex-cli",
+            "cli",
+            "user",
+        );
+        insert(
+            "bad id with spaces",
+            work_dir.to_str().unwrap(),
+            "BadID",
+            now_ms - 5_000,
+            now_ms - 500,
+            0,
+            "Codex Desktop",
+            "vscode",
+            "user",
+        );
+        drop(conn);
+
+        let mut policy = DiscoveryPolicy {
+            enabled: true,
+            trusted_sender_hosts: vec!["mac".into()],
+            allowed_performatives: vec![AllowedPerformative::Request],
+            codex: CodexDiscoveryPolicy {
+                enabled: true,
+                state_db: Some(db_path.clone()),
+                enabled_from_ms: Some(floor_ms),
+                max_age_secs: Some(3600),
+                ..CodexDiscoveryPolicy::default()
+            },
+            ..DiscoveryPolicy::default()
+        };
+        let reserved = BTreeSet::from([format!("codex:{reserved_id}")]);
+        let found = codex(&policy, &reserved, Instant::now() + Duration::from_secs(5));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].agent_id, format!("codex:{valid_id}"));
+        assert_eq!(found[0].cwd.as_deref(), Some(work_dir.as_path()));
+        assert!(!found[0].note.contains("Secret Thread Title"));
+        assert!(!found[0].busy && !found[0].skip_busy);
+        assert!(found[0].dispatchable());
+        assert_eq!(found[0].created_at_ms, Some(now_ms - 10_000));
+        assert_eq!(found[1].agent_id, format!("codex:{missing_cwd_id}"));
+        assert_eq!(found[1].cwd, None);
+        assert!(found[1].dispatchable());
+
+        policy.share_titles = true;
+        let titled = codex(&policy, &reserved, Instant::now() + Duration::from_secs(5));
+        assert!(titled[0].note.contains("Secret Thread Title"));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.sqlite");
+            std::os::unix::fs::symlink(&db_path, &link_path).unwrap();
+            policy.codex.state_db = Some(link_path);
+            assert!(discover_codex_sessions(&policy).is_empty());
+        }
     }
 }

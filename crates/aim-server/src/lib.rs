@@ -190,12 +190,14 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
         agent_ttl_ms: (cfg.agent_ttl_secs as i64) * 1000,
         default_message_ttl_ms: (cfg.default_message_ttl_secs as i64) * 1000,
         default_claim_ttl_ms: (cfg.default_claim_ttl_secs as i64) * 1000,
+        claim_stale_grace_ms: (cfg.claim_stale_grace_secs as i64) * 1000,
         default_accept_lease_ms: (cfg.default_accept_lease_secs as i64) * 1000,
         max_messages: cfg.max_messages,
         max_messages_per_host: cfg.max_messages_per_host,
         max_agents: cfg.max_agents,
         max_agents_per_host: cfg.max_agents_per_host,
         max_claims_per_host: cfg.max_claims_per_host,
+        max_claims_per_agent: cfg.max_claims_per_agent,
         max_artifacts_total_bytes: cfg.max_artifacts_total_bytes,
         max_artifacts_bytes_per_host: cfg.max_artifacts_bytes_per_host,
         agent_retention_ms: (cfg.agent_retention_secs as i64) * 1000,
@@ -204,6 +206,7 @@ pub fn build_hub_state(cfg: &ServerConfig) -> Result<HubState, String> {
     };
     let keyring = KeyRing::from_config_with_policy(&cfg.keys, &cfg.groups, cfg.crypto_policy)?;
     let store = Store::open_with_keyring(&cfg.data_dir, store_cfg, keyring.clone())?;
+    store.distrust_owner_silence_before_start();
     let limiter = AuthRateLimiter::new(cfg.auth_failures_per_minute);
     let trusted_proxies = TrustedProxies::from_strings(&cfg.trusted_proxies)?;
     let auth = AuthState {
