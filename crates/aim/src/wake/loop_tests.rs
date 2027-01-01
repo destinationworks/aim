@@ -253,7 +253,7 @@ exit 1
 }
 
 #[test]
-fn a_policy_skipped_question_stays_unread_after_a_later_success_and_restart() {
+fn skipped_question_and_simulated_dispatch_stay_unread_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub {
         denied: false,
@@ -279,8 +279,14 @@ fn a_policy_skipped_question_stays_unread_after_a_later_success_and_restart() {
         let inbox = saved.agent_mut(id);
         assert_eq!(inbox.cursor, Some(2));
         assert_eq!(safe_ack_watermark(inbox, 2), None, "cannot ACK past QUERY");
+        assert!(inbox.records[&2].is_simulated());
         inbox.acked = Some(1);
-        assert_eq!(safe_ack_watermark(inbox, 2), Some(2));
+        assert_eq!(safe_ack_watermark(inbox, 2), None, "dry run cannot ACK");
+        inbox.cursor = Some(3);
+        inbox.finish_record(3, "real", DispatchStatus::Delivered, now_ms(), None);
+        assert_eq!(safe_ack_watermark(inbox, 3), None);
+        inbox.acked = Some(2);
+        assert_eq!(safe_ack_watermark(inbox, 3), Some(3));
     }
 }
 
