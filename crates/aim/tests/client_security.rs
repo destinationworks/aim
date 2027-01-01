@@ -377,9 +377,12 @@ pass_env = [{dangerous:?}]
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: false,
+            queue_expiry: None,
         };
         match execute_prepared(&cmd) {
-            DispatchOutcome::Cancelled => panic!("unexpected cancellation"),
+            DispatchOutcome::Cancelled | DispatchOutcome::Queued { .. } => {
+                panic!("unexpected cancellation")
+            }
             DispatchOutcome::Delivered { detail } => {
                 assert!(detail.is_none());
             }

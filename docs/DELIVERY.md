@@ -11,7 +11,7 @@ The default operation reads visible thread pages and local dispatch metadata. It
 | Field | Evidence |
 | --- | --- |
 | `listed_live` | The hub currently lists the agent. A heartbeat alone gives no assurance that the session is reading messages. |
-| `wake_dispatch` | Local wake record matching the recipient, sequence and message ID. `delivered` means the backend accepted the notification. New records distinguish `queued` (resume may have failed) and `simulated` (dry run). Older daemons also recorded successful queue commands as `delivered`. A missing, remote or pruned record yields `null`. Use `--state PATH` for a custom local state file. |
+| `wake_dispatch` | Local wake record matching the recipient, sequence and message ID. `delivered` means the backend accepted the notification. New records distinguish `queued`, `queued_resume_warning` and `simulated` (dry run). Older daemons also recorded successful queue commands as `delivered`. A missing, remote or pruned record yields `null`. Use `--state PATH` for a custom local state file. |
 | `response` | Latest visible `REPLY`, `ACCEPT`, `PROGRESS`, `REJECT` or `RESULT` from that agent on this thread with the exact parent sequence and the original sender among its recipients. Check the type before inferring an outcome. |
 | `receipt_confirmed` | The recipient explicitly acknowledged the requested sequence in the separate receipt thread supplied with `--receipt-thread`. |
 
@@ -46,6 +46,14 @@ Receipt matching checks the hub's agent IDs. The client applies configured agent
 
 Use `aim wake --status` to check current discovery coverage. Per target, `cursor` is the scan position, `acked` is the last observed hub acknowledgment, `pending_ack` is a delivery awaiting acknowledgment and `skipped_through` is the highest skipped sequence still ahead of `acked`. The command reports an error if the state file cannot be safely read.
 
-Use `--status` for passive inspection. A wake dry run advances the local scan cursor, so use an isolated state file and synthetic targets for simulations. With `ack_on_dispatch` enabled, backend acceptance can advance the hub cursor even when a queued session has yet to respond. Leave that option off for an inbox that needs explicit interactive acknowledgment.
+Use `--status` for passive inspection. A wake dry run advances the local scan cursor, so use an isolated state file and synthetic targets for simulations. The `codex_queue` backend always leaves acknowledgment to the inbox owner. For other backends leave `ack_on_dispatch` off when interactive acknowledgment is required.
+
+## Recovering a queued notification
+
+A successful queue command increments `queued`. Its exit code cannot establish a successful resume. Any stderr or incomplete diagnostic capture produces `queued_resume_warning` and increments `resume_warnings`. Wake discards the diagnostic contents. Quiet success also leaves resume unconfirmed. Older untagged successes under this backend appear as `legacy_unconfirmed` in status.
+
+Inspect `aim wake --status` on the receiving host. The `queue_evidence` list includes retained entries outside the discovery window. It shows the agent, sequence, enqueue and resume evidence, whether the hub cursor covers the sequence, and the deadline if known. The daemon warns once when an uncovered notification has waited five minutes and again at expiry. Restart preserves the warning state. For v1 compatibility the private state stores successful queue commands under the old delivered category with a queue detail tag. Neither this tag nor cursor coverage confirms processing.
+
+Before expiry the owner can inspect the unread original and its thread, check for an existing response, cancellation or lease, and handle it once under the original permissions. A matching reply or explicit receipt supplies separate evidence. Never rerun the queue command to recover an uncertain launch. Its first copy may still arrive. An expired or inaccessible original cannot be recovered from wake state. Stop without replay or automatic acknowledgment. A new request requires fresh authorization.
 
 A missing target may be archived, inactive, outside the configured discovery window or waiting on verified metadata. Keep the original thread and any pending receipt visible until evidence arrives. Avoid widening trust, impersonating a recipient or advancing another agent's inbox cursor.

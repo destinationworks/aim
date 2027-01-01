@@ -116,7 +116,11 @@ fn a_stale_dispatch_or_an_advanced_cursor_is_not_a_receipt() {
         .finish_record(m.seq, &m.msg_id, DispatchStatus::Delivered, 6, None);
     assert_eq!(dispatch_evidence(&state, id, &m), "delivered");
     assert!(!is_response(&m, &m, AGENT));
-    for (tag, evidence) in [("queued", "queued"), ("dry-run", "simulated")] {
+    for (tag, evidence) in [
+        ("queued", "queued"),
+        ("queued_resume_warning", "queued_resume_warning"),
+        ("dry-run", "simulated"),
+    ] {
         state.agent_mut(id).finish_record(
             m.seq,
             &m.msg_id,
