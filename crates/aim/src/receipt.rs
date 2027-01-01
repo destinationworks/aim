@@ -162,6 +162,9 @@ fn dispatch_evidence(state: &WakeState, id: &str, original: &Message) -> Value {
         .and_then(|agent| agent.records.get(&original.seq))
         .filter(|record| record.seq == original.seq && record.msg_id == original.msg_id);
     match record {
+        Some(r) if r.is_queued() && r.detail.as_deref() == Some("queued_resume_warning") => {
+            json!("queued_resume_warning")
+        }
         Some(r) if r.is_queued() => json!("queued"),
         Some(r) if r.is_simulated() => json!("simulated"),
         Some(r) => json!(r.status),

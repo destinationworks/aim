@@ -78,7 +78,8 @@ ack_on_dispatch = true
         assert_eq!(retry["notice"]["duplicate"], true);
         let dispatched = run();
         assert_eq!(dispatched["skipped"], 1);
-        assert_eq!(dispatched["succeeded"], 1);
+        assert_eq!(dispatched["succeeded"], 0);
+        assert_eq!(dispatched["queued"], 1);
         assert_eq!(run()["dispatched"], 0);
         let mock_log = std::fs::read_to_string(root.join("dispatches.jsonl")).unwrap();
         assert_eq!(mock_log.lines().count(), 1);
@@ -97,8 +98,8 @@ ack_on_dispatch = true
         let blocked = status();
         assert_eq!(blocked["queued"], 1);
         assert_eq!(blocked["delivered"], 0);
-        assert_eq!(blocked["skipped_through"], sent.seq);
-        assert_eq!(blocked["pending_ack"], first["notice"]["seq"]);
+        assert_eq!(blocked["skipped_through"], first["notice"]["seq"]);
+        assert!(blocked["pending_ack"].is_null());
         assert_eq!(blocked["acked"], 0);
         let read = || {
             receiver
@@ -151,8 +152,18 @@ ack_on_dispatch = true
                 passive: false,
             })
             .unwrap();
-        // First cycle observes the owner's ACK, next cycle flushes the pending ACK.
+        // Neither the receipt nor an earlier owner ACK authorizes a queue ACK.
         assert_eq!(run()["dispatched"], 0);
+        assert_eq!(run()["dispatched"], 0);
+        assert_eq!(read().read_position, sent.seq);
+        assert_eq!(status()["skipped_through"], followup.seq);
+        receiver
+            .ack(&AckRequest {
+                agent: "codex:recipient".into(),
+                read_to: followup.seq,
+                passive: false,
+            })
+            .unwrap();
         assert_eq!(run()["dispatched"], 0);
         assert_eq!(read().read_position, followup.seq);
         let resumed = status();

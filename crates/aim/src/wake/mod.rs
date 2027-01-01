@@ -3,6 +3,7 @@ pub mod discover;
 pub mod dispatch;
 mod listener;
 pub(crate) mod process;
+mod queue;
 pub mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,7 +216,7 @@ impl<'a> TargetEntry<'a> {
     fn ack_on_dispatch(&self) -> bool {
         match self {
             Self::Session { policy, .. } | Self::Discovered { policy, .. } => {
-                policy.ack_on_dispatch
+                policy.ack_on_dispatch && policy.resolve_backend() != Ok(BackendKind::CodexQueue)
             }
             Self::Spawner { policy, .. } => policy.ack_on_dispatch,
         }
@@ -264,6 +265,8 @@ pub struct WakeRunSummary {
     pub skipped: usize,
     pub dispatched: usize,
     pub succeeded: usize,
+    pub queued: usize,
+    pub resume_warnings: usize,
     pub failed: usize,
     pub errors: Vec<String>,
 }
@@ -283,6 +286,7 @@ struct TargetStatusView {
     skipped_through: Option<u64>,
     deferred: usize,
     delivered: usize,
+    legacy_unconfirmed: usize,
     queued: usize,
     simulated: usize,
     uncertain: usize,
@@ -298,6 +302,7 @@ struct WakeStatusView {
     enabled: bool,
     policy_error: Option<String>,
     targets: Vec<TargetStatusView>,
+    queue_evidence: Vec<queue::View>,
 }
 
 struct CompletionEvent {
@@ -383,6 +388,7 @@ pub fn run_status(args: &WakeArgs, pretty: bool) -> Result<i32, String> {
         enabled: policy.enabled && policy_error.is_none(),
         policy_error,
         targets,
+        queue_evidence: queue::views(&state, now_ms()),
     };
     print_json(&view, pretty)?;
     Ok(0)
@@ -397,6 +403,7 @@ fn build_status_view(
     st: Option<&state::AgentWakeState>,
 ) -> TargetStatusView {
     let mut delivered = 0usize;
+    let mut legacy_unconfirmed = 0usize;
     let mut queued = 0usize;
     let mut simulated = 0usize;
     let mut uncertain = 0usize;
@@ -407,6 +414,7 @@ fn build_status_view(
             match rec.status {
                 DispatchStatus::Delivered if rec.is_queued() => queued += 1,
                 DispatchStatus::Delivered if rec.is_simulated() => simulated += 1,
+                DispatchStatus::Delivered if backend == "codex_queue" => legacy_unconfirmed += 1,
                 DispatchStatus::Delivered => delivered += 1,
                 DispatchStatus::Uncertain => uncertain += 1,
                 DispatchStatus::Failed => failed += 1,
@@ -427,6 +435,7 @@ fn build_status_view(
         skipped_through: st.and_then(|s| s.skipped_through.filter(|n| *n > s.acked.unwrap_or(0))),
         deferred: st.map_or(0, |s| s.deferred.len()),
         delivered,
+        legacy_unconfirmed,
         queued,
         simulated,
         uncertain,
@@ -789,7 +798,7 @@ fn run_loop_with_state(
             .map(|t| t.agent_id().to_owned())
             .collect();
         registrations.retain(|id, _| active.contains(id));
-        let mut lifecycle_dirty = false;
+        let mut lifecycle_dirty = !args.dry_run && queue::reconcile(state, now_ms());
         summary.discovery_unavailable.clear();
         let mut presence = PresenceBatch {
             supported: summary.wake_presence_supported,
@@ -1395,6 +1404,7 @@ fn try_dispatch_message(
     }
 
     if dry_run {
+        state.agent_mut(&key).leave_unread(seq);
         state.agent_mut(&key).finish_record(
             seq,
             &msg_id,
@@ -1439,6 +1449,11 @@ fn try_dispatch_message(
     state
         .agent_mut(&key)
         .mark_in_flight(seq, &msg_id, current_ms);
+    if prepared.queue_expiry.is_some() {
+        let st = state.agent_mut(&key);
+        st.leave_unread(seq);
+        st.records.get_mut(&seq).unwrap().queue_expiry = prepared.queue_expiry;
+    }
     if let Err(err) = state.save(state_path) {
         if let Some(prev) = prior_record {
             state.agent_mut(&key).records.insert(seq, prev);
@@ -1466,11 +1481,6 @@ fn try_dispatch_message(
 
     let spawner_key = target.is_spawner().then(|| key.clone());
     let ack_on_dispatch = target.ack_on_dispatch();
-    let queue_only = matches!(
-        target,
-        TargetEntry::Session { policy, .. } | TargetEntry::Discovered { policy, .. }
-            if policy.resolve_backend() == Ok(BackendKind::CodexQueue)
-    );
     let job = DispatchJob {
         agent_id: key,
         target_name: target.agent_id().to_string(),
@@ -1492,14 +1502,7 @@ fn try_dispatch_message(
             if shutdown_requested() || source.is_some_and(|d| !d.dispatchable()) {
                 DispatchOutcome::Cancelled
             } else {
-                let mut result = dispatch::execute_checked(&job.command, expected_dir);
-                // A successful queue command can still warn that resume failed.
-                if let DispatchOutcome::Delivered { detail } = &mut result {
-                    if queue_only {
-                        *detail = Some("queued".into());
-                    }
-                }
-                result
+                dispatch::execute_checked(&job.command, expected_dir)
             }
         })
         .unwrap_or_else(|_| DispatchOutcome::Failed {
@@ -1611,23 +1614,52 @@ fn apply_completion(
             }
             summary.dispatched = summary.dispatched.saturating_sub(1);
         }
-        DispatchOutcome::Delivered { detail } => {
-            summary.succeeded += 1;
-            let queued = detail.as_deref() == Some("queued");
-            let action = if queued { "queued" } else { "delivered" };
+        DispatchOutcome::Queued { warning } => {
+            summary.queued += 1;
+            let tag = if warning {
+                "queued_resume_warning"
+            } else {
+                "queued"
+            };
+            if warning {
+                summary.resume_warnings += 1;
+                push_bounded_error(
+                    &mut summary.errors,
+                    format!("{} seq {seq}: {tag}", done.agent_id),
+                );
+            }
             wake_log(
-                "INFO",
-                &format!("{action} seq={} to {}", seq, done.agent_id),
+                if warning { "WARN" } else { "INFO" },
+                &format!(
+                    "{tag} seq={seq} to {}; processing unconfirmed",
+                    done.agent_id
+                ),
             );
-            state.agent_mut(&done.agent_id).finish_record(
+            let st = state.agent_mut(&done.agent_id);
+            st.leave_unread(seq);
+            st.finish_record(
                 seq,
                 &done.message.msg_id,
                 DispatchStatus::Delivered,
                 current_ms,
-                queued.then(|| "queued".into()),
+                Some(tag.into()),
+            );
+        }
+        DispatchOutcome::Delivered { .. } => {
+            summary.succeeded += 1;
+            wake_log(
+                "INFO",
+                &format!("delivered seq={} to {}", seq, done.agent_id),
+            );
+            let st = state.agent_mut(&done.agent_id);
+            st.finish_record(
+                seq,
+                &done.message.msg_id,
+                DispatchStatus::Delivered,
+                current_ms,
+                None,
             );
             if done.ack_on_dispatch {
-                let st = state.agent_mut(&done.agent_id);
                 st.pending_ack = Some(st.pending_ack.unwrap_or(0).max(seq));
             }
         }
@@ -1673,7 +1705,10 @@ fn safe_ack_watermark(st: &state::AgentWakeState, delivered_seq: u64) -> Option<
         .chain(
             st.records
                 .values()
-                .filter(|r| r.status != DispatchStatus::Delivered && r.seq > acked)
+                .filter(|r| {
+                    (r.status != DispatchStatus::Delivered || r.is_queued() || r.is_simulated())
+                        && r.seq > acked
+                })
                 .map(|r| r.seq),
         )
         .min();
@@ -3010,9 +3045,12 @@ require_group = false
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: false,
+            queue_expiry: None,
         };
         match execute_prepared(&prepared) {
-            DispatchOutcome::Cancelled => panic!("unexpected cancellation"),
+            DispatchOutcome::Cancelled | DispatchOutcome::Queued { .. } => {
+                panic!("unexpected outcome")
+            }
             DispatchOutcome::Delivered { detail } => {
                 assert!(detail.is_none());
             }
@@ -3453,6 +3491,7 @@ require_agent_auth=true
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: false,
+            queue_expiry: None,
         };
         assert!(matches!(
             execute_prepared(&prepared),
@@ -3470,6 +3509,7 @@ require_agent_auth=true
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: false,
+            queue_expiry: None,
         };
         assert!(matches!(
             execute_prepared(&ignored_stdin),
@@ -3495,6 +3535,7 @@ require_agent_auth=true
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: false,
+            queue_expiry: None,
         };
         match execute_prepared(&banner_script) {
             DispatchOutcome::Failed {
@@ -3528,6 +3569,7 @@ require_agent_auth=true
             inherit_agentapi_env: false,
             agentapi_conversation_id: None,
             retry_claude_startup: true,
+            queue_expiry: None,
         };
         assert!(matches!(
             execute_prepared(&retry_script),
@@ -3902,7 +3944,7 @@ enabled_from_ms = -1
             }
             fn multi(&self, req: MultiInboxRequest) -> Result<Option<MultiInboxResponse>, String> {
                 self.polls.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(req.agents[0].after, Some(0));
+                assert!(matches!(req.agents[0].after, Some(0 | 3)));
                 let mut old_msg = sample_msg(Performative::Request, "remote:agy:lead", None);
                 old_msg.seq = 1;
                 old_msg.to = vec![format!("local:{}", self.agent)];
@@ -4010,6 +4052,67 @@ state_db = {db_path:?}
         // #1 was already read by the session, #2 predates it.
         let records: Vec<_> = state.agents[&agent].records.keys().copied().collect();
         assert_eq!(records, [3]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("queue-state.json");
+            let calls = dir.path().join("calls");
+            let program = dir.path().join("queue-test");
+            std::fs::write(
+                &program,
+                format!(
+                    r#"#!/bin/sh
+echo accepted >> {calls:?}
+echo 'warning: failed to resume thread: private-canary' >&2
+exit 0
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut policy = policy;
+            policy.codex_bin = Some(program);
+            policy.discovery.ack_on_dispatch = true;
+            let mut args = args;
+            args.dry_run = false;
+            let run = |state: &mut WakeState| {
+                run_loop_with_state(
+                    &cfg,
+                    &hub,
+                    &policy,
+                    &AgentAuthPolicy::default(),
+                    &[],
+                    &path,
+                    state,
+                    &args,
+                    false,
+                )
+                .unwrap()
+            };
+            let mut state = WakeState::default();
+            let first = run(&mut state);
+            assert_eq!(
+                (first.queued, first.resume_warnings, first.succeeded),
+                (1, 1, 0)
+            );
+            assert!(!format!("{first:?}").contains("private-canary"));
+            assert!(!std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("private-canary"));
+            let (mut restored, uncertain) = WakeState::load_for_run(&path, now_ms()).unwrap();
+            assert!(!uncertain);
+            assert_eq!(run(&mut restored).dispatched, 0);
+            let st = &restored.agents[&agent];
+            assert_eq!(st.pending_ack, None);
+            assert_eq!(st.skipped_through, Some(3));
+            assert_eq!(
+                st.records[&3].detail.as_deref(),
+                Some("queued_resume_warning")
+            );
+            assert_eq!(st.records[&3].queue_expiry, Some(t0 + 60_000));
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "accepted\n");
+        }
     }
 
     #[test]

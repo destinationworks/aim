@@ -32,13 +32,26 @@ pub struct DispatchRecord {
     pub updated_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_expiry: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_alert: Option<super::queue::Alert>,
 }
 
 impl DispatchRecord {
     // Keep the v1 state format readable by existing daemons. Only fixed local
     // tags can appear in delivery reports, never child process diagnostics.
     pub fn is_queued(&self) -> bool {
-        self.status == DispatchStatus::Delivered && self.detail.as_deref() == Some("queued")
+        self.status == DispatchStatus::Delivered
+            && matches!(
+                self.detail.as_deref(),
+                Some("queued" | "queued_resume_warning")
+            )
+    }
+
+    fn disposable(&self) -> bool {
+        self.status == DispatchStatus::Delivered
+            && (!self.is_queued() || self.queue_alert == Some(super::queue::Alert::Expired))
     }
 
     pub fn is_simulated(&self) -> bool {
@@ -146,8 +159,7 @@ impl WakeState {
         let mut changed = false;
         for st in self.agents.values_mut() {
             st.records.retain(|seq, r| {
-                let prune =
-                    r.status == DispatchStatus::Delivered && st.cursor.is_some_and(|c| *seq <= c);
+                let prune = r.disposable() && st.cursor.is_some_and(|c| *seq <= c);
                 changed |= prune;
                 !prune
             });
@@ -164,6 +176,16 @@ impl WakeState {
         let mut retained = Vec::new();
         for (id, st) in &mut self.agents {
             let old = st.deferred.len();
+            for item in st.deferred.iter().filter(|d| d.message.expires_ms <= now) {
+                let seq = item.message.seq;
+                if seq > st.acked.unwrap_or(0) {
+                    st.skipped_through = st.skipped_through.max(Some(seq));
+                    super::wake_log(
+                        "WARN",
+                        &format!("expired before scheduled dispatch seq={seq} for {id}; no ACK"),
+                    );
+                }
+            }
             st.deferred.retain(|d| d.message.expires_ms > now);
             changed |= old != st.deferred.len();
             let Some(seen) = st.discovered_ms else {
@@ -173,10 +195,7 @@ impl WakeState {
                 || st.presence_owner.is_some()
                 || st.pending_ack.is_some()
                 || !st.deferred.is_empty()
-                || st
-                    .records
-                    .values()
-                    .any(|r| r.status != DispatchStatus::Delivered)
+                || st.records.values().any(|r| !r.disposable())
             {
                 continue;
             }
@@ -267,10 +286,7 @@ impl AgentWakeState {
             .sum()
     }
     pub fn can_record(&self) -> bool {
-        self.records
-            .values()
-            .filter(|r| r.status != DispatchStatus::Delivered)
-            .count()
+        self.records.values().filter(|r| !r.disposable()).count()
             < MAX_RECORDED_DISPATCHES_PER_AGENT
     }
 
@@ -287,6 +303,8 @@ impl AgentWakeState {
                 status: DispatchStatus::InFlight,
                 updated_ms: now_ms,
                 detail: None,
+                queue_expiry: None,
+                queue_alert: None,
             },
         );
         self.prune_records();
@@ -308,6 +326,8 @@ impl AgentWakeState {
                 status,
                 updated_ms: now_ms,
                 detail,
+                queue_expiry: self.records.get(&seq).and_then(|r| r.queue_expiry),
+                queue_alert: None,
             },
         );
         self.prune_records();
@@ -371,9 +391,7 @@ impl AgentWakeState {
         let mut to_remove: Vec<u64> = self
             .records
             .iter()
-            .filter(|(seq, rec)| {
-                self.cursor.is_some_and(|c| **seq <= c) && rec.status == DispatchStatus::Delivered
-            })
+            .filter(|(seq, rec)| self.cursor.is_some_and(|c| **seq <= c) && rec.disposable())
             .take(excess)
             .map(|(seq, _)| *seq)
             .collect();
