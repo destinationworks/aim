@@ -8,7 +8,7 @@ use aim_proto::names::{check_name, is_forbidden_unicode, sanitize_display};
 use aim_proto::AgentId;
 use serde::Deserialize;
 
-use super::config::{DiscoveryPolicy, SessionPolicy};
+use super::config::{BackendKind, DiscoveryPolicy, SessionPolicy};
 use super::dispatch::{is_pid_alive, resolve_agentapi_hub_env, SAFE_BASELINE_ENV_VARS};
 
 const MAX_SESSION_JSON_BYTES: usize = 64 * 1024;
@@ -163,6 +163,7 @@ struct Cached {
 #[derive(Clone, Debug, Default)]
 pub struct DiscoveryCache {
     agy_meta: BTreeMap<String, Cached>,
+    agy_backend: Option<BackendKind>,
 }
 
 fn trusted_file(path: &Path) -> Option<std::fs::File> {
@@ -468,6 +469,15 @@ fn agy(
     }
 
     let mut bytes = 0;
+    let backend = policy.agy.backend.unwrap_or(BackendKind::Agentapi);
+    // CLI entries have validated working directories. ID-only entries don't.
+    if cache
+        .agy_backend
+        .replace(backend)
+        .is_some_and(|old| old != backend)
+    {
+        cache.agy_meta.clear();
+    }
     let previous = std::mem::take(&mut cache.agy_meta);
     let mut items = Vec::with_capacity(candidates.len());
     let mut miss_indices = Vec::new();
@@ -543,7 +553,7 @@ fn agy(
                         let item_idx = miss_indices[pos];
                         let item = &items[item_idx];
                         let end = deadline.min(Instant::now() + AGENTAPI_META_TIMEOUT);
-                        let metadata = query_agy_metadata(bin, &item.id, end, hub.clone());
+                        let metadata = query_agy_metadata(bin, &item.id, end, hub.clone(), backend);
                         if metadata.is_some() || Instant::now() < deadline {
                             let entry = Cached {
                                 origin: item.origin.clone(),
@@ -652,6 +662,7 @@ fn query_agy_metadata(
     id: &str,
     deadline: Instant,
     hub: Option<(String, String)>,
+    backend: BackendKind,
 ) -> Option<AgyMetadata> {
     let mut cmd = Command::new(bin);
     cmd.env_clear();
@@ -666,14 +677,11 @@ fn query_agy_metadata(
     }
     cmd.env("ANTIGRAVITY_CONVERSATION_ID", id);
     cmd.args(["get-conversation-metadata", id]);
-    parse_metadata(&super::process::capture(
-        &mut cmd,
-        deadline,
-        MAX_AGENTAPI_META_BYTES,
-    )?)
+    let raw = super::process::capture(&mut cmd, deadline, MAX_AGENTAPI_META_BYTES)?;
+    parse_metadata(&raw, backend)
 }
 
-fn parse_metadata(buf: &[u8]) -> Option<AgyMetadata> {
+fn parse_metadata(buf: &[u8], backend: BackendKind) -> Option<AgyMetadata> {
     let val: serde_json::Value = serde_json::from_slice(buf).ok()?;
     if val.get("error").is_some() {
         return None;
@@ -706,6 +714,11 @@ fn parse_metadata(buf: &[u8]) -> Option<AgyMetadata> {
                     ws
                 };
                 let path = parse_safe_local_file_uri(uri.as_str()?)?;
+                // agentapi sends to a verified conversation ID. Validate every
+                // URI but never probe or enter the conversation's workspace.
+                if backend == BackendKind::Agentapi {
+                    continue;
+                }
                 match aim_fs::open_local_dir(&path) {
                     Ok(_) => {
                         cwd.get_or_insert(path);
@@ -901,8 +914,16 @@ fn codex(
         return Vec::new();
     }
 
-    let mut sql = String::from(
-        "SELECT id, cwd, title, \
+    // Queue delivery uses only the thread ID. Opening even one unrelated
+    // workspace can stall the entire scan on a macOS privacy prompt. Keep
+    // directory validation and pinning for exec resume.
+    let session_template = policy.to_codex_session_policy(None);
+    let cwd_column = match session_template.backend {
+        Some(BackendKind::CodexQueue) => "NULL",
+        _ => "cwd",
+    };
+    let mut sql = format!(
+        "SELECT id, {cwd_column}, title, \
          COALESCE(created_at_ms, created_at * 1000) AS created_ms, \
          COALESCE(updated_at_ms, updated_at * 1000) AS updated_ms \
          FROM threads WHERE archived = 0",
@@ -987,7 +1008,8 @@ fn codex(
                 .filter(|t| !t.is_empty()),
             policy.share_titles,
         );
-        let session_policy = policy.to_codex_session_policy(cwd.clone());
+        let mut session_policy = session_template.clone();
+        session_policy.cwd = cwd.clone();
         out.push(DiscoveredSession {
             id: id.clone(),
             agent_id,
@@ -1198,6 +1220,7 @@ mod tests {
             share_titles: true,
             agy: AgyDiscoveryPolicy {
                 enabled: true,
+                backend: Some(BackendKind::AgyCli),
                 conversations_dir: Some(conv_dir),
                 annotations_dir: Some(ann_dir),
                 max_sessions: 10,
@@ -1212,6 +1235,18 @@ mod tests {
         assert_eq!(found[0].agent_id, format!("agy:{root_id}"));
         assert_eq!(found[0].cwd.as_deref(), Some(ws_dir.as_path()));
         assert!(found[0].note.contains("Unified \"Architecture\" Execution"));
+
+        let mut switched_policy = policy.clone();
+        switched_policy.agy.backend = None;
+        let mut switched_cache = cache.clone();
+        // A different backend requires fresh metadata, even inside the TTL.
+        assert!(discover_all(
+            &switched_policy,
+            Mode::Live(None),
+            &BTreeSet::new(),
+            &mut switched_cache
+        )
+        .is_empty());
 
         cache.agy_meta.get_mut(root_id).unwrap().checked = Instant::now() - CACHE_TTL;
         assert!(discover_all(&policy, Mode::Live(None), &BTreeSet::new(), &mut cache).is_empty());
@@ -1432,11 +1467,21 @@ esac
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let query_agy_metadata_with_timeout = |bin: &Path, id: &str, timeout: Duration| {
-            query_agy_metadata(bin, id, Instant::now() + timeout, None)
+            query_agy_metadata(bin, id, Instant::now() + timeout, None, BackendKind::AgyCli)
         };
         let ok = query_agy_metadata_with_timeout(&mock, "root-ok", Duration::from_secs(2)).unwrap();
         assert_eq!(ok.classification, Classification::VerifiedRoot);
         assert_eq!(ok.cwd.as_deref(), Some(ws.as_path()));
+        let root = query_agy_metadata(
+            &mock,
+            "root-ok",
+            Instant::now() + Duration::from_secs(2),
+            None,
+            BackendKind::Agentapi,
+        )
+        .unwrap();
+        assert_eq!(root.classification, Classification::VerifiedRoot);
+        assert_eq!(root.cwd, None);
 
         assert!(
             query_agy_metadata_with_timeout(&mock, "sub-depth", Duration::from_secs(2))
@@ -1483,10 +1528,12 @@ esac
             json!({"nestingDepth":0,"workspaceUris":["file://remote/path"]}),
         ] {
             let raw = json!({"response":{"conversationMetadata":{"metadata":meta}}});
-            assert!(parse_metadata(raw.to_string().as_bytes()).is_none());
+            for backend in [BackendKind::AgyCli, BackendKind::Agentapi] {
+                assert!(parse_metadata(raw.to_string().as_bytes(), backend).is_none());
+            }
         }
-        assert!(parse_metadata(b"{}").is_none());
-        assert!(parse_metadata(b"not-json").is_none());
+        assert!(parse_metadata(b"{}", BackendKind::Agentapi).is_none());
+        assert!(parse_metadata(b"not-json", BackendKind::Agentapi).is_none());
     }
 
     #[test]
@@ -1815,6 +1862,30 @@ sessions_dir={:?}
     }
 
     #[test]
+    fn agentapi_checks_all_workspace_uris_without_using_them_as_directories() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metadata-only");
+        std::fs::write(&path, b"not a directory").unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        let mut data = json!({"response":{"conversationMetadata":{"metadata":{
+            "nestingDepth":0,
+            "workspaceUris":[uri],
+            "workspaces":[{"workspaceFolderAbsoluteUri":uri}]
+        }}}});
+        let parse = |data: &serde_json::Value| {
+            parse_metadata(data.to_string().as_bytes(), BackendKind::Agentapi)
+        };
+        let root = parse(&data).unwrap();
+        assert_eq!(root.classification, Classification::VerifiedRoot);
+        assert!(root.cwd.is_none());
+        assert!(parse_metadata(data.to_string().as_bytes(), BackendKind::AgyCli).is_none());
+        let meta = &mut data["response"]["conversationMetadata"]["metadata"];
+        meta["workspaces"][0]["workspaceFolderAbsoluteUri"] = json!("file://remote/path");
+        assert!(parse(&data).is_none());
+    }
+
+    #[test]
     fn parse_metadata_tolerates_deleted_local_workspace_while_rejecting_unsafe_uris() {
         use serde_json::json;
         let dir = TempDir::new().unwrap();
@@ -1839,7 +1910,7 @@ sessions_dir={:?}
                 "workspaceUris": [deleted_uri, existing_uri]
             }}}
         });
-        let parsed = parse_metadata(both.to_string().as_bytes()).unwrap();
+        let parsed = parse_metadata(both.to_string().as_bytes(), BackendKind::AgyCli).unwrap();
         assert_eq!(parsed.classification, Classification::VerifiedRoot);
         assert_eq!(parsed.cwd.as_deref(), Some(existing_ws.as_path()));
 
@@ -1850,7 +1921,8 @@ sessions_dir={:?}
                 "workspaces": [{"workspaceFolderAbsoluteUri": deleted_uri}]
             }}}
         });
-        let parsed_del = parse_metadata(only_deleted.to_string().as_bytes()).unwrap();
+        let parsed_del =
+            parse_metadata(only_deleted.to_string().as_bytes(), BackendKind::AgyCli).unwrap();
         assert_eq!(parsed_del.classification, Classification::VerifiedRoot);
         assert_eq!(parsed_del.cwd, None);
 
@@ -1861,7 +1933,7 @@ sessions_dir={:?}
                 "workspaceUris": [file_uri]
             }}}
         });
-        assert!(parse_metadata(file_meta.to_string().as_bytes()).is_none());
+        assert!(parse_metadata(file_meta.to_string().as_bytes(), BackendKind::AgyCli).is_none());
     }
 
     #[cfg(unix)]
@@ -1906,9 +1978,15 @@ esac
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(
-            query_agy_metadata(&mock, hit_id, Instant::now() + Duration::from_secs(2), None)
-                .unwrap()
-                .classification,
+            query_agy_metadata(
+                &mock,
+                hit_id,
+                Instant::now() + Duration::from_secs(2),
+                None,
+                BackendKind::Agentapi
+            )
+            .unwrap()
+            .classification,
             Classification::VerifiedRoot
         );
 
@@ -2266,7 +2344,9 @@ esac
         let found = codex(&policy, &reserved, Instant::now() + Duration::from_secs(5));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].agent_id, format!("codex:{valid_id}"));
-        assert_eq!(found[0].cwd.as_deref(), Some(work_dir.as_path()));
+        assert!(found[0].cwd.is_none());
+        assert!(found[0].policy.cwd.is_none());
+        assert!(found[0].directory_id.is_none());
         assert!(!found[0].note.contains("Secret Thread Title"));
         assert!(!found[0].busy && !found[0].skip_busy);
         assert!(found[0].dispatchable());
@@ -2275,8 +2355,23 @@ esac
         assert_eq!(found[1].cwd, None);
         assert!(found[1].dispatchable());
 
+        policy.codex.backend = Some(BackendKind::CodexCli);
+        let cli = codex(&policy, &reserved, Instant::now() + Duration::from_secs(5));
+        assert_eq!(cli[0].cwd.as_deref(), Some(work_dir.as_path()));
+        assert_eq!(cli[0].policy.cwd, cli[0].cwd);
+        assert!(cli[0].directory_id.is_some());
+        assert!(cli[0].dispatchable());
+
+        // A queue scan must not even require the cwd column.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("ALTER TABLE threads RENAME COLUMN cwd TO unused_cwd")
+            .unwrap();
+        policy.codex.backend = Some(BackendKind::CodexQueue);
         policy.share_titles = true;
         let titled = codex(&policy, &reserved, Instant::now() + Duration::from_secs(5));
+        assert_eq!(titled.len(), 2);
+        assert!(titled[0].dispatchable());
         assert!(titled[0].note.contains("Secret Thread Title"));
 
         #[cfg(unix)]

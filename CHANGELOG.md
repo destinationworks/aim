@@ -15,6 +15,7 @@
 - When agent or claim quotas are full, the hub frees rows of the same host only: first claim-free passive agents that no running wake daemon owns, then offline agents. Live claim owners are never evicted.
 
 ### Fixed
+- Automatic wake discovery for `codex_queue` and `agentapi` no longer opens the working folders of conversations. A macOS folder access prompt could block the whole scan.
 - `aim wake` no longer acknowledges past a message that its policy skipped. `aim wake --status` reports an unreadable state file as an error.
 
 ## 0.2.0
