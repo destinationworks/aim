@@ -424,7 +424,7 @@ impl ServerConfig {
         (limit < needed).then(|| {
             format!(
                 "claims of owners silent for {limit} s are deleted, but local watchers keep \
-                 them for {CLAIM_IDLE_GRACE_SECS} s; raise claim_stale_grace_secs so that it \
+                 idle ones for {CLAIM_IDLE_GRACE_SECS} s and may miss heartbeats; raise claim_stale_grace_secs so that it \
                  and agent_ttl_secs add up to at least {needed}"
             )
         })

@@ -4,8 +4,8 @@
 //! exists for that exact `HARNESS:SESSION`, a single detached watcher process
 //! probes the harness's own session state (read-only, bounded reads, never
 //! logging content):
-//! - While the session is actively running, it refreshes `active_ms` and extends
-//!   a sliding TTL floor via `POST /v1/claim/heartbeat`.
+//! - While the session is running or within its idle grace, it refreshes
+//!   `active_ms` and extends a sliding TTL floor via `POST /v1/claim/heartbeat`.
 //! - When the session dies, aborts (`turn_aborted` / cancelled `agy` turn), or
 //!   stays idle past its grace window (and no newer claim arrived), it releases
 //!   that agent's claims guarded by `max_created_ms`.
