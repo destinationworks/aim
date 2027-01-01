@@ -4,8 +4,8 @@
 //! exists for that exact `HARNESS:SESSION`, a single detached watcher process
 //! probes the harness's own session state (read-only, bounded reads, never
 //! logging content):
-//! - While the session is actively running, it refreshes `active_ms` and extends
-//!   a sliding TTL floor via `POST /v1/claim/heartbeat`.
+//! - While the session is running or within its idle grace, it refreshes
+//!   `active_ms` and extends a sliding TTL floor via `POST /v1/claim/heartbeat`.
 //! - When the session dies, aborts (`turn_aborted` / cancelled `agy` turn), or
 //!   stays idle past its grace window (and no newer claim arrived), it releases
 //!   that agent's claims guarded by `max_created_ms`.
@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aim_proto::wire::{ClaimHeartbeatRequest, ReleaseRequest};
+use aim_proto::wire::{ClaimHeartbeatRequest, ReleaseRequest, CLAIM_IDLE_GRACE_SECS};
 use aim_proto::AgentId;
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ pub struct WatchArgs {
     #[arg(long, default_value_t = 15)]
     pub poll_secs: u64,
 
-    /// Seconds between hub claim heartbeats while active
+    /// Seconds between hub claim heartbeats while active or within the idle grace
     #[arg(long, default_value_t = 60)]
     pub heartbeat_secs: u64,
 
@@ -115,7 +115,7 @@ pub struct WatchArgs {
     pub abort_grace_secs: u64,
 
     /// Grace seconds after becoming idle before releasing claims
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = CLAIM_IDLE_GRACE_SECS)]
     pub idle_grace_secs: u64,
 
     /// Maximum seconds an apparently active Codex/Orust/AGY turn may stay silent on disk
@@ -1525,7 +1525,30 @@ pub fn run(client: &AimClient, agent: &str, args: &WatchArgs) -> Result<i32, Str
             0
         };
         match session_state {
-            SessionState::Active => {
+            SessionState::Idle { since_ms }
+                if now.saturating_sub(since_ms.max(state.last_claim_ms)) >= idle_grace_ms =>
+            {
+                if should_release_after_confirm(
+                    &state_path,
+                    state.last_claim_ms,
+                    &harness,
+                    &session,
+                    &paths,
+                    args,
+                    &mut cache,
+                ) && try_release_and_mark_stopped(
+                    client,
+                    &local_agent,
+                    &state_path,
+                    state.last_claim_ms,
+                    state.hub_claim_ms,
+                ) {
+                    return Ok(0);
+                }
+            }
+            // Within the grace an idle owner still holds its claims, so the hub
+            // has to list them as live ones.
+            SessionState::Active | SessionState::Idle { .. } => {
                 if heartbeat_supported && now >= next_heartbeat_ms {
                     let req = ClaimHeartbeatRequest {
                         agent: local_agent.clone(),
@@ -1588,28 +1611,6 @@ pub fn run(client: &AimClient, agent: &str, args: &WatchArgs) -> Result<i32, Str
             }
             SessionState::Aborted { since_ms } => {
                 if now.saturating_sub(since_ms.max(state.last_claim_ms)) >= abort_grace_ms
-                    && should_release_after_confirm(
-                        &state_path,
-                        state.last_claim_ms,
-                        &harness,
-                        &session,
-                        &paths,
-                        args,
-                        &mut cache,
-                    )
-                    && try_release_and_mark_stopped(
-                        client,
-                        &local_agent,
-                        &state_path,
-                        state.last_claim_ms,
-                        state.hub_claim_ms,
-                    )
-                {
-                    return Ok(0);
-                }
-            }
-            SessionState::Idle { since_ms } => {
-                if now.saturating_sub(since_ms.max(state.last_claim_ms)) >= idle_grace_ms
                     && should_release_after_confirm(
                         &state_path,
                         state.last_claim_ms,

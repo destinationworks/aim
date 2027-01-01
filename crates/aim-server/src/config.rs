@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use aim_proto::crypto::{check_sha384, CryptoPolicy};
 use aim_proto::names::{check_name, valid_name};
-use aim_proto::wire::{check_sha256, MAX_CLAIM_TTL_SECS, MAX_EXPIRY_SECS, MAX_LEASE_SECS};
+use aim_proto::wire::{
+    check_sha256, CLAIM_IDLE_GRACE_SECS, MAX_CLAIM_TTL_SECS, MAX_EXPIRY_SECS, MAX_LEASE_SECS,
+};
 use aim_proto::AgentId;
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +230,9 @@ pub struct ServerConfig {
     pub visibility_acl: VisibilityAclConfig,
 }
 
+/// Time for a watcher to notice the end of the idle grace, retry and release.
+const CLAIM_RELEASE_MARGIN_SECS: u64 = 180;
+
 fn default_listen() -> String {
     "0.0.0.0:11460".into()
 }
@@ -243,8 +248,10 @@ fn default_message_ttl() -> u64 {
 fn default_claim_ttl() -> u64 {
     1800
 }
+/// With `agent_ttl_secs` this is 25 minutes of silence, longer than the
+/// `CLAIM_IDLE_GRACE_SECS` after which the local watcher releases by itself.
 fn default_claim_stale_grace() -> u64 {
-    600
+    1200
 }
 fn default_accept_lease() -> u64 {
     900
@@ -405,6 +412,22 @@ impl ServerConfig {
         {
             aim_fs::write_private_atomic(path, text.as_bytes(), overwrite)
         }
+    }
+
+    /// A config file keeps the limit it was written with, also when the
+    /// watcher's idle grace grows. Such a hub would delete claims too early.
+    pub fn claim_silence_warning(&self) -> Option<String> {
+        let limit = self
+            .agent_ttl_secs
+            .saturating_add(self.claim_stale_grace_secs);
+        let needed = CLAIM_IDLE_GRACE_SECS + CLAIM_RELEASE_MARGIN_SECS;
+        (limit < needed).then(|| {
+            format!(
+                "claims of owners silent for {limit} s are deleted, but local watchers keep \
+                 idle ones for {CLAIM_IDLE_GRACE_SECS} s and may miss heartbeats; raise claim_stale_grace_secs so that it \
+                 and agent_ttl_secs add up to at least {needed}"
+            )
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1009,13 +1032,13 @@ posting_permissions = [
         assert!(cfg.validate().is_err());
         cfg.max_artifacts_bytes_per_host = 1024;
         assert_eq!(cfg.default_claim_ttl_secs, 1800);
-        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.claim_stale_grace_secs, 1200);
         assert_eq!(cfg.max_claims_per_agent, 64);
         cfg.claim_stale_grace_secs = 0;
         cfg.validate().unwrap();
         cfg.claim_stale_grace_secs = MAX_CLAIM_TTL_SECS + 1;
         assert!(cfg.validate().is_err());
-        cfg.claim_stale_grace_secs = 600;
+        cfg.claim_stale_grace_secs = 1200;
         cfg.max_claims_per_agent = 0;
         assert!(cfg.validate().is_err());
     }
@@ -1025,9 +1048,32 @@ posting_permissions = [
         let raw = "data_dir = \"d\"\ntls_cert = \"c\"\ntls_key = \"k\"\n";
         let cfg: ServerConfig = toml::from_str(raw).unwrap();
         assert_eq!(cfg.default_claim_ttl_secs, 1800);
-        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.claim_stale_grace_secs, 1200);
         assert_eq!(cfg.max_claims_per_agent, 64);
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn default_hub_silence_limit_outlasts_the_idle_grace_of_the_watcher() {
+        let cfg = ServerConfig::defaults_for("d".into(), "c".into(), "k".into());
+        assert_eq!(cfg.claim_silence_warning(), None);
+        // A file written before the defaults grew keeps its own value.
+        let mut old = cfg.clone();
+        old.claim_stale_grace_secs = 600;
+        old.validate().unwrap();
+        let warning = old.claim_silence_warning().unwrap();
+        assert!(warning.contains("claim_stale_grace_secs"), "{warning}");
+        old.claim_stale_grace_secs = CLAIM_IDLE_GRACE_SECS + CLAIM_RELEASE_MARGIN_SECS - 300;
+        assert_eq!(old.claim_silence_warning(), None);
+        old.claim_stale_grace_secs -= 1;
+        assert!(old.claim_silence_warning().is_some());
+
+        let store = crate::store::StoreConfig::default();
+        assert_eq!(store.agent_ttl_ms, cfg.agent_ttl_secs as i64 * 1000);
+        assert_eq!(
+            store.claim_stale_grace_ms,
+            cfg.claim_stale_grace_secs as i64 * 1000
+        );
     }
 
     #[test]

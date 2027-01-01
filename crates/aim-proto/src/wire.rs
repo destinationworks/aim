@@ -14,6 +14,9 @@ pub const MAX_EXPIRY_SECS: u64 = 30 * 24 * 3600;
 /// Longest claim lease or accept lease: 24 hours.
 pub const MAX_CLAIM_TTL_SECS: u64 = 24 * 3600;
 pub const MAX_LEASE_SECS: u64 = 24 * 3600;
+/// How long the local watcher keeps the claims of an idle session: 20 minutes.
+/// The hub has to tolerate a longer silence, so that it never acts before the watcher.
+pub const CLAIM_IDLE_GRACE_SECS: u64 = 20 * 60;
 
 fn default_untrusted_notice() -> String {
     crate::UNTRUSTED_NOTICE.to_string()

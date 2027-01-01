@@ -70,7 +70,7 @@ impl Default for StoreConfig {
             agent_ttl_ms: 300_000,
             default_message_ttl_ms: 7 * 24 * 3600 * 1000,
             default_claim_ttl_ms: 1800 * 1000,
-            claim_stale_grace_ms: 600 * 1000,
+            claim_stale_grace_ms: 1200 * 1000,
             default_accept_lease_ms: 900 * 1000,
             max_messages: 50_000,
             max_messages_per_host: 10_000,

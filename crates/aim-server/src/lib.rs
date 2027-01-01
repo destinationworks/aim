@@ -657,6 +657,9 @@ pub async fn serve_with_timeouts(
         cfg.base_path,
         cfg.keys.iter().filter(|k| k.enabled).count()
     );
+    if let Some(warning) = cfg.claim_silence_warning() {
+        eprintln!("aim-server: warning: {warning}");
+    }
 
     #[cfg(not(unix))]
     let _ = &config_path;
