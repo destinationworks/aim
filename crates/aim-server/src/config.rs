@@ -243,8 +243,10 @@ fn default_message_ttl() -> u64 {
 fn default_claim_ttl() -> u64 {
     1800
 }
+/// With `agent_ttl_secs` this is 25 minutes of silence, longer than the
+/// `CLAIM_IDLE_GRACE_SECS` after which the local watcher releases by itself.
 fn default_claim_stale_grace() -> u64 {
-    600
+    1200
 }
 fn default_accept_lease() -> u64 {
     900
@@ -1009,13 +1011,13 @@ posting_permissions = [
         assert!(cfg.validate().is_err());
         cfg.max_artifacts_bytes_per_host = 1024;
         assert_eq!(cfg.default_claim_ttl_secs, 1800);
-        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.claim_stale_grace_secs, 1200);
         assert_eq!(cfg.max_claims_per_agent, 64);
         cfg.claim_stale_grace_secs = 0;
         cfg.validate().unwrap();
         cfg.claim_stale_grace_secs = MAX_CLAIM_TTL_SECS + 1;
         assert!(cfg.validate().is_err());
-        cfg.claim_stale_grace_secs = 600;
+        cfg.claim_stale_grace_secs = 1200;
         cfg.max_claims_per_agent = 0;
         assert!(cfg.validate().is_err());
     }
@@ -1025,9 +1027,27 @@ posting_permissions = [
         let raw = "data_dir = \"d\"\ntls_cert = \"c\"\ntls_key = \"k\"\n";
         let cfg: ServerConfig = toml::from_str(raw).unwrap();
         assert_eq!(cfg.default_claim_ttl_secs, 1800);
-        assert_eq!(cfg.claim_stale_grace_secs, 600);
+        assert_eq!(cfg.claim_stale_grace_secs, 1200);
         assert_eq!(cfg.max_claims_per_agent, 64);
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn default_hub_silence_limit_outlasts_the_idle_grace_of_the_watcher() {
+        let cfg = ServerConfig::defaults_for("d".into(), "c".into(), "k".into());
+        // The last heartbeat can be a minute older than the start of the idle time,
+        // and the watcher needs a few polls and retries to release.
+        let margin = 180;
+        assert!(
+            cfg.agent_ttl_secs + cfg.claim_stale_grace_secs
+                >= aim_proto::wire::CLAIM_IDLE_GRACE_SECS + margin
+        );
+        let store = crate::store::StoreConfig::default();
+        assert_eq!(store.agent_ttl_ms, cfg.agent_ttl_secs as i64 * 1000);
+        assert_eq!(
+            store.claim_stale_grace_ms,
+            cfg.claim_stale_grace_secs as i64 * 1000
+        );
     }
 
     #[test]

@@ -568,6 +568,47 @@ fn stale_caller_does_not_evict_own_grace_claims_and_status_prioritizes_live_clai
 }
 
 #[test]
+fn default_limits_keep_the_claim_of_an_owner_silent_for_20_minutes_but_not_for_26() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+    let claim = |agent: &str| {
+        store
+            .claim(
+                "mac",
+                ClaimRequest {
+                    agent: agent.into(),
+                    repo: "app".into(),
+                    paths: vec!["src/a.rs".into()],
+                    ttl_secs: Some(3600),
+                    note: None,
+                },
+            )
+            .unwrap()
+    };
+    let silent_for = |minutes: i64| {
+        rusqlite::Connection::open(dir.path().join("aim.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE agents SET seen_ms=?1, active_ms=?1 WHERE id='mac:codex:idle'",
+                [aim_server::store::now_ms() - minutes * 60_000],
+            )
+            .unwrap();
+    };
+    claim("codex:idle");
+
+    silent_for(21);
+    let conflicts = claim("codex:other").conflicts;
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].agent, "mac:codex:idle");
+    assert_eq!(conflicts[0].agent_live, Some(false));
+
+    silent_for(26);
+    assert!(claim("codex:other").conflicts.is_empty());
+    let left = store.status_filtered("mac", false).unwrap().claims;
+    assert!(left.iter().all(|c| c.agent == "mac:codex:other"));
+}
+
+#[test]
 fn passive_polls_and_wake_presence_do_not_mask_stale_claim_owners_and_heartbeat_renews() {
     use aim_proto::wire::{
         ClaimHeartbeatRequest, MultiInboxAgentQuery, MultiInboxRequest, WakePresence,

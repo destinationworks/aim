@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aim_proto::wire::{ClaimHeartbeatRequest, ReleaseRequest};
+use aim_proto::wire::{ClaimHeartbeatRequest, ReleaseRequest, CLAIM_IDLE_GRACE_SECS};
 use aim_proto::AgentId;
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,7 @@ pub struct WatchArgs {
     pub abort_grace_secs: u64,
 
     /// Grace seconds after becoming idle before releasing claims
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = CLAIM_IDLE_GRACE_SECS)]
     pub idle_grace_secs: u64,
 
     /// Maximum seconds an apparently active Codex/Orust/AGY turn may stay silent on disk

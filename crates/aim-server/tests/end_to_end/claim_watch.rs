@@ -24,12 +24,56 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn write_session(root: &Path, session: &str, pid: u32) {
+    write_session_status(root, session, pid, "busy", 1);
+}
+
+fn write_session_status(root: &Path, session: &str, pid: u32, status: &str, updated_ms: i64) {
     let dir = root.join(".claude").join("sessions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("session.json"),
-        serde_json::json!({"pid": pid, "sessionId": session, "status": "busy", "updatedAt": 1})
-            .to_string(),
+        serde_json::json!({
+            "pid": pid, "sessionId": session, "status": status, "updatedAt": updated_ms
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// Claims for a Claude session and leaves the watcher state of an old claim,
+/// so that the test can run `aim claim-watch` itself.
+fn claim_without_watcher(h: &Harness, root: &Path, session: &str) {
+    let agent = format!("claude:{session}");
+    let out = watch_command(h, root)
+        .env("AIM_CLAIM_WATCH", "0")
+        .args(["--agent", &agent, "claim", "--repo", "app", "src/*"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let watch = root.join("watch");
+    aim_fs::ensure_private_dir(&watch).unwrap();
+    let name: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(agent.as_bytes())[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    aim_fs::write_private_atomic(
+        &watch.join(format!("{name}.json")),
+        serde_json::json!({
+            "agent": agent,
+            "last_claim_ms": 1,
+            "max_expires_ms": i64::MAX / 2,
+            "seen_artifact": true
+        })
+        .to_string()
+        .as_bytes(),
+        true,
     )
     .unwrap();
 }
@@ -146,38 +190,7 @@ async fn watcher_releases_a_dead_session_only_after_a_second_poll() {
         let root = h._dir.path();
         let client = h.client_for(&h.mac_key);
         write_session(root, "gone", 999_999_999);
-        let out = watch_command(&h, root)
-            .env("AIM_CLAIM_WATCH", "0")
-            .args(["--agent", "claude:gone", "claim", "--repo", "app", "src/*"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let watch = root.join("watch");
-        aim_fs::ensure_private_dir(&watch).unwrap();
-        let name: String = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(b"claude:gone")[..16]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
-        };
-        aim_fs::write_private_atomic(
-            &watch.join(format!("{name}.json")),
-            serde_json::json!({
-                "agent": "claude:gone",
-                "last_claim_ms": 1,
-                "max_expires_ms": i64::MAX / 2,
-                "seen_artifact": true
-            })
-            .to_string()
-            .as_bytes(),
-            true,
-        )
-        .unwrap();
+        claim_without_watcher(&h, root, "gone");
         let started = Instant::now();
         let status = watch_command(&h, root)
             .args(["--agent", "claude:gone", "claim-watch", "--poll-secs", "2"])
@@ -186,6 +199,32 @@ async fn watcher_releases_a_dead_session_only_after_a_second_poll() {
         assert!(status.success());
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert_eq!(claims_of(&client, "macbook:claude:gone"), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn watcher_keeps_the_claims_of_an_idle_session_for_20_minutes_by_default() {
+    let h = start_harness().await;
+    tokio::task::spawn_blocking(move || {
+        let root = h._dir.path();
+        let client = h.client_for(&h.mac_key);
+        claim_without_watcher(&h, root, "idle");
+        for (idle_minutes, claims) in [(19, 1), (21, 0)] {
+            let since = aim_server::store::now_ms() - idle_minutes * 60_000;
+            write_session_status(root, "idle", std::process::id(), "idle", since);
+            let status = watch_command(&h, root)
+                .args(["--agent", "claude:idle", "claim-watch", "--once"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                claims_of(&client, "macbook:claude:idle"),
+                claims,
+                "after {idle_minutes} idle minutes"
+            );
+        }
     })
     .await
     .unwrap();
