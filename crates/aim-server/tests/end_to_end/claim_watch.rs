@@ -211,6 +211,7 @@ async fn watcher_keeps_the_claims_of_an_idle_session_for_20_minutes_by_default()
         let root = h._dir.path();
         let client = h.client_for(&h.mac_key);
         claim_without_watcher(&h, root, "idle");
+        let started = aim_server::store::now_ms();
         for (idle_minutes, claims) in [(19, 1), (21, 0)] {
             let since = aim_server::store::now_ms() - idle_minutes * 60_000;
             write_session_status(root, "idle", std::process::id(), "idle", since);
@@ -219,11 +220,10 @@ async fn watcher_keeps_the_claims_of_an_idle_session_for_20_minutes_by_default()
                 .status()
                 .unwrap();
             assert!(status.success());
-            assert_eq!(
-                claims_of(&client, "macbook:claude:idle"),
-                claims,
-                "after {idle_minutes} idle minutes"
-            );
+            let held = client.status_filtered(true).unwrap().claims;
+            assert_eq!(held.len(), claims, "after {idle_minutes} idle minutes");
+            // The heartbeat of the idle owner keeps it live for the others.
+            assert!(held.iter().all(|c| c.owner_seen_ms >= Some(started)));
         }
     })
     .await

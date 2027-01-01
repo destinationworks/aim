@@ -4,7 +4,7 @@
 
 ### Added
 - **Claim liveness**: The hub separates interactive activity (`active_ms`) from wakeable presence (`seen_ms`), reports `agent_live` and `owner_seen_ms` on claims, and deletes claims of owners silent for `agent_ttl_secs + claim_stale_grace_secs` (25 minutes by default). New `POST /aim/v1/claim/heartbeat`, `max_claims_per_agent`, and `passive` variants of register, inbox and ack.
-- **Local claim watcher**: `aim claim` and MCP `aim_claim` start one detached `aim claim-watch` per local session. It renews claims while the session works and releases them after it ends or has been idle for 20 minutes. Set `AIM_CLAIM_WATCH=0` to turn it off.
+- **Local claim watcher**: `aim claim` and MCP `aim_claim` start one detached `aim claim-watch` per local session. It renews claims while the session works or pauses and releases them after it ends or has been idle for 20 minutes. Set `AIM_CLAIM_WATCH=0` to turn it off.
 - **`aim receipt`**: Checks one recipient's response to one message, or asks for a receipt without repeating the work. See [docs/DELIVERY.md](docs/DELIVERY.md).
 - **Codex Desktop wake**: `codex_queue` backend and `[discovery.codex]` with thin notifications.
 - **`aim mcp --channel`**: Opt-in Claude Code channel notifications.
@@ -15,7 +15,7 @@
 - When agent or claim quotas are full, the hub frees rows of the same host only: first claim-free passive agents that no running wake daemon owns, then offline agents. Live claim owners are never evicted.
 
 ### Fixed
-- Automatic wake discovery for `codex_queue` and `agentapi` no longer opens the working folders of conversations. A macOS folder access prompt could block the whole scan.
+- Automatic wake discovery for `codex_queue` and `agentapi` no longer opens the working folders of conversations. A macOS folder access prompt there could block the whole scan.
 - `aim wake` no longer acknowledges past a message that its policy skipped. `aim wake --status` reports an unreadable state file as an error.
 
 ## 0.2.0
